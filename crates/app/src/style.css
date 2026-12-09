@@ -600,6 +600,12 @@ optgroup {
   opacity: 0.55;
 }
 
+/* Inline edit form inside a band card */
+.band-form-card {
+  background: var(--card-2);
+  padding: 12px;
+}
+
 .color-dot {
   display: inline-block;
   width: 12px;

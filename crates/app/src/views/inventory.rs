@@ -50,7 +50,7 @@ pub fn InventoryView() -> impl IntoView {
         set_form_open.set(true);
     };
 
-    let save = move |_| {
+    let save = Callback::new(move |_| {
         let f = form.get();
         let (Ok(min), Ok(max), Ok(stretch)) = (
             f.min_kg.trim().parse::<f64>(),
@@ -86,7 +86,9 @@ pub fn InventoryView() -> impl IntoView {
                 Err(e) => set_error.set(e),
             }
         });
-    };
+    });
+
+    let cancel_form = Callback::new(move |_| set_form_open.set(false));
 
     let archive = move |b: BandView| {
         let reload = reload;
@@ -107,44 +109,10 @@ pub fn InventoryView() -> impl IntoView {
                 <button class="btn btn-primary" on:click=open_new>"＋ Резинка"</button>
             </div>
 
-            <Show when=move || form_open.get()>
-                <div class="card">
-                    <h3>{move || if form.get().id.is_some() { "Редактировать резинку" } else { "Новая резинка" }.to_string()}</h3>
-                    <label class="field">
-                        <span class="muted">"Название"</span>
-                        <input type="text" prop:value=move || form.get().name
-                            on:input=move |ev| form.update(|f| f.name = event_target_value(&ev)) />
-                    </label>
-                    <div class="row">
-                        <label class="field grow">
-                            <span class="muted">"Паспорт от, кг"</span>
-                            <input type="number" step="0.5" prop:value=move || form.get().min_kg
-                                on:input=move |ev| form.update(|f| f.min_kg = event_target_value(&ev)) />
-                        </label>
-                        <label class="field grow">
-                            <span class="muted">"Паспорт до, кг"</span>
-                            <input type="number" step="0.5" prop:value=move || form.get().max_kg
-                                on:input=move |ev| form.update(|f| f.max_kg = event_target_value(&ev)) />
-                        </label>
-                        <label class="field grow">
-                            <span class="muted">"Макс. растяжение (1.0=100%)"</span>
-                            <input type="number" step="0.1" prop:value=move || form.get().max_stretch
-                                on:input=move |ev| form.update(|f| f.max_stretch = event_target_value(&ev)) />
-                        </label>
-                    </div>
-                    <label class="field">
-                        <span class="muted">"Цвет (необязательно)"</span>
-                        <input type="text" prop:value=move || form.get().color
-                            on:input=move |ev| form.update(|f| f.color = event_target_value(&ev)) />
-                    </label>
-                    <Show when=move || !error.get().is_empty()>
-                        <div class="error">{move || error.get()}</div>
-                    </Show>
-                    <div class="row">
-                        <button class="btn btn-primary" on:click=save>"Сохранить"</button>
-                        <button class="btn btn-ghost" on:click=move |_| set_form_open.set(false)>"Отмена"</button>
-                    </div>
-                </div>
+            // New band form lives at the top; the edit form renders
+            // inline inside the band card being edited (see BandCard).
+            <Show when=move || form_open.get() && form.get().id.is_none()>
+                <BandFormCard form=form error=error save=save cancel=cancel_form />
             </Show>
 
             <For
@@ -169,8 +137,70 @@ pub fn InventoryView() -> impl IntoView {
                     on_edit=open_edit
                     on_archive=archive
                     reload=reload
+                    form_open=form_open
+                    form=form
+                    form_error=error
+                    save=save
+                    cancel=cancel_form
                 />
             </For>
+        </div>
+    }
+}
+
+#[component]
+fn BandFormCard(
+    form: RwSignal<BandForm>,
+    error: ReadSignal<String>,
+    save: Callback<()>,
+    cancel: Callback<()>,
+) -> impl IntoView {
+    view! {
+        <div class="card band-form-card">
+            <h3>
+                {move || {
+                    if form.get().id.is_some() {
+                        "Редактировать резинку"
+                    } else {
+                        "Новая резинка"
+                    }
+                    .to_string()
+                }}
+            </h3>
+            <label class="field">
+                <span class="muted">"Название"</span>
+                <input type="text" prop:value=move || form.get().name
+                    on:input=move |ev| form.update(|f| f.name = event_target_value(&ev)) />
+            </label>
+            <div class="row">
+                <label class="field grow">
+                    <span class="muted">"Паспорт от, кг"</span>
+                    <input type="number" step="0.5" prop:value=move || form.get().min_kg
+                        on:input=move |ev| form.update(|f| f.min_kg = event_target_value(&ev)) />
+                </label>
+                <label class="field grow">
+                    <span class="muted">"Паспорт до, кг"</span>
+                    <input type="number" step="0.5" prop:value=move || form.get().max_kg
+                        on:input=move |ev| form.update(|f| f.max_kg = event_target_value(&ev)) />
+                </label>
+                <label class="field grow">
+                    <span class="muted">"Макс. растяжение (1.0=100%)"</span>
+                    <input type="number" step="0.1" prop:value=move || form.get().max_stretch
+                        on:input=move |ev| form.update(|f| f.max_stretch = event_target_value(&ev)) />
+                </label>
+            </div>
+            <label class="field">
+                <span class="muted">"Цвет (необязательно)"</span>
+                <input type="text" prop:value=move || form.get().color
+                    on:input=move |ev| form.update(|f| f.color = event_target_value(&ev)) />
+            </label>
+            <Show when=move || !error.get().is_empty()>
+                <div class="error">{move || error.get()}</div>
+            </Show>
+            <div class="row">
+                <button class="btn btn-primary" on:click=move |_| save.run(())>"Сохранить"</button>
+                <button class="btn btn-ghost" on:click=move |_| cancel.run(())>"Отмена"</button>
+            </div>
         </div>
     }
 }
@@ -181,6 +211,12 @@ fn BandCard(
     on_edit: impl Fn(BandView) + Copy + 'static,
     on_archive: impl Fn(BandView) + Copy + 'static,
     reload: CtxReloadBands,
+    form_open: ReadSignal<bool>,
+    form: RwSignal<BandForm>,
+    /// Form-level error signal (distinct from the local calibration error).
+    form_error: ReadSignal<String>,
+    save: Callback<()>,
+    cancel: Callback<()>,
 ) -> impl IntoView {
     // раскрытая калибровка — локальное состояние карточки
     let (calib_open, set_calib_open) = signal(Option::<String>::None);
@@ -277,6 +313,17 @@ fn BandCard(
                     </button>
                 </div>
             </div>
+
+            // Edit form opens inline, right inside the card of the band
+            // being edited — it is visually tied to that band.
+            <Show
+                when=move || {
+                    form_open.get()
+                        && form.get().id.as_deref() == Some(band_id_sig.get_untracked().as_str())
+                }
+            >
+                <BandFormCard form=form error=form_error save=save cancel=cancel />
+            </Show>
 
             <Show when=is_open>
                 <div class="calib">
