@@ -5,6 +5,7 @@ use bandlog_core::model::{BandDraft, BandView, CalibrationArgs};
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 
+use crate::components::confirm_modal::ConfirmModal;
 use crate::ipc;
 use crate::state::{BandsCtx, CtxReloadBands};
 
@@ -90,17 +91,48 @@ pub fn InventoryView() -> impl IntoView {
 
     let cancel_form = Callback::new(move |_| set_form_open.set(false));
 
+    // Archive ("delete") a band — confirmation modal first.
+    // Un-archiving («Вернуть») is non-destructive — no confirmation.
+    let (pending_band_del, set_pending_band_del) = signal(Option::<(String, String)>::None);
+
     let archive = move |b: BandView| {
+        if b.archived {
+            let reload = reload;
+            spawn_local(async move {
+                let _ = ipc::call::<_, ()>(
+                    "archive_band",
+                    &serde_json::json!({ "bandId": b.id, "archived": false }),
+                )
+                .await;
+                reload.bump();
+            });
+        } else {
+            set_pending_band_del.set(Some((b.id, b.name)));
+        }
+    };
+
+    let confirm_archive_band = move || {
+        let Some((id, _)) = pending_band_del.get() else {
+            return;
+        };
         let reload = reload;
         spawn_local(async move {
             let _ = ipc::call::<_, ()>(
                 "archive_band",
-                &serde_json::json!({ "bandId": b.id, "archived": !b.archived }),
+                &serde_json::json!({ "bandId": id, "archived": true }),
             )
             .await;
             reload.bump();
         });
     };
+
+    // Modal text — includes the band name.
+    let band_del_message = Memo::new(move |_| {
+        pending_band_del
+            .get()
+            .map(|(_, name)| format!("Убрать резинку «{name}» в архив?"))
+            .unwrap_or_default()
+    });
 
     view! {
         <div class="view">
@@ -144,6 +176,20 @@ pub fn InventoryView() -> impl IntoView {
                     cancel=cancel_form
                 />
             </For>
+
+            // ---------- band archive confirmation ----------
+            <Show when=move || pending_band_del.get().is_some()>
+                <ConfirmModal
+                    message=view! { <span>{move || band_del_message.get()}</span> }.into_any()
+                    on_confirm=Callback::new(move |_| {
+                        // confirm_archive_band() reads pending_band_del synchronously,
+                        // so clear the signal AFTER the call.
+                        confirm_archive_band();
+                        set_pending_band_del.set(None);
+                    })
+                    on_cancel=Callback::new(move |_| set_pending_band_del.set(None))
+                />
+            </Show>
         </div>
     }
 }
