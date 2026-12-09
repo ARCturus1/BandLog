@@ -15,9 +15,8 @@ const STRETCH_PRESETS: [f64; 4] = [30.0, 50.0, 70.0, 90.0];
 #[component]
 pub fn SetEditor(
     exercise_id: String,
-    /// Последний подход этого упражнения — предзаполняем только вес
-    /// (прогрессия нагрузки). Резинки намеренно НЕ наследуются: новый
-    /// подход начинается «чисто», чекбокс выключен.
+    /// Last set of this exercise — weight, RIR and bands (incl. stretch)
+    /// are prefilled from the previous set of the same exercise.
     last_set: Option<SetView>,
     /// Вызывается после успешного сохранения (и после отмены — со значением false в Props нет;
     /// здесь просто колбэк «данные изменились»).
@@ -26,14 +25,24 @@ pub fn SetEditor(
     let bands_ctx: BandsCtx = use_context().expect("BandsCtx");
 
     let last_weight = last_set.as_ref().and_then(|s| s.weight_kg);
+    let last_rir = last_set.as_ref().and_then(|s| s.rir);
+    // Bands and stretch are inherited from the previous set of the same exercise.
+    let last_band_ids: Vec<String> = last_set
+        .as_ref()
+        .map(|s| s.bands.iter().map(|b| b.band_id.clone()).collect())
+        .unwrap_or_default();
+    let last_stretch = last_set
+        .as_ref()
+        .and_then(|s| s.bands.first().map(|b| b.stretch_pct))
+        .unwrap_or(60.0);
 
     // --- состояние подхода ---
     let (reps, set_reps) = signal(10u16);
-    let (rir, set_rir) = signal(2u8);
+    let (rir, set_rir) = signal(last_rir.unwrap_or(2));
     let (weight, set_weight) = signal(last_weight.unwrap_or(0.0));
-    let (use_band, set_use_band) = signal(false);
-    let (stretch, set_stretch) = signal(60.0);
-    let (picked, set_picked) = signal(Vec::<String>::new()); // band_id
+    let (use_band, set_use_band) = signal(!last_band_ids.is_empty());
+    let (stretch, set_stretch) = signal(last_stretch);
+    let (picked, set_picked) = signal(last_band_ids); // band_id
     let (saving, set_saving) = signal(false);
     let (error, set_error) = signal(String::new());
 

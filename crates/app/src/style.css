@@ -589,6 +589,11 @@ optgroup {
   padding-top: 6px;
 }
 
+.detail-ex h4 {
+  margin: 10px 0 2px;
+  font-size: 14px;
+}
+
 /* ---------- inventory ---------- */
 
 .band-card.archived {

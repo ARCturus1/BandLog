@@ -138,22 +138,28 @@ pub fn TodayView() -> impl IntoView {
         });
     };
 
-    // set groups: (exercise_name, [SetView])
-    let groups = Memo::new(move |_| {
-        let mut out: Vec<(String, Vec<SetView>)> = Vec::new();
+    // set groups: (exercise_name, [SetView]) — group ALL sets by exercise
+    // (not only consecutive ones). Sets inside a group are in logging order:
+    // the backend returns them sorted by (idx, rowid), and within one exercise
+    // idx grows with the moment of insertion. Group order = first appearance
+    // of the exercise in the workout.
+    let groups: Memo<Vec<(String, Vec<SetView>)>> = Memo::new(move |_| {
+        let mut out: Vec<(String, String, Vec<SetView>)> = Vec::new(); // (ex_id, name, sets)
         if let Some(w) = active.get() {
             for s in w.sets {
-                match out.last_mut() {
-                    Some((name, v)) if *name == s.exercise_name => v.push(s),
-                    _ => out.push((s.exercise_name.clone(), vec![s])),
+                match out.iter_mut().find(|(id, _, _)| *id == s.exercise_id) {
+                    Some((_, _, sets)) => sets.push(s),
+                    _ => out.push((s.exercise_id.clone(), s.exercise_name.clone(), vec![s])),
                 }
             }
         }
-        out
+        out.into_iter()
+            .map(|(_, name, sets)| (name, sets))
+            .collect()
     });
 
-    // Last set of the selected exercise — for weight prefill
-    // (progression: the next set starts from the previous weight).
+    // Last set of the selected exercise — prefill for a new set
+    // (weight, RIR and bands are inherited from the previous set of the same exercise).
     let last_set = Memo::new(move |_| {
         let ex = selected_ex.get();
         active

@@ -164,27 +164,51 @@ pub fn HistoryView() -> impl IntoView {
                                         when=move || detail.get().is_some()
                                         fallback=|| view! { <div class="muted">"Загрузка…"</div> }
                                     >
-                                        {move || detail.get().map(|d| view! {
-                                            <For
-                                                each=move || d.sets.clone()
-                                                key=|s: &bandlog_core::model::SetView| s.id.clone()
-                                                let:set
-                                            >
-                                                <div class="set-row">
-                                                    <span class="set-idx">{set.idx}</span>
-                                                    <span class="set-main">
-                                                        <b>{set.exercise_name.clone()}</b>
-                                                        " " {format!("{} повт", set.reps)}
-                                                        <span class="muted small">
-                                                            {if let Some(w) = set.weight_kg { format!(" · {} кг", w) } else { String::new() }}
-                                                            {if !set.bands.is_empty() { format!(" · резинка ×{}", set.bands.len()) } else { String::new() }}
-                                                            {set.rir.map(|r| format!(" · RIR {r}")).unwrap_or_default()}
-                                                        </span>
-                                                    </span>
-                                                    <span class="load-badge">~{format!("{:.0}", set.peak_load_kg)} кг*</span>
-                                                    <button class="btn-icon" on:click=move |_| delete_set(set.id.clone())>"✕"</button>
-                                                </div>
-                                            </For>
+                                        {move || detail.get().map(|d| {
+                                            // Group sets by exercise; inside a group —
+                                            // logging order (idx/rowid from the backend).
+                                            let mut groups: Vec<(String, String, Vec<bandlog_core::model::SetView>)> = Vec::new();
+                                            for s in d.sets {
+                                                match groups.iter_mut().find(|(id, _, _)| *id == s.exercise_id) {
+                                                    Some((_, _, sets)) => sets.push(s),
+                                                    _ => groups.push((s.exercise_id.clone(), s.exercise_name.clone(), vec![s])),
+                                                }
+                                            }
+                                            view! {
+                                                <For
+                                                    each=move || groups.clone()
+                                                    key=|(id, _, _): &(String, String, Vec<bandlog_core::model::SetView>)| id.clone()
+                                                    let:group
+                                                >
+                                                    {
+                                                        let (_, ex_name, sets) = group;
+                                                        view! {
+                                                            <div class="detail-ex">
+                                                                <h4>{ex_name}</h4>
+                                                                <For
+                                                                    each=move || sets.clone()
+                                                                    key=|s: &bandlog_core::model::SetView| s.id.clone()
+                                                                    let:set
+                                                                >
+                                                                    <div class="set-row">
+                                                                        <span class="set-idx">{set.idx}</span>
+                                                                        <span class="set-main">
+                                                                            <b>{format!("{} повт", set.reps)}</b>
+                                                                            <span class="muted small">
+                                                                                {if let Some(w) = set.weight_kg { format!(" · {} кг", w) } else { String::new() }}
+                                                                                {if !set.bands.is_empty() { format!(" · резинка ×{}", set.bands.len()) } else { String::new() }}
+                                                                                {set.rir.map(|r| format!(" · RIR {r}")).unwrap_or_default()}
+                                                                            </span>
+                                                                        </span>
+                                                                        <span class="load-badge">~{format!("{:.0}", set.peak_load_kg)} кг*</span>
+                                                                        <button class="btn-icon" on:click=move |_| delete_set(set.id.clone())>"✕"</button>
+                                                                    </div>
+                                                                </For>
+                                                            </div>
+                                                        }
+                                                    }
+                                                </For>
+                                            }
                                         })}
                                     </Show>
                                 </div>
