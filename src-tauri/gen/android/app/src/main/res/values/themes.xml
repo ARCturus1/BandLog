@@ -1,6 +1,9 @@
-<resources xmlns:tools="http://schemas.android.com/tools">
-    <!-- Base application theme. -->
-    <style name="Theme.bandlog_tauri" parent="Theme.MaterialComponents.DayNight.NoActionBar">
-        <!-- Customize your theme here. -->
+<resources>
+    <!-- Приложение всегда тёмное (bg: #18181b); системные панели
+         красим в тот же цвет, чтобы отступы insets сливались с контентом. -->
+    <style name="Theme.bandlog_tauri" parent="Theme.MaterialComponents.NoActionBar">
+        <item name="android:windowBackground">@color/bandlog_bg</item>
+        <item name="android:statusBarColor">@color/bandlog_bg</item>
+        <item name="android:navigationBarColor">@color/bandlog_bg</item>
     </style>
 </resources>
