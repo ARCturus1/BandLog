@@ -1,1 +1,7 @@
 /target
+
+# frontend (trunk)
+crates/app/dist/
+
+# apk builds
+apk/
