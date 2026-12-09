@@ -1,7 +1,7 @@
-/* BandLog — тёмная mobile-first тема. Чистый CSS, без Node. */
+/* BandLog — dark mobile-first theme. Pure CSS, no Node. */
 
 :root {
-  /* тёмные нативные попки: списки <select>, скроллбары, спиннеры */
+  /* dark native widgets: <select> lists, scrollbars, spinners */
   color-scheme: dark;
   --bg: #18181b;
   --card: #232329;
@@ -133,7 +133,7 @@ body {
   background: var(--accent);
 }
 
-/* ---------- карточки ---------- */
+/* ---------- cards ---------- */
 
 .card {
   background: var(--card);
@@ -164,7 +164,7 @@ h3 {
   padding: 24px 14px;
 }
 
-/* ---------- ряды/поля ---------- */
+/* ---------- rows/fields ---------- */
 
 .row {
   display: flex;
@@ -187,7 +187,7 @@ h3 {
   gap: 4px;
 }
 
-/* явный фон пунктов списка — фолбэк для WebKitGTK без color-scheme */
+/* explicit list-item background — fallback for WebKitGTK without color-scheme */
 select option,
 optgroup {
   background: var(--card);
@@ -219,7 +219,7 @@ optgroup {
   height: 22px;
 }
 
-/* ---------- кнопки ---------- */
+/* ---------- buttons ---------- */
 
 .btn {
   background: var(--card-2);
@@ -260,7 +260,7 @@ optgroup {
   font-weight: 600;
 }
 
-/* ---------- модальные окна ---------- */
+/* ---------- modals ---------- */
 
 .modal-overlay {
   position: fixed;
@@ -288,6 +288,11 @@ optgroup {
 }
 
 .btn-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  flex-shrink: 0;
   background: transparent;
   border: none;
   color: var(--muted);
@@ -320,7 +325,7 @@ optgroup {
   color: var(--accent);
 }
 
-/* ---------- сет-эдитор ---------- */
+/* ---------- set editor ---------- */
 
 .set-editor {
   gap: 14px;
@@ -421,7 +426,7 @@ optgroup {
   font-size: 14px;
 }
 
-/* ---------- бейджи/строки ---------- */
+/* ---------- badges/rows ---------- */
 
 .badge {
   border-radius: 999px;
@@ -493,9 +498,15 @@ optgroup {
 .ex-row {
   display: flex;
   justify-content: space-between;
+  align-items: center;
   gap: 8px;
   padding: 8px 0;
   border-bottom: 1px solid var(--border);
+}
+
+.ex-row .row {
+  flex-wrap: nowrap;
+  flex-shrink: 0;
 }
 
 .ex-row:last-child {
@@ -510,7 +521,7 @@ optgroup {
   font-size: 13px;
 }
 
-/* ---------- интенсивность ---------- */
+/* ---------- intensity ---------- */
 
 .segmented {
   display: inline-flex;
@@ -549,10 +560,27 @@ optgroup {
   color: #fecdd3;
 }
 
-/* ---------- история ---------- */
+/* ---------- history ---------- */
 
 .workout-card {
   cursor: pointer;
+}
+
+/* Workout card header: text left, badge + cross right,
+   everything centered vertically and non-wrapping. */
+.workout-head {
+  flex-wrap: nowrap;
+  align-items: center;
+}
+
+.workout-info {
+  flex: 1;
+  min-width: 0;
+}
+
+.workout-actions {
+  flex-wrap: nowrap;
+  flex-shrink: 0;
 }
 
 .detail {
@@ -561,7 +589,7 @@ optgroup {
   padding-top: 6px;
 }
 
-/* ---------- инвентарь ---------- */
+/* ---------- inventory ---------- */
 
 .band-card.archived {
   opacity: 0.55;
@@ -592,7 +620,7 @@ optgroup {
   min-height: 44px;
 }
 
-/* ---------- аналитика ---------- */
+/* ---------- analytics ---------- */
 
 .stat-grid {
   display: grid;

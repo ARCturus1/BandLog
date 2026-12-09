@@ -1,4 +1,4 @@
-//! Репозиторий упражнений: каталог + свои.
+//! Exercise repository: catalog + custom.
 
 use bandlog_core::model::{ExerciseDraft, ExerciseView};
 use rusqlite::Connection;
@@ -39,7 +39,7 @@ pub fn save_exercise(conn: &Connection, draft: &ExerciseDraft) -> Result<Exercis
         .unwrap_or_else(|| format!("ex-custom-{}", new_id()));
     let is_custom = if draft.id.is_none() { 1 } else { 0 };
     let equipment = serde_json::to_string(&draft.equipment).unwrap_or_default();
-    // serde_json для enum со snake_case даёт "\"barbell\"" — срезаем кавычки
+    // serde_json for a snake_case enum yields "\"barbell\"" — strip the quotes
     let equipment = equipment.trim_matches('"').to_string();
     conn.execute(
         "INSERT INTO exercise (id, name, muscle_group, equipment, is_custom)
@@ -64,6 +64,35 @@ pub fn archive_exercise(conn: &Connection, exercise_id: &str, archived: bool) ->
         "UPDATE exercise SET archived = ?2 WHERE id = ?1",
         (exercise_id, i64::from(archived)),
     )?;
+    Ok(())
+}
+
+/// Delete a CUSTOM exercise. Catalog entries and exercises referenced by
+/// workout sets cannot be deleted (FK constraint / history loss).
+pub fn delete_exercise(conn: &Connection, exercise_id: &str) -> Result<()> {
+    let is_custom: i64 = conn.query_row(
+        "SELECT is_custom FROM exercise WHERE id = ?1",
+        [exercise_id],
+        |row| row.get(0),
+    )?;
+    if is_custom == 0 {
+        return Err(bandlog_core::Error::Invalid(
+            "нельзя удалить упражнение из каталога".to_string(),
+        )
+        .into());
+    }
+    let used: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM set_entry WHERE exercise_id = ?1",
+        [exercise_id],
+        |row| row.get(0),
+    )?;
+    if used > 0 {
+        return Err(bandlog_core::Error::Invalid(format!(
+            "упражнение используется в {used} подходах — сначала удалите связанные тренировки"
+        ))
+        .into());
+    }
+    conn.execute("DELETE FROM exercise WHERE id = ?1", [exercise_id])?;
     Ok(())
 }
 
@@ -92,7 +121,7 @@ mod tests {
         let saved = save_exercise(db.conn(), &draft).unwrap();
         assert!(saved.is_custom);
         assert_eq!(saved.equipment, Equipment::Kettlebell);
-        // повторный вызов с id — апдейт, не дубль
+        // calling again with an id updates, no duplicate
         let updated = save_exercise(
             db.conn(),
             &ExerciseDraft {
@@ -104,7 +133,86 @@ mod tests {
         )
         .unwrap();
         assert_eq!(updated.name, "Тяга гирьёй");
-        // своё остаётся своим при апдейте
+        // custom stays custom after update
         assert!(updated.is_custom);
+    }
+
+    #[test]
+    fn delete_custom_exercise() {
+        let db = crate::Database::open_in_memory().unwrap();
+        let saved = save_exercise(
+            db.conn(),
+            &ExerciseDraft {
+                id: None,
+                name: "Тяга гирью".into(),
+                muscle_group: None,
+                equipment: Equipment::Kettlebell,
+            },
+        )
+        .unwrap();
+        delete_exercise(db.conn(), &saved.id).unwrap();
+        assert!(
+            !list_exercises(db.conn(), false)
+                .unwrap()
+                .iter()
+                .any(|e| e.id == saved.id)
+        );
+    }
+
+    #[test]
+    fn delete_catalog_exercise_rejected() {
+        let db = crate::Database::open_in_memory().unwrap();
+        let catalog = list_exercises(db.conn(), false).unwrap();
+        let err = delete_exercise(db.conn(), &catalog[0].id).unwrap_err();
+        assert!(err.to_string().contains("каталога"));
+    }
+
+    #[test]
+    fn delete_exercise_in_use_rejected() {
+        let db = crate::Database::open_in_memory().unwrap();
+        let saved = save_exercise(
+            db.conn(),
+            &ExerciseDraft {
+                id: None,
+                name: "Тяга гирью".into(),
+                muscle_group: None,
+                equipment: Equipment::Kettlebell,
+            },
+        )
+        .unwrap();
+        let w = repo_workouts_start(db.conn());
+        repo_workouts_add_set(db.conn(), &w, &saved.id);
+        let err = delete_exercise(db.conn(), &saved.id).unwrap_err();
+        assert!(err.to_string().contains("подходах"));
+    }
+
+    // helpers for the "exercise in use" test
+    fn repo_workouts_start(conn: &Connection) -> bandlog_core::model::WorkoutView {
+        use bandlog_core::model::StartWorkoutArgs;
+        crate::repo::workouts::start_workout(conn, &StartWorkoutArgs::default()).unwrap()
+    }
+
+    fn repo_workouts_add_set(
+        conn: &Connection,
+        w: &bandlog_core::model::WorkoutView,
+        exercise_id: &str,
+    ) {
+        use bandlog_core::model::SetDraft;
+        crate::repo::workouts::add_set(
+            conn,
+            &SetDraft {
+                workout_id: Some(w.id.clone()),
+                exercise_id: exercise_id.to_string(),
+                reps: 5,
+                weight_kg: Some(20.0),
+                bands: vec![],
+                stretch_at_bottom_pct: 0.0,
+                rir: None,
+                tempo_ecc: None,
+                rest_sec: None,
+                note: None,
+            },
+        )
+        .unwrap();
     }
 }

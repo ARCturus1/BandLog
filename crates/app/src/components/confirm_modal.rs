@@ -1,16 +1,16 @@
-//! Модальное окно подтверждения: затемняющая подложка + карточка с
-//! вопросом и кнопками «Отмена» / «Удалить». Заменяет window.confirm —
-//! не блокирует поток и предсказуемо работает в webview.
+//! Confirmation modal: dimmed backdrop + card with the question and
+//! «Cancel» / «Delete» buttons. Replaces window.confirm — does not block
+//! the thread and behaves predictably inside the webview.
 
 use leptos::prelude::*;
 
 #[component]
 pub fn ConfirmModal(
-    /// Текст вопроса.
-    message: String,
-    /// Вызывается при подтверждении.
+    /// Question text (static or reactive view, erased to AnyView).
+    message: AnyView,
+    /// Called on confirm.
     on_confirm: Callback<()>,
-    /// Вызывается при отмене (кнопка «Отмена» или клик по подложке).
+    /// Called on cancel («Cancel» button or backdrop click).
     on_cancel: Callback<()>,
 ) -> impl IntoView {
     view! {

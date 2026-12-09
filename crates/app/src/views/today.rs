@@ -1,5 +1,5 @@
-//! Сегодня / Активная сессия: старт-финиш, интенсивность, лог подходов.
-//! Всё в одном компоненте — без проп-передачи сигналов между компонентами.
+//! Today / active session: start-finish, intensity, set logging.
+//! Everything lives in one component — no prop-passing of signals.
 
 use bandlog_core::domain::intensity::Intensity;
 use bandlog_core::model::{
@@ -24,7 +24,7 @@ pub fn TodayView() -> impl IntoView {
     let (show_editor, set_show_editor) = signal(false);
     let (busy, set_busy) = signal(false);
     let intensity_sig = RwSignal::new(Option::<Intensity>::None);
-    // модалки подтверждения удаления
+    // delete confirmation modals
     let (confirm_discard, set_confirm_discard) = signal(false);
     let (pending_set_del, set_pending_set_del) = signal(Option::<String>::None);
 
@@ -41,7 +41,7 @@ pub fn TodayView() -> impl IntoView {
         });
     };
 
-    // загрузка каталога упражнений и активной сессии при монтировании
+    // load the exercise catalog and the active session on mount
     Effect::new(move |_| {
         spawn_local(async move {
             if let Ok(list) = ipc::get::<Vec<ExerciseView>>("list_exercises").await {
@@ -60,7 +60,7 @@ pub fn TodayView() -> impl IntoView {
         set_busy.set(true);
         let refresh = refresh;
         spawn_local(async move {
-            // Tauri 2: каждый параметр команды — отдельный ключ payload (camelCase)
+            // Tauri 2: every command parameter is a separate payload key (camelCase)
             match ipc::call::<_, WorkoutView>(
                 "start_workout",
                 &serde_json::json!({ "args": StartWorkoutArgs::default() }),
@@ -89,8 +89,8 @@ pub fn TodayView() -> impl IntoView {
         });
     };
 
-    // Удаление тренировки (каскадом уходят все подходы) — вызывается
-    // из модалки подтверждения; window.confirm не используем.
+    // Delete the workout (sets cascade away) — called from the confirmation
+    // modal; window.confirm is not used.
     let discard = move || {
         let Some(w) = active.get() else { return };
         let refresh = refresh;
@@ -122,7 +122,7 @@ pub fn TodayView() -> impl IntoView {
         });
     });
 
-    // Удаление подхода — сначала модалка подтверждения, удаление по confirm.
+    // Delete set — confirmation modal first, deletion on confirm.
     let delete_set = Callback::new(move |id: String| {
         set_pending_set_del.set(Some(id));
     });
@@ -138,7 +138,7 @@ pub fn TodayView() -> impl IntoView {
         });
     };
 
-    // группы подходов: (exercise_name, [SetView])
+    // set groups: (exercise_name, [SetView])
     let groups = Memo::new(move |_| {
         let mut out: Vec<(String, Vec<SetView>)> = Vec::new();
         if let Some(w) = active.get() {
@@ -152,8 +152,8 @@ pub fn TodayView() -> impl IntoView {
         out
     });
 
-    // Последний подход выбранного упражнения — для предзаполнения веса
-    // (прогрессия: следующий подход стартует с прошлого веса).
+    // Last set of the selected exercise — for weight prefill
+    // (progression: the next set starts from the previous weight).
     let last_set = Memo::new(move |_| {
         let ex = selected_ex.get();
         active
@@ -166,7 +166,7 @@ pub fn TodayView() -> impl IntoView {
             <Show
                 when=move || active.get().is_none()
                 fallback=move || view! {
-                    // ---------- панель активной сессии ----------
+                    // ---------- active session panel ----------
                     <div class="card">
                         <div class="row spread">
                             <div>
@@ -198,7 +198,7 @@ pub fn TodayView() -> impl IntoView {
                         </button>
                     </div>
 
-                    // ---------- выбор упражнения + кнопка подхода ----------
+                    // ---------- exercise selection + set button ----------
                     <div class="card">
                         <label class="field">
                             <span class="muted">"Упражнение"</span>
@@ -229,10 +229,10 @@ pub fn TodayView() -> impl IntoView {
                         />
                     </Show>
 
-                    // ---------- список подходов ----------
-                    // Ключ группы включает число подходов: при добавлении/удалении
-                    // Leptos пересоздаёт карточку со свежими данными (при неизменном
-                    // ключе For показывает устаревший снимок вложенного списка).
+                    // ---------- set list ----------
+                    // The group key includes the set count: on add/remove Leptos
+                    // rebuilds the card with fresh data (with an unchanged key,
+                    // For would keep showing a stale snapshot of the nested list).
                     <For
                         each=move || groups.get()
                         key=|(name, sets): &(String, Vec<SetView>)| format!("{name}:{}", sets.len())
@@ -256,7 +256,7 @@ pub fn TodayView() -> impl IntoView {
                     </For>
                 }
             >
-                // ---------- нет активной сессии ----------
+                // ---------- no active session ----------
                 <div class="card start-card">
                     <h2>"Нет активной тренировки"</h2>
                     <p class="muted">"Один тап — и можно логировать подходы."</p>
@@ -270,10 +270,10 @@ pub fn TodayView() -> impl IntoView {
                 </div>
             </Show>
 
-            // ---------- модалки подтверждения ----------
+            // ---------- confirmation modals ----------
             <Show when=move || confirm_discard.get()>
                 <ConfirmModal
-                    message="Удалить тренировку и все подходы?".to_string()
+                    message="Удалить тренировку и все подходы?".to_string().into_any()
                     on_confirm=Callback::new(move |_| {
                         set_confirm_discard.set(false);
                         discard();
@@ -283,10 +283,10 @@ pub fn TodayView() -> impl IntoView {
             </Show>
             <Show when=move || pending_set_del.get().is_some()>
                 <ConfirmModal
-                    message="Удалить подход?".to_string()
+                    message="Удалить подход?".to_string().into_any()
                     on_confirm=Callback::new(move |_| {
-                        // confirm_delete_set() синхронно читает pending_set_del,
-                        // поэтому очищаем сигнал ПОСЛЕ вызова.
+                        // confirm_delete_set() reads pending_set_del synchronously,
+                        // so clear the signal AFTER the call.
                         confirm_delete_set();
                         set_pending_set_del.set(None);
                     })
@@ -323,15 +323,27 @@ fn SetRow(set: SetView, on_delete: Callback<String>) -> impl IntoView {
 }
 
 pub fn fmt_date(rfc3339: &str) -> String {
-    // "2026-02-14T10:33:01..." → "14.02.2026 10:33"
-    if rfc3339.len() >= 16 {
-        let d = &rfc3339[8..10];
-        let m = &rfc3339[5..7];
-        let y = &rfc3339[0..4];
-        let hh = &rfc3339[11..13];
-        let mm = &rfc3339[14..16];
-        format!("{d}.{m}.{y} {hh}:{mm}")
-    } else {
-        rfc3339.to_string()
+    // Timestamps are stored in UTC; parse via JS Date so the components
+    // are rendered in the device's LOCAL timezone.
+    let d = js_sys::Date::new(&wasm_bindgen::JsValue::from_str(rfc3339));
+    if d.get_time().is_nan() {
+        // Fallback for a string without timezone / invalid format.
+        if rfc3339.len() >= 16 {
+            let day = &rfc3339[8..10];
+            let m = &rfc3339[5..7];
+            let y = &rfc3339[0..4];
+            let hh = &rfc3339[11..13];
+            let mm = &rfc3339[14..16];
+            return format!("{day}.{m}.{y} {hh}:{mm}");
+        }
+        return rfc3339.to_string();
     }
+    format!(
+        "{:02}.{:02}.{:04} {:02}:{:02}",
+        d.get_date(),
+        d.get_month() + 1,
+        d.get_full_year(),
+        d.get_hours(),
+        d.get_minutes()
+    )
 }

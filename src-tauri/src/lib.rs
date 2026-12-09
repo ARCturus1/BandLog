@@ -1,5 +1,5 @@
-//! BandLog — нативная сторона: тонкий командный слой над bandlog-db.
-//! Валидация через serde (deny_unknown_fields), расчёт нагрузки — в core.
+//! BandLog — native side: a thin command layer over bandlog-db.
+//! Validation via serde (deny_unknown_fields); load computation lives in core.
 
 mod commands;
 
@@ -8,7 +8,7 @@ use std::sync::Mutex;
 use bandlog_db::Database;
 use tauri::Manager;
 
-/// Состояние приложения: одна SQLite-база под мьютексом.
+/// Application state: a single SQLite database under a mutex.
 pub struct AppState {
     pub db: Mutex<Database>,
 }
@@ -17,8 +17,8 @@ pub struct AppState {
 pub fn run() {
     tauri::Builder::default()
         .setup(|app| {
-            // БД живёт в appDataDir — путьresolver'ом, не хардкод
-            // (на мобильных путь другой, переживает обновления приложения).
+            // The DB lives in appDataDir — resolved via the path resolver,
+            // not hardcoded (mobile path differs; survives app updates).
             let dir = app.path().app_data_dir()?;
             std::fs::create_dir_all(&dir)?;
             let db = Database::open(&dir.join("bandlog.sqlite3"))?;
@@ -26,16 +26,17 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
-            // Инвентарь
+            // Inventory
             commands::list_bands,
             commands::save_band,
             commands::archive_band,
             commands::delete_band,
             commands::add_calibration,
-            // Упражнения
+            // Exercises
             commands::list_exercises,
             commands::save_exercise,
-            // Сессия
+            commands::delete_exercise,
+            // Session
             commands::start_workout,
             commands::get_active_workout,
             commands::add_set,
@@ -44,7 +45,7 @@ pub fn run() {
             commands::finish_workout,
             commands::discard_workout,
             commands::set_workout_intensity,
-            // История и аналитика
+            // History and analytics
             commands::list_workouts,
             commands::workout_detail,
             commands::exercise_history,

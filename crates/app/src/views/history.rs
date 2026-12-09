@@ -1,4 +1,4 @@
-//! История: список тренировок → карточка с всеми сетами.
+//! History: workout list -> card with all sets.
 
 use bandlog_core::domain::intensity::Intensity;
 use bandlog_core::model::{WorkoutFilter, WorkoutSummary, WorkoutView};
@@ -16,7 +16,7 @@ pub fn HistoryView() -> impl IntoView {
     let (workouts, set_workouts) = signal(Vec::<WorkoutSummary>::new());
     let (open_id, set_open_id) = signal(Option::<String>::None);
     let (detail, set_detail) = signal(Option::<WorkoutView>::None);
-    // модалки подтверждения удаления
+    // delete confirmation modals
     let (pending_set_del, set_pending_set_del) = signal(Option::<String>::None);
     let (pending_wk_del, set_pending_wk_del) = signal(Option::<String>::None);
 
@@ -65,7 +65,7 @@ pub fn HistoryView() -> impl IntoView {
         }
     };
 
-    // Удаление подхода — сначала модалка подтверждения.
+    // Delete set — confirmation modal first.
     let delete_set = move |set_id: String| {
         set_pending_set_del.set(Some(set_id));
     };
@@ -91,7 +91,7 @@ pub fn HistoryView() -> impl IntoView {
         });
     };
 
-    // Удаление тренировки (каскадом уходят все подходы) — из модалки.
+    // Delete workout (sets cascade away) — from the modal.
     let confirm_delete_workout = move || {
         let Some(id) = pending_wk_del.get() else {
             return;
@@ -137,8 +137,8 @@ pub fn HistoryView() -> impl IntoView {
                     let wid_del = wid.clone();
                     view! {
                         <div class="card workout-card" on:click=move |_| toggle_open(wid.clone())>
-                            <div class="row spread">
-                                <div>
+                            <div class="row spread workout-head">
+                                <div class="workout-info">
                                     <b>{fmt_date(&w.started_at)}</b>
                                     <div class="muted small">
                                         {format!("{} подходов · {:.0} кг тоннаж", w.sets_count, w.volume_kg)}
@@ -146,7 +146,7 @@ pub fn HistoryView() -> impl IntoView {
                                         {(if w.finished_at.is_none() { " · идёт" } else { "" }).to_string()}
                                     </div>
                                 </div>
-                                <div class="row">
+                                <div class="row workout-actions">
                                     <IntensityBadge intensity=w.intensity />
                                     <button
                                         class="btn-icon"
@@ -198,13 +198,13 @@ pub fn HistoryView() -> impl IntoView {
                 <div class="card muted">"Пока пусто — проведите первую тренировку."</div>
             </Show>
 
-            // ---------- модалки подтверждения ----------
+            // ---------- confirmation modals ----------
             <Show when=move || pending_set_del.get().is_some()>
                 <ConfirmModal
-                    message="Удалить подход?".to_string()
+                    message="Удалить подход?".to_string().into_any()
                     on_confirm=Callback::new(move |_| {
-                        // confirm_delete_set() синхронно читает pending_set_del,
-                        // поэтому очищаем сигнал ПОСЛЕ вызова.
+                        // confirm_delete_set() reads pending_set_del synchronously,
+                        // so clear the signal AFTER the call.
                         confirm_delete_set();
                         set_pending_set_del.set(None);
                     })
@@ -213,10 +213,10 @@ pub fn HistoryView() -> impl IntoView {
             </Show>
             <Show when=move || pending_wk_del.get().is_some()>
                 <ConfirmModal
-                    message="Удалить тренировку и все подходы?".to_string()
+                    message="Удалить тренировку и все подходы?".to_string().into_any()
                     on_confirm=Callback::new(move |_| {
-                        // confirm_delete_workout() синхронно читает pending_wk_del,
-                        // поэтому очищаем сигнал ПОСЛЕ вызова.
+                        // confirm_delete_workout() reads pending_wk_del synchronously,
+                        // so clear the signal AFTER the call.
                         confirm_delete_workout();
                         set_pending_wk_del.set(None);
                     })

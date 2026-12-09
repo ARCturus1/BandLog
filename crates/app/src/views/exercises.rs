@@ -1,9 +1,10 @@
-//! Упражнения: каталог + свои, с тегом equipment.
+//! Exercises: catalog + custom, tagged with equipment.
 
 use bandlog_core::model::{Equipment, ExerciseDraft, ExerciseView};
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 
+use crate::components::confirm_modal::ConfirmModal;
 use crate::ipc;
 
 fn equipment_label(e: Equipment) -> &'static str {
@@ -38,6 +39,9 @@ pub fn ExercisesView() -> impl IntoView {
     let (muscle, set_muscle) = signal(String::new());
     let (equipment, set_equipment) = signal(Equipment::Mixed);
     let (error, set_error) = signal(String::new());
+    // custom exercise deletion: id in the confirmation modal + error
+    let (pending_del, set_pending_del) = signal(Option::<String>::None);
+    let (del_error, set_del_error) = signal(String::new());
 
     let load = {
         move || {
@@ -80,6 +84,37 @@ pub fn ExercisesView() -> impl IntoView {
             }
         });
     };
+
+    // Delete a custom exercise — from the confirmation modal.
+    let confirm_delete = move || {
+        let Some(id) = pending_del.get() else {
+            return;
+        };
+        let load = load;
+        spawn_local(async move {
+            match ipc::call::<_, ()>("delete_exercise", &serde_json::json!({ "exerciseId": id }))
+                .await
+            {
+                Ok(()) => {
+                    set_del_error.set(String::new());
+                    load();
+                }
+                Err(e) => set_del_error.set(e),
+            }
+        });
+    };
+
+    // modal text — includes the exercise name
+    let del_message = Memo::new(move |_| {
+        let id = pending_del.get();
+        let name = exercises
+            .get()
+            .iter()
+            .find(|e| Some(&e.id) == id.as_ref())
+            .map(|e| e.name.clone())
+            .unwrap_or_default();
+        format!("Удалить упражнение «{name}»?")
+    });
 
     view! {
         <div class="view">
@@ -131,6 +166,9 @@ pub fn ExercisesView() -> impl IntoView {
             </Show>
 
             <div class="card">
+                <Show when=move || !del_error.get().is_empty()>
+                    <div class="error">{move || del_error.get()}</div>
+                </Show>
                 <For
                     each=move || exercises.get()
                     key=|e: &ExerciseView| e.id.clone()
@@ -138,14 +176,45 @@ pub fn ExercisesView() -> impl IntoView {
                 >
                     <div class="ex-row">
                         <span>{ex.name.clone()}</span>
-                        <span class="muted small">
-                            {ex.muscle_group.clone().unwrap_or_default()}
-                            " · " {equipment_label(ex.equipment)}
-                            {if ex.is_custom { " · своё" } else { "" }}
+                        <span class="row">
+                            <span class="muted small">
+                                {ex.muscle_group.clone().unwrap_or_default()}
+                                " · " {equipment_label(ex.equipment)}
+                                {if ex.is_custom { " · своё" } else { "" }}
+                            </span>
+                            <Show when=move || ex.is_custom>
+                                {
+                                    let ex_id = ex.id.clone();
+                                    view! {
+                                        <button
+                                            class="btn-icon"
+                                            title="Удалить упражнение"
+                                            on:click=move |ev| {
+                                                ev.stop_propagation();
+                                                set_del_error.set(String::new());
+                                                set_pending_del.set(Some(ex_id.clone()));
+                                            }
+                                        >"✕"</button>
+                                    }
+                                }
+                            </Show>
                         </span>
                     </div>
                 </For>
             </div>
+
+            <Show when=move || pending_del.get().is_some()>
+                <ConfirmModal
+                    message=view! { <span>{move || del_message.get()}</span> }.into_any()
+                    on_confirm=Callback::new(move |_| {
+                        // confirm_delete() reads pending_del synchronously,
+                        // so clear the signal AFTER the call.
+                        confirm_delete();
+                        set_pending_del.set(None);
+                    })
+                    on_cancel=Callback::new(move |_| set_pending_del.set(None))
+                />
+            </Show>
         </div>
     }
 }

@@ -1,5 +1,5 @@
-//! Тонкий командный слой: сериализация → домен → транзакция.
-//! Никакой бизнес-логики здесь нет — всё в bandlog-core / bandlog-db.
+//! Thin command layer: serialization -> domain -> transaction.
+//! No business logic here — it all lives in bandlog-core / bandlog-db.
 
 use bandlog_core::model::{
     BandDraft, BandView, CalibrationArgs, DashboardView, ExerciseDraft, ExerciseView,
@@ -23,7 +23,7 @@ fn map_err<E: std::fmt::Display>(e: E) -> String {
     e.to_string()
 }
 
-// ---------------------------------------------------------------- Инвентарь
+// ---------------------------------------------------------------- Inventory
 
 #[tauri::command]
 pub fn list_bands(state: State<'_, AppState>, include_archived: Option<bool>) -> R<Vec<BandView>> {
@@ -58,7 +58,7 @@ pub fn add_calibration(
     repo::bands::add_calibration(db.conn(), &args).map_err(map_err)
 }
 
-// -------------------------------------------------------------- Упражнения
+// -------------------------------------------------------------- Exercises
 
 #[tauri::command]
 pub fn list_exercises(
@@ -75,7 +75,13 @@ pub fn save_exercise(state: State<'_, AppState>, draft: ExerciseDraft) -> R<Exer
     repo::exercises::save_exercise(db.conn(), &draft).map_err(map_err)
 }
 
-// ------------------------------------------------------------------ Сессия
+#[tauri::command]
+pub fn delete_exercise(state: State<'_, AppState>, exercise_id: String) -> R<()> {
+    let db = lock(&state).map_err(map_err)?;
+    repo::exercises::delete_exercise(db.conn(), &exercise_id).map_err(map_err)
+}
+
+// ----------------------------------------------------------------- Session
 
 #[tauri::command]
 pub fn start_workout(state: State<'_, AppState>, args: StartWorkoutArgs) -> R<WorkoutView> {
@@ -125,7 +131,7 @@ pub fn set_workout_intensity(state: State<'_, AppState>, args: SetIntensityArgs)
     repo::workouts::set_workout_intensity(db.conn(), &args).map_err(map_err)
 }
 
-// ------------------------------------------------------ История/аналитика
+// ------------------------------------------------------ History/analytics
 
 #[tauri::command]
 pub fn list_workouts(state: State<'_, AppState>, filter: WorkoutFilter) -> R<Vec<WorkoutSummary>> {
