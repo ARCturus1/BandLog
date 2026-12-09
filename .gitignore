@@ -5,3 +5,6 @@ crates/app/dist/
 
 # apk builds
 apk/
+
+# release signing (keep a backup of the keystore!)
+bandlog-release.keystore
