@@ -29,5 +29,8 @@ web-sys = { version = "0.3", features = [
   "InputEvent",
   "Location",
   "Storage",
+  "ScrollIntoViewOptions",
+  "ScrollBehavior",
+  "ScrollLogicalPosition",
   "console",
 ] }

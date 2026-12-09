@@ -28,6 +28,10 @@ pub fn InventoryView() -> impl IntoView {
     let (form_open, set_form_open) = signal(false);
     let form = RwSignal::new(BandForm::default());
     let (error, set_error) = signal(String::new());
+    // id of the band whose edit form is open — used to scroll the inline
+    // form to the center of the viewport (see BandCard). Kept separate from
+    // the form fields so typing does not re-trigger the scroll.
+    let (editing_target, set_editing_target) = signal(Option::<String>::None);
 
     let open_new = move |_| {
         form.set(BandForm {
@@ -35,10 +39,12 @@ pub fn InventoryView() -> impl IntoView {
             ..Default::default()
         });
         set_error.set(String::new());
+        set_editing_target.set(None);
         set_form_open.set(true);
     };
 
     let open_edit = move |b: BandView| {
+        set_editing_target.set(Some(b.id.clone()));
         form.set(BandForm {
             id: Some(b.id),
             name: b.name,
@@ -172,6 +178,7 @@ pub fn InventoryView() -> impl IntoView {
                     form_open=form_open
                     form=form
                     form_error=error
+                    editing_target=editing_target
                     save=save
                     cancel=cancel_form
                 />
@@ -261,6 +268,8 @@ fn BandCard(
     form: RwSignal<BandForm>,
     /// Form-level error signal (distinct from the local calibration error).
     form_error: ReadSignal<String>,
+    /// id of the band whose edit form is open (drives the scroll-to-center).
+    editing_target: ReadSignal<Option<String>>,
     save: Callback<()>,
     cancel: Callback<()>,
 ) -> impl IntoView {
@@ -297,6 +306,22 @@ fn BandCard(
     // Copy-обработчик id: обработчики внутри реактивных детей Show должны
     // захватывать только Copy-значения (иначе children-замыкание станет FnOnce).
     let band_id_sig: RwSignal<String> = RwSignal::new(band.id.clone());
+
+    // Scroll the inline edit form to the center of the viewport when it
+    // opens for this band. Depends only on editing_target/form_open —
+    // typing in the form fields must not re-trigger the scroll.
+    let form_ref: NodeRef<leptos::html::Div> = NodeRef::default();
+    Effect::new(move |_| {
+        let opens_here = form_open.get()
+            && editing_target.get().as_deref() == Some(band_id_sig.get_untracked().as_str());
+        if opens_here && let Some(node) = form_ref.get() {
+            let el: &web_sys::Element = node.as_ref();
+            let opts = web_sys::ScrollIntoViewOptions::new();
+            opts.set_behavior(web_sys::ScrollBehavior::Smooth);
+            opts.set_block(web_sys::ScrollLogicalPosition::Center);
+            el.scroll_into_view_with_scroll_into_view_options(&opts);
+        }
+    });
 
     let add_point = move |_| {
         let (Ok(pct), Ok(kg)) = (
@@ -368,7 +393,9 @@ fn BandCard(
                         && form.get().id.as_deref() == Some(band_id_sig.get_untracked().as_str())
                 }
             >
-                <BandFormCard form=form error=form_error save=save cancel=cancel />
+                <div node_ref=form_ref>
+                    <BandFormCard form=form error=form_error save=save cancel=cancel />
+                </div>
             </Show>
 
             <Show when=is_open>
