@@ -1,0 +1,303 @@
+//! Репозиторий резинок: CRUD + калибровка.
+
+use bandlog_core::model::{BandDraft, BandView, CalibrationArgs};
+use rusqlite::Connection;
+
+use crate::{Result, new_id};
+
+pub fn list_bands(conn: &Connection, include_archived: bool) -> Result<Vec<BandView>> {
+    let sql = format!(
+        "SELECT b.id, b.name, b.color, b.length_mm, b.min_kg, b.max_kg, b.max_stretch, \
+         b.archived, b.notes, \
+         (SELECT json_group_array(json_object( \
+             'stretchPct', c.stretch_pct, 'tensionKg', c.tension_kg)) \
+          FROM band_calibration c WHERE c.band_id = b.id) \
+         FROM band b {} ORDER BY b.min_kg, b.name",
+        if include_archived {
+            ""
+        } else {
+            "WHERE b.archived = 0"
+        }
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt
+        .query_map([], |row| {
+            let calibration_json: String = row.get(9)?;
+            Ok(BandView {
+                id: row.get(0)?,
+                name: row.get(1)?,
+                color: row.get(2)?,
+                length_mm: row.get(3)?,
+                min_kg: row.get(4)?,
+                max_kg: row.get(5)?,
+                max_stretch: row.get(6)?,
+                archived: row.get::<_, i64>(7)? != 0,
+                notes: row.get(8)?,
+                calibration: serde_json::from_str(&calibration_json).unwrap_or_default(),
+            })
+        })?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
+pub fn save_band(conn: &Connection, draft: &BandDraft) -> Result<BandView> {
+    let id = draft.id.clone().unwrap_or_else(new_id);
+    conn.execute(
+        "INSERT INTO band (id, name, color, length_mm, min_kg, max_kg, max_stretch, notes)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+         ON CONFLICT(id) DO UPDATE SET
+           name = excluded.name,
+           color = excluded.color,
+           length_mm = excluded.length_mm,
+           min_kg = excluded.min_kg,
+           max_kg = excluded.max_kg,
+           max_stretch = excluded.max_stretch,
+           notes = excluded.notes",
+        (
+            &id,
+            &draft.name,
+            &draft.color,
+            &draft.length_mm,
+            draft.min_kg,
+            draft.max_kg,
+            draft.max_stretch,
+            &draft.notes,
+        ),
+    )?;
+    Ok(list_bands(conn, true)?
+        .into_iter()
+        .find(|b| b.id == id)
+        .ok_or(bandlog_core::Error::Invalid(format!(
+            "band {id} пропала после save"
+        )))?
+        .clone())
+}
+
+pub fn archive_band(conn: &Connection, band_id: &str, archived: bool) -> Result<()> {
+    conn.execute(
+        "UPDATE band SET archived = ?2 WHERE id = ?1",
+        (band_id, i64::from(archived)),
+    )?;
+    Ok(())
+}
+
+/// Удалить резинку. Если она используется в истории подходов — ошибка:
+/// иначе пересчёт старого сета упадёт с BandNotFound. Мягкий путь — архивация.
+pub fn delete_band(conn: &Connection, band_id: &str) -> Result<()> {
+    // bands_json хранится camelCase'ом (BandSel => bandId)
+    let used: bool = conn
+        .query_row(
+            "SELECT EXISTS(
+               SELECT 1 FROM set_entry s, json_each(s.bands_json) j
+               WHERE json_extract(j.value, '$.bandId') = ?1)",
+            [band_id],
+            |row| row.get(0),
+        )
+        // SQLite без JSON1 или битый JSON в истории — не удаляем вслепую
+        .map_err(|e| {
+            bandlog_core::Error::Invalid(format!(
+                "не удалось проверить использования резинки {band_id}: {e}"
+            ))
+        })?;
+    if used {
+        return Err(bandlog_core::Error::Invalid(format!(
+            "резинка {band_id} используется в истории; архивируйте вместо удаления"
+        ))
+        .into());
+    }
+    conn.execute("DELETE FROM band WHERE id = ?1", [band_id])?;
+    Ok(())
+}
+
+/// Upsert точек калибровки; возвращает весь список точек резинки.
+pub fn add_calibration(
+    conn: &Connection,
+    args: &CalibrationArgs,
+) -> Result<Vec<bandlog_core::domain::band::CalibPoint>> {
+    let now = crate::now_rfc3339();
+    let tx = conn.unchecked_transaction()?;
+    for p in &args.points {
+        tx.execute(
+            "INSERT INTO band_calibration (band_id, stretch_pct, tension_kg, measured_on)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(band_id, stretch_pct) DO UPDATE SET
+               tension_kg = excluded.tension_kg,
+               measured_on = excluded.measured_on",
+            (&args.band_id, p.stretch_pct, p.tension_kg, &now),
+        )?;
+    }
+    tx.commit()?;
+
+    let mut stmt = conn.prepare(
+        "SELECT stretch_pct, tension_kg FROM band_calibration \
+         WHERE band_id = ?1 ORDER BY stretch_pct",
+    )?;
+    let points = stmt
+        .query_map([&args.band_id], |row| {
+            Ok(bandlog_core::domain::band::CalibPoint {
+                stretch_pct: row.get(0)?,
+                tension_kg: row.get(1)?,
+            })
+        })?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    Ok(points)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn draft(name: &str, min: f64, max: f64) -> BandDraft {
+        BandDraft {
+            id: None,
+            name: name.into(),
+            color: None,
+            length_mm: None,
+            min_kg: min,
+            max_kg: max,
+            max_stretch: 1.0,
+            notes: None,
+        }
+    }
+
+    #[test]
+    fn save_and_list() {
+        let db = crate::Database::open_in_memory().unwrap();
+        let b = save_band(db.conn(), &draft("L3 жёлтая", 8.0, 20.0)).unwrap();
+        assert!(!b.id.is_empty());
+        assert!(!b.archived);
+        let list = list_bands(db.conn(), false).unwrap();
+        assert_eq!(list.len(), 1);
+    }
+
+    #[test]
+    fn update_existing_band() {
+        let db = crate::Database::open_in_memory().unwrap();
+        let mut b = save_band(db.conn(), &draft("L3", 8.0, 20.0)).unwrap();
+        b.name = "L3 новая".into();
+        let updated = save_band(db.conn(), &b.clone().into_draft()).unwrap();
+        assert_eq!(updated.name, "L3 новая");
+        assert_eq!(list_bands(db.conn(), false).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn archive_hides_from_active() {
+        let db = crate::Database::open_in_memory().unwrap();
+        let b = save_band(db.conn(), &draft("L2", 5.0, 12.0)).unwrap();
+        archive_band(db.conn(), &b.id, true).unwrap();
+        assert!(list_bands(db.conn(), false).unwrap().is_empty());
+        assert_eq!(list_bands(db.conn(), true).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn calibration_roundtrip() {
+        let db = crate::Database::open_in_memory().unwrap();
+        let b = save_band(db.conn(), &draft("L3", 8.0, 20.0)).unwrap();
+        let args = CalibrationArgs {
+            band_id: b.id.clone(),
+            points: vec![
+                bandlog_core::domain::band::CalibPoint {
+                    stretch_pct: 60.0,
+                    tension_kg: 14.0,
+                },
+                bandlog_core::domain::band::CalibPoint {
+                    stretch_pct: 30.0,
+                    tension_kg: 6.0,
+                },
+            ],
+        };
+        let points = add_calibration(db.conn(), &args).unwrap();
+        // отсортированы по stretch_pct
+        assert_eq!(points[0].stretch_pct, 30.0);
+        assert_eq!(points[1].stretch_pct, 60.0);
+        // upert: то же stretch_pct — замена, не дубль
+        let args2 = CalibrationArgs {
+            band_id: b.id.clone(),
+            points: vec![bandlog_core::domain::band::CalibPoint {
+                stretch_pct: 30.0,
+                tension_kg: 7.0,
+            }],
+        };
+        let points = add_calibration(db.conn(), &args2).unwrap();
+        assert_eq!(points.len(), 2);
+        assert_eq!(points[0].tension_kg, 7.0);
+    }
+
+    // BandView → BandDraft для тестов
+    trait IntoDraft {
+        fn into_draft(self) -> BandDraft;
+    }
+    impl IntoDraft for BandView {
+        fn into_draft(self) -> BandDraft {
+            BandDraft {
+                id: Some(self.id),
+                name: self.name,
+                color: self.color,
+                length_mm: self.length_mm,
+                min_kg: self.min_kg,
+                max_kg: self.max_kg,
+                max_stretch: self.max_stretch,
+                notes: self.notes,
+            }
+        }
+    }
+
+    #[test]
+    fn delete_unused_band_ok() {
+        let db = crate::Database::open_in_memory().unwrap();
+        let b = save_band(db.conn(), &draft("L2", 5.0, 12.0)).unwrap();
+        delete_band(db.conn(), &b.id).unwrap();
+        assert!(list_bands(db.conn(), true).unwrap().is_empty());
+    }
+
+    #[test]
+    fn delete_band_used_in_history_is_blocked() {
+        let db = crate::Database::open_in_memory().unwrap();
+        let b = save_band(db.conn(), &draft("L3", 8.0, 20.0)).unwrap();
+        // тренировка с подходом на этой резинке
+        let ex = crate::repo::exercises::save_exercise(
+            db.conn(),
+            &bandlog_core::model::ExerciseDraft {
+                id: Some("ex-1".into()),
+                name: "Тяга".into(),
+                muscle_group: None,
+                equipment: bandlog_core::model::Equipment::Band,
+            },
+        )
+        .unwrap();
+        let w = crate::repo::workouts::start_workout(
+            db.conn(),
+            &bandlog_core::model::StartWorkoutArgs::default(),
+        )
+        .unwrap();
+        crate::repo::workouts::add_set(
+            db.conn(),
+            &bandlog_core::model::SetDraft {
+                workout_id: Some(w.id),
+                exercise_id: ex.id,
+                weight_kg: None,
+                bands: vec![bandlog_core::domain::load::BandSel {
+                    band_id: b.id.clone(),
+                    stretch_pct: 60.0,
+                }],
+                stretch_at_bottom_pct: 0.0,
+                reps: 10,
+                rir: None,
+                tempo_ecc: None,
+                rest_sec: None,
+                note: None,
+            },
+        )
+        .unwrap();
+
+        let e = delete_band(db.conn(), &b.id).unwrap_err();
+        assert!(matches!(
+            e,
+            crate::DbError::Core(bandlog_core::Error::Invalid(_))
+        ));
+        // резинка на месте, архивация — мягкий путь
+        assert_eq!(list_bands(db.conn(), true).unwrap().len(), 1);
+        archive_band(db.conn(), &b.id, true).unwrap();
+        assert!(list_bands(db.conn(), false).unwrap().is_empty());
+    }
+}

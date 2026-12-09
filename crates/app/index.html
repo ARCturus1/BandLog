@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="ru">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <title>BandLog</title>
+    <link
+      data-trunk
+      rel="rust"
+      data-bin="bandlog-app"
+      data-wasm-opt-params="--enable-bulk-memory --enable-nontrapping-float-to-int --enable-sign-ext --enable-reference-types --enable-mutable-globals"
+    />
+    <link data-trunk rel="css" href="src/style.css" />
+  </head>
+  <body>
+    <script>
+      // JS-мост WASM ↔ Tauri: тонкий shim поверх global Tauri API.
+      window.__ipc__ = {
+        invoke: (cmd, args) => {
+          if (!window.__TAURI__ || !window.__TAURI__.core) {
+            return Promise.reject(new Error("Tauri API недоступен (запуск вне Tauri?)"));
+          }
+          return window.__TAURI__.core.invoke(cmd, args ?? {});
+        },
+      };
+    </script>
+  </body>
+</html>

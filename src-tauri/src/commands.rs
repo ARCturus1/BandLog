@@ -1,0 +1,157 @@
+//! Тонкий командный слой: сериализация → домен → транзакция.
+//! Никакой бизнес-логики здесь нет — всё в bandlog-core / bandlog-db.
+
+use bandlog_core::model::{
+    BandDraft, BandView, CalibrationArgs, DashboardView, ExerciseDraft, ExerciseView,
+    FinishWorkoutArgs, HistoryPoint, SetDraft, SetIntensityArgs, SetView, StartWorkoutArgs,
+    WorkoutFilter, WorkoutSummary, WorkoutView,
+};
+use bandlog_db::repo;
+use tauri::State;
+
+use crate::AppState;
+
+type R<T> = Result<T, String>;
+
+fn lock<'a>(
+    state: &'a tauri::State<'a, AppState>,
+) -> R<std::sync::MutexGuard<'a, bandlog_db::Database>> {
+    state.db.lock().map_err(|e| e.to_string())
+}
+
+fn map_err<E: std::fmt::Display>(e: E) -> String {
+    e.to_string()
+}
+
+// ---------------------------------------------------------------- Инвентарь
+
+#[tauri::command]
+pub fn list_bands(state: State<'_, AppState>, include_archived: Option<bool>) -> R<Vec<BandView>> {
+    let db = lock(&state).map_err(map_err)?;
+    repo::bands::list_bands(db.conn(), include_archived.unwrap_or(false)).map_err(map_err)
+}
+
+#[tauri::command]
+pub fn save_band(state: State<'_, AppState>, draft: BandDraft) -> R<BandView> {
+    let db = lock(&state).map_err(map_err)?;
+    repo::bands::save_band(db.conn(), &draft).map_err(map_err)
+}
+
+#[tauri::command]
+pub fn archive_band(state: State<'_, AppState>, band_id: String, archived: bool) -> R<()> {
+    let db = lock(&state).map_err(map_err)?;
+    repo::bands::archive_band(db.conn(), &band_id, archived).map_err(map_err)
+}
+
+#[tauri::command]
+pub fn delete_band(state: State<'_, AppState>, band_id: String) -> R<()> {
+    let db = lock(&state).map_err(map_err)?;
+    repo::bands::delete_band(db.conn(), &band_id).map_err(map_err)
+}
+
+#[tauri::command]
+pub fn add_calibration(
+    state: State<'_, AppState>,
+    args: CalibrationArgs,
+) -> R<Vec<bandlog_core::domain::band::CalibPoint>> {
+    let db = lock(&state).map_err(map_err)?;
+    repo::bands::add_calibration(db.conn(), &args).map_err(map_err)
+}
+
+// -------------------------------------------------------------- Упражнения
+
+#[tauri::command]
+pub fn list_exercises(
+    state: State<'_, AppState>,
+    include_archived: Option<bool>,
+) -> R<Vec<ExerciseView>> {
+    let db = lock(&state).map_err(map_err)?;
+    repo::exercises::list_exercises(db.conn(), include_archived.unwrap_or(false)).map_err(map_err)
+}
+
+#[tauri::command]
+pub fn save_exercise(state: State<'_, AppState>, draft: ExerciseDraft) -> R<ExerciseView> {
+    let db = lock(&state).map_err(map_err)?;
+    repo::exercises::save_exercise(db.conn(), &draft).map_err(map_err)
+}
+
+// ------------------------------------------------------------------ Сессия
+
+#[tauri::command]
+pub fn start_workout(state: State<'_, AppState>, args: StartWorkoutArgs) -> R<WorkoutView> {
+    let db = lock(&state).map_err(map_err)?;
+    repo::workouts::start_workout(db.conn(), &args).map_err(map_err)
+}
+
+#[tauri::command]
+pub fn get_active_workout(state: State<'_, AppState>) -> R<Option<WorkoutView>> {
+    let db = lock(&state).map_err(map_err)?;
+    repo::workouts::get_active_workout(db.conn()).map_err(map_err)
+}
+
+#[tauri::command]
+pub fn add_set(state: State<'_, AppState>, draft: SetDraft) -> R<SetView> {
+    let db = lock(&state).map_err(map_err)?;
+    repo::workouts::add_set(db.conn(), &draft).map_err(map_err)
+}
+
+#[tauri::command]
+pub fn update_set(state: State<'_, AppState>, set_id: String, draft: SetDraft) -> R<SetView> {
+    let db = lock(&state).map_err(map_err)?;
+    repo::workouts::update_set(db.conn(), &set_id, &draft).map_err(map_err)
+}
+
+#[tauri::command]
+pub fn delete_set(state: State<'_, AppState>, set_id: String) -> R<()> {
+    let db = lock(&state).map_err(map_err)?;
+    repo::workouts::delete_set(db.conn(), &set_id).map_err(map_err)
+}
+
+#[tauri::command]
+pub fn finish_workout(state: State<'_, AppState>, args: FinishWorkoutArgs) -> R<()> {
+    let db = lock(&state).map_err(map_err)?;
+    repo::workouts::finish_workout(db.conn(), &args).map_err(map_err)
+}
+
+#[tauri::command]
+pub fn discard_workout(state: State<'_, AppState>, workout_id: String) -> R<()> {
+    let db = lock(&state).map_err(map_err)?;
+    repo::workouts::discard_workout(db.conn(), &workout_id).map_err(map_err)
+}
+
+#[tauri::command]
+pub fn set_workout_intensity(state: State<'_, AppState>, args: SetIntensityArgs) -> R<WorkoutView> {
+    let db = lock(&state).map_err(map_err)?;
+    repo::workouts::set_workout_intensity(db.conn(), &args).map_err(map_err)
+}
+
+// ------------------------------------------------------ История/аналитика
+
+#[tauri::command]
+pub fn list_workouts(state: State<'_, AppState>, filter: WorkoutFilter) -> R<Vec<WorkoutSummary>> {
+    let db = lock(&state).map_err(map_err)?;
+    repo::workouts::list_workouts(db.conn(), &filter).map_err(map_err)
+}
+
+#[tauri::command]
+pub fn workout_detail(state: State<'_, AppState>, workout_id: String) -> R<WorkoutView> {
+    let db = lock(&state).map_err(map_err)?;
+    repo::workouts::workout_detail(db.conn(), &workout_id).map_err(map_err)
+}
+
+#[tauri::command]
+pub fn exercise_history(
+    state: State<'_, AppState>,
+    exercise_id: String,
+    limit: Option<u32>,
+) -> R<Vec<HistoryPoint>> {
+    let db = lock(&state).map_err(map_err)?;
+    repo::analytics::exercise_history(db.conn(), &exercise_id, limit.unwrap_or(100))
+        .map_err(map_err)
+}
+
+#[tauri::command]
+pub fn dashboard(state: State<'_, AppState>, range_days: Option<i64>) -> R<DashboardView> {
+    let db = lock(&state).map_err(map_err)?;
+    repo::analytics::dashboard(db.conn(), range_days.unwrap_or(30)).map_err(map_err)
+}

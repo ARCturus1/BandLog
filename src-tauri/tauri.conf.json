@@ -1,0 +1,40 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "BandLog",
+  "version": "0.1.0",
+  "identifier": "app.bandlog.dev",
+  "build": {
+    "devUrl": "http://localhost:1420",
+    "frontendDist": "../crates/app/dist",
+    "beforeDevCommand": "cd crates/app && trunk serve --port 1420",
+    "beforeBuildCommand": "cd crates/app && trunk build --release"
+  },
+  "app": {
+    "withGlobalTauri": true,
+    "windows": [
+      {
+        "title": "BandLog",
+        "width": 480,
+        "height": 860,
+        "minWidth": 380,
+        "minHeight": 600,
+        "resizable": true
+      }
+    ],
+    "security": {
+      "csp": null
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": "all",
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.png",
+      "icons/icon.ico",
+      "icons/icon.icns"
+    ]
+  }
+}

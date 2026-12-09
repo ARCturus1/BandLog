@@ -1,0 +1,9 @@
+[build]
+target = "index.html"
+dist = "dist"
+
+[build.opt]
+opt-level = "z"
+
+[serve]
+port = 1420

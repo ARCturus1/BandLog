@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "Базовые права: invoke своих команд + окно. Никакого shell/fs-плагина в MVP.",
+  "windows": ["main"],
+  "permissions": ["core:default"]
+}

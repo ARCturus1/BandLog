@@ -1,0 +1,1 @@
+{"default":{"identifier":"default","description":"Базовые права: invoke своих команд + окно. Никакого shell/fs-плагина в MVP.","local":true,"windows":["main"],"permissions":["core:default"]}}
