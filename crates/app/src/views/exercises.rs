@@ -6,19 +6,7 @@ use leptos::task::spawn_local;
 
 use crate::components::confirm_modal::ConfirmModal;
 use crate::ipc;
-
-fn equipment_label(e: Equipment) -> &'static str {
-    match e {
-        Equipment::Barbell => "штанга",
-        Equipment::Dumbbell => "гантели",
-        Equipment::Kettlebell => "гиря",
-        Equipment::Bodyweight => "вес тела",
-        Equipment::Band => "резинка",
-        Equipment::Cable => "блок",
-        Equipment::Machine => "тренажёр",
-        Equipment::Mixed => "гибрид",
-    }
-}
+use crate::util::equipment_label;
 
 const EQUIPMENTS: [Equipment; 8] = [
     Equipment::Barbell,

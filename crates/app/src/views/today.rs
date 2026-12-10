@@ -13,8 +13,10 @@ use wasm_bindgen::closure::Closure;
 use crate::components::confirm_modal::ConfirmModal;
 use crate::components::intensity_picker::{IntensityPicker, intensity_label};
 use crate::components::set_editor::SetEditor;
+use crate::components::set_row::SetRow;
 use crate::ipc;
 use crate::state::BandsCtx;
+use crate::util::fmt_date;
 
 #[component]
 pub fn TodayView() -> impl IntoView {
@@ -335,53 +337,3 @@ pub fn TodayView() -> impl IntoView {
     }
 }
 
-#[component]
-fn SetRow(set: SetView, on_delete: Callback<String>) -> impl IntoView {
-    let load_text = move || {
-        if set.bands.is_empty() {
-            format!("{} кг", set.weight_kg.unwrap_or(0.0))
-        } else {
-            format!("+ резинки ×{}", set.bands.len())
-        }
-    };
-    view! {
-        <div class="set-row">
-            <span class="set-idx">{set.idx}</span>
-            <span class="set-main">
-                <b>{format!("{} повт", set.reps)}</b>
-                <span class="muted small">" " {load_text()}</span>
-                <Show when=move || set.rir.is_some()>
-                    <span class="muted small">{move || format!(" RIR {}", set.rir.unwrap_or(0))}</span>
-                </Show>
-            </span>
-            <span class="load-badge">~{format!("{:.0}", set.peak_load_kg)} кг*</span>
-            <button class="btn-icon" title="Удалить" on:click=move |_| on_delete.run(set.id.clone())>"✕"</button>
-        </div>
-    }
-}
-
-pub fn fmt_date(rfc3339: &str) -> String {
-    // Timestamps are stored in UTC; parse via JS Date so the components
-    // are rendered in the device's LOCAL timezone.
-    let d = js_sys::Date::new(&wasm_bindgen::JsValue::from_str(rfc3339));
-    if d.get_time().is_nan() {
-        // Fallback for a string without timezone / invalid format.
-        if rfc3339.len() >= 16 {
-            let day = &rfc3339[8..10];
-            let m = &rfc3339[5..7];
-            let y = &rfc3339[0..4];
-            let hh = &rfc3339[11..13];
-            let mm = &rfc3339[14..16];
-            return format!("{day}.{m}.{y} {hh}:{mm}");
-        }
-        return rfc3339.to_string();
-    }
-    format!(
-        "{:02}.{:02}.{:04} {:02}:{:02}",
-        d.get_date(),
-        d.get_month() + 1,
-        d.get_full_year(),
-        d.get_hours(),
-        d.get_minutes()
-    )
-}

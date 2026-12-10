@@ -9,7 +9,7 @@ use crate::components::confirm_modal::ConfirmModal;
 use crate::components::intensity_picker::IntensityBadge;
 use crate::components::set_readonly::SetReadOnly;
 use crate::ipc;
-use crate::views::today::fmt_date;
+use crate::util::fmt_date;
 
 #[component]
 pub fn HistoryView() -> impl IntoView {
