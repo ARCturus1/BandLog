@@ -7,6 +7,8 @@ use bandlog_core::model::{
 };
 use leptos::prelude::*;
 use leptos::task::spawn_local;
+use wasm_bindgen::JsCast;
+use wasm_bindgen::closure::Closure;
 
 use crate::components::confirm_modal::ConfirmModal;
 use crate::components::intensity_picker::{IntensityPicker, intensity_label};
@@ -167,6 +169,34 @@ pub fn TodayView() -> impl IntoView {
             .and_then(|w| w.sets.iter().rev().find(|s| s.exercise_id == ex).cloned())
     });
 
+    // Node ref + scroll effect: when the set-editor panel opens via
+    // "+ Добавить подход", scroll it so its top border lands at the top of
+    // the visible area. setTimeout(0) defers the scroll until after the DOM
+    // flush that inserts the panel.
+    let editor_ref: NodeRef<leptos::html::Div> = NodeRef::default();
+    Effect::new(move |_| {
+        if !show_editor.get() {
+            return;
+        }
+        if let Some(w) = web_sys::window() {
+            let cb = Closure::once(move || {
+                if let Some(node) = editor_ref.get() {
+                    let el: &web_sys::Element = node.as_ref();
+                    let opts = web_sys::ScrollIntoViewOptions::new();
+                    opts.set_behavior(web_sys::ScrollBehavior::Smooth);
+                    opts.set_block(web_sys::ScrollLogicalPosition::Start);
+                    el.scroll_into_view_with_scroll_into_view_options(&opts);
+                }
+            });
+            let _ = w.set_timeout_with_callback_and_timeout_and_arguments(
+                cb.as_ref().unchecked_ref(),
+                0,
+                &js_sys::Array::new(),
+            );
+            cb.forget();
+        }
+    });
+
     view! {
         <div class="view">
             <Show
@@ -225,14 +255,16 @@ pub fn TodayView() -> impl IntoView {
                     </div>
 
                     <Show when=move || show_editor.get()>
-                        <SetEditor
-                            exercise_id=selected_ex.get()
-                            last_set=last_set.get()
-                            on_changed=Callback::new(move |_| {
-                                set_show_editor.set(false);
-                                refresh();
-                            })
-                        />
+                        <div node_ref=editor_ref>
+                            <SetEditor
+                                exercise_id=selected_ex.get()
+                                last_set=last_set.get()
+                                on_changed=Callback::new(move |_| {
+                                    set_show_editor.set(false);
+                                    refresh();
+                                })
+                            />
+                        </div>
                     </Show>
 
                     // ---------- set list ----------
