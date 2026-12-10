@@ -4,6 +4,8 @@
 
 use bandlog_core::model::SetView;
 use leptos::prelude::*;
+use wasm_bindgen::JsCast;
+use wasm_bindgen::closure::Closure;
 
 use crate::state::BandsCtx;
 
@@ -11,18 +13,25 @@ use crate::state::BandsCtx;
 pub fn SetReadOnly(set: SetView) -> impl IntoView {
     let bands_ctx: BandsCtx = use_context().expect("BandsCtx");
 
-    // Resolve band names once (the set is immutable here, no reactivity needed).
+    // Resolve band names + passport ranges once (the set is immutable here,
+    // no reactivity needed): «name · от–до кг · растяжение %».
     let band_labels: Vec<String> = set
         .bands
         .iter()
         .map(|sel| {
-            let name = bands_ctx
+            bands_ctx
                 .get()
                 .iter()
                 .find(|b| b.id == sel.band_id)
-                .map(|b| b.name.clone())
-                .unwrap_or_else(|| sel.band_id.clone());
-            format!("{name} · {:.0}%", sel.stretch_pct)
+                .map(|b| {
+                    format!(
+                        "{} · {:.0}–{:.0} кг · растяжение {:.0}%",
+                        b.name, b.min_kg, b.max_kg, sel.stretch_pct
+                    )
+                })
+                .unwrap_or_else(|| {
+                    format!("{} · растяжение {:.0}%", sel.band_id, sel.stretch_pct)
+                })
         })
         .collect();
 
@@ -52,8 +61,30 @@ pub fn SetReadOnly(set: SetView) -> impl IntoView {
         )
     };
 
+    // Scroll the card to the center of the viewport when it mounts — the
+    // card only exists while the set row is expanded. setTimeout(0) defers
+    // the scroll until after the DOM flush that inserts the card.
+    let card_ref: NodeRef<leptos::html::Div> = NodeRef::default();
+    if let Some(w) = web_sys::window() {
+        let cb = Closure::once(move || {
+            if let Some(node) = card_ref.get() {
+                let el: &web_sys::Element = node.as_ref();
+                let opts = web_sys::ScrollIntoViewOptions::new();
+                opts.set_behavior(web_sys::ScrollBehavior::Smooth);
+                opts.set_block(web_sys::ScrollLogicalPosition::Center);
+                el.scroll_into_view_with_scroll_into_view_options(&opts);
+            }
+        });
+        let _ = w.set_timeout_with_callback_and_timeout_and_arguments(
+            cb.as_ref().unchecked_ref(),
+            0,
+            &js_sys::Array::new(),
+        );
+        cb.forget();
+    }
+
     view! {
-        <div class="set-readonly">
+        <div class="set-readonly" node_ref=card_ref>
             <div class="row">
                 <b>{format!("{} повт", set.reps)}</b>
                 <span class="muted">{rir_text}</span>
