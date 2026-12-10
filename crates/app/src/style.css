@@ -462,6 +462,27 @@ optgroup {
   align-items: center;
   padding: 8px 0;
   border-bottom: 1px solid var(--border);
+  cursor: pointer;
+}
+
+/* Read-only set detail card (opened by clicking a set row in history). */
+.set-readonly {
+  margin: 4px 0 10px 36px;
+  padding: 10px 12px;
+  background: var(--card-2);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.set-readonly .band-chip {
+  cursor: default;
+}
+
+.small-preview {
+  font-size: 18px;
 }
 
 .set-row:last-child {

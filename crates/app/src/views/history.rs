@@ -7,6 +7,7 @@ use leptos::task::spawn_local;
 
 use crate::components::confirm_modal::ConfirmModal;
 use crate::components::intensity_picker::IntensityBadge;
+use crate::components::set_readonly::SetReadOnly;
 use crate::ipc;
 use crate::views::today::fmt_date;
 
@@ -16,6 +17,8 @@ pub fn HistoryView() -> impl IntoView {
     let (workouts, set_workouts) = signal(Vec::<WorkoutSummary>::new());
     let (open_id, set_open_id) = signal(Option::<String>::None);
     let (detail, set_detail) = signal(Option::<WorkoutView>::None);
+    // id of the set whose read-only detail card is expanded
+    let (opened_set, set_opened_set) = signal(Option::<String>::None);
     // delete confirmation modals
     let (pending_set_del, set_pending_set_del) = signal(Option::<String>::None);
     let (pending_wk_del, set_pending_wk_del) = signal(Option::<String>::None);
@@ -190,19 +193,44 @@ pub fn HistoryView() -> impl IntoView {
                                                                     key=|s: &bandlog_core::model::SetView| s.id.clone()
                                                                     let:set
                                                                 >
-                                                                    <div class="set-row">
-                                                                        <span class="set-idx">{set.idx}</span>
-                                                                        <span class="set-main">
-                                                                            <b>{format!("{} повт", set.reps)}</b>
-                                                                            <span class="muted small">
-                                                                                {if let Some(w) = set.weight_kg { format!(" · {} кг", w) } else { String::new() }}
-                                                                                {if !set.bands.is_empty() { format!(" · резинка ×{}", set.bands.len()) } else { String::new() }}
-                                                                                {set.rir.map(|r| format!(" · RIR {r}")).unwrap_or_default()}
-                                                                            </span>
-                                                                        </span>
-                                                                        <span class="load-badge">~{format!("{:.0}", set.peak_load_kg)} кг*</span>
-                                                                        <button class="btn-icon" on:click=move |_| delete_set(set.id.clone())>"✕"</button>
-                                                                    </div>
+                                                                    {
+                                                                        let set_id = set.id.clone();
+                                                                        let set_id_check = set_id.clone();
+                                                                        let set_id_del = set.id.clone();
+                                                                        let set_view = set.clone();
+                                                                        view! {
+                                                                            <div
+                                                                                class="set-row"
+                                                                                on:click=move |_| set_opened_set.update(|cur| {
+                                                                                    *cur = if cur.as_deref() == Some(set_id.as_str()) {
+                                                                                        None
+                                                                                    } else {
+                                                                                        Some(set_id.clone())
+                                                                                    };
+                                                                                })
+                                                                            >
+                                                                                <span class="set-idx">{set_view.idx}</span>
+                                                                                <span class="set-main">
+                                                                                    <b>{format!("{} повт", set_view.reps)}</b>
+                                                                                    <span class="muted small">
+                                                                                        {if let Some(w) = set_view.weight_kg { format!(" · {} кг", w) } else { String::new() }}
+                                                                                        {if !set_view.bands.is_empty() { format!(" · резинка ×{}", set_view.bands.len()) } else { String::new() }}
+                                                                                        {set_view.rir.map(|r| format!(" · RIR {r}")).unwrap_or_default()}
+                                                                                    </span>
+                                                                                </span>
+                                                                                <span class="load-badge">~{format!("{:.0}", set_view.peak_load_kg)} кг*</span>
+                                                                                <button class="btn-icon" on:click=move |ev| {
+                                                                                    ev.stop_propagation();
+                                                                                    delete_set(set_id_del.clone());
+                                                                                }>"✕"</button>
+                                                                            </div>
+                                                                            <Show
+                                                                                when=move || opened_set.get().as_deref() == Some(set_id_check.as_str())
+                                                                            >
+                                                                                <SetReadOnly set=set_view.clone() />
+                                                                            </Show>
+                                                                        }
+                                                                    }
                                                                 </For>
                                                             </div>
                                                         }
