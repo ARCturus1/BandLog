@@ -29,9 +29,7 @@ pub fn SetReadOnly(set: SetView) -> impl IntoView {
                         b.name, b.min_kg, b.max_kg, sel.stretch_pct
                     )
                 })
-                .unwrap_or_else(|| {
-                    format!("{} · растяжение {:.0}%", sel.band_id, sel.stretch_pct)
-                })
+                .unwrap_or_else(|| format!("{} · растяжение {:.0}%", sel.band_id, sel.stretch_pct))
         })
         .collect();
 

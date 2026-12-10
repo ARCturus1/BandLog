@@ -88,4 +88,3 @@ pub fn AnalyticsView() -> impl IntoView {
         </div>
     }
 }
-

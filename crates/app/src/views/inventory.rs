@@ -189,4 +189,3 @@ pub fn InventoryView() -> impl IntoView {
         </div>
     }
 }
-

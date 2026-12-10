@@ -336,4 +336,3 @@ pub fn TodayView() -> impl IntoView {
         </div>
     }
 }
-
