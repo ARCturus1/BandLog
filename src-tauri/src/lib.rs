@@ -66,6 +66,8 @@ pub fn run() {
             commands::dashboard,
             // Pose / trainer
             commands::pose_frame,
+            commands::get_pose_config,
+            commands::save_pose_config,
         ])
         .run(tauri::generate_context!())
         .expect("ошибка запуска tauri");

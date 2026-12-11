@@ -100,6 +100,30 @@ pub struct ExerciseView {
 
 // ---------------------------------------------------------------- Сессия
 
+// ------------------------------------------------- Позная калибровка тренера
+
+/// Сохранённые угловые пороги повторений для упражнения (тренер по камере).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PoseConfigView {
+    pub exercise_id: String,
+    /// Угол ниже которого фаза «внизу», градусы
+    pub down_threshold: f32,
+    /// Угол выше которого повторение засчитывается (гистерезис), градусы
+    pub up_threshold: f32,
+    pub calibrated_at: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PoseConfigArgs {
+    pub exercise_id: String,
+    pub down_threshold: f32,
+    pub up_threshold: f32,
+}
+
+// ------------------------------------------------------------- Сессия
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct StartWorkoutArgs {

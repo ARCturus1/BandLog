@@ -1,10 +1,16 @@
-//! Экран «Тренер»: камера + скелет позы + счётчик повторений.
+//! Экран «Тренер»: камера + скелет позы + счётчик повторений + калибровка.
 //!
 //! Пайплайн: getUserMedia → `<video>` → захват кадра в JPEG (base64)
 //! → IPC `pose_frame` → нативный MoveNet (ONNX Runtime, Rust) → 17 ключевых
 //! точек → `<canvas>`-оверлей скелета → RepDetector (bandlog-core) считает
 //! повторения. Инференс живёт на нативной стороне (вне main-потока WebView),
 //! поэтому интерфейс остаётся отзывчивым.
+//!
+//! Возможности:
+//! • выбор упражнения (присед — угол колена, отжимания — угол локтя);
+//! • guided-калибровка углов по 3 повторениям + ручная правка ползунками,
+//!   пороги хранятся в БД (`pose_config`);
+//! • сохранение подхода кнопкой в активную тренировку (`start_workout`/`add_set`).
 
 use leptos::prelude::*;
 use leptos::task::spawn_local;
@@ -16,7 +22,12 @@ use web_sys::{
     MediaStreamConstraints, MediaTrackConstraints,
 };
 
-use bandlog_core::rep_counter::{Phase, RepConfig, RepDetector, angle_deg};
+use bandlog_core::model::{
+    PoseConfigArgs, PoseConfigView, SetDraft, SetView, StartWorkoutArgs, WorkoutView,
+};
+use bandlog_core::rep_counter::{
+    CycleCounter, Phase, RepConfig, RepDetector, angle_deg, thresholds_from_range,
+};
 
 use crate::ipc;
 
@@ -53,17 +64,61 @@ const CONNECTIONS: &[(usize, usize)] = &[
     (12, 14),
     (14, 16), // правая нога
 ];
-// Индексы для угла колена (hip/knee/ankle).
+// Угол колена (hip/knee/ankle).
 const L_HIP: usize = 11;
 const L_KNEE: usize = 13;
 const L_ANKLE: usize = 15;
 const R_HIP: usize = 12;
 const R_KNEE: usize = 14;
 const R_ANKLE: usize = 16;
+// Угол локтя (shoulder/elbow/wrist).
+const L_SHOULDER: usize = 5;
+const L_ELBOW: usize = 7;
+const L_WRIST: usize = 9;
+const R_SHOULDER: usize = 6;
+const R_ELBOW: usize = 8;
+const R_WRIST: usize = 10;
 /// Минимальная уверенность точки, чтобы рисовать её / использовать в счёте.
 const MIN_SCORE: f32 = 0.3;
 /// Максимальная ширина захватываемого кадра (модель всё равно сжимает до 192).
 const CAPTURE_W: u32 = 320;
+/// Сколько повторений просим для guided-калибровки.
+const CALIB_REPS_NEEDED: u32 = 3;
+
+/// Упражнение, доступное в трене: какой сустав Measure и пороги по умолчанию.
+#[derive(Clone, Copy)]
+struct ExerciseDef {
+    id: &'static str,
+    name: &'static str,
+    /// подпись сустава для UI
+    joint: &'static str,
+    default_down: f32,
+    default_up: f32,
+}
+
+const EXERCISES: &[ExerciseDef] = &[
+    ExerciseDef {
+        id: "ex-squat",
+        name: "Присед",
+        joint: "колено",
+        default_down: 100.0,
+        default_up: 160.0,
+    },
+    ExerciseDef {
+        id: "ex-pushup",
+        name: "Отжимания",
+        joint: "локоть",
+        default_down: 95.0,
+        default_up: 160.0,
+    },
+];
+
+fn exercise_def(id: &str) -> &'static ExerciseDef {
+    EXERCISES
+        .iter()
+        .find(|e| e.id == id)
+        .unwrap_or(&EXERCISES[0])
+}
 
 /// Состояние экрана для UI.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -180,38 +235,69 @@ fn draw_skeleton(canvas: &HtmlCanvasElement, video: &HtmlVideoElement, kps: &[Ke
     }
 }
 
-/// Угол колена (hip→knee→ankle) для более уверенной стороны; None — нет данных.
-fn knee_angle(kps: &[KeyPoint]) -> Option<f32> {
-    let side = |hip: usize, knee: usize, ankle: usize| -> Option<(f32, f32)> {
-        let (h, k, a) = (kps.get(hip)?, kps.get(knee)?, kps.get(ankle)?);
-        if h.score < MIN_SCORE || k.score < MIN_SCORE || a.score < MIN_SCORE {
+/// Выбрать сторону (левую/правую) с большей суммой уверенности и вернуть угол.
+fn side_angle(
+    kps: &[KeyPoint],
+    a: usize,
+    b: usize,
+    c: usize,
+    a2: usize,
+    b2: usize,
+    c2: usize,
+) -> Option<f32> {
+    let side = |p: usize, q: usize, r: usize| -> Option<(f32, f32)> {
+        let (x, y, z) = (kps.get(p)?, kps.get(q)?, kps.get(r)?);
+        if x.score < MIN_SCORE || y.score < MIN_SCORE || z.score < MIN_SCORE {
             return None;
         }
         Some((
-            h.score + k.score + a.score,
-            angle_deg((h.x, h.y), (k.x, k.y), (a.x, a.y)),
+            x.score + y.score + z.score,
+            angle_deg((x.x, x.y), (y.x, y.y), (z.x, z.y)),
         ))
     };
-    let left = side(L_HIP, L_KNEE, L_ANKLE);
-    let right = side(R_HIP, R_KNEE, R_ANKLE);
+    let left = side(a, b, c);
+    let right = side(a2, b2, c2);
     match (left, right) {
         (Some((sl, al)), Some((sr, ar))) => Some(if sl >= sr { al } else { ar }),
-        (Some((_, a)), None) => Some(a),
-        (None, Some((_, a))) => Some(a),
+        (Some((_, al)), None) => Some(al),
+        (None, Some((_, ar))) => Some(ar),
         (None, None) => None,
+    }
+}
+
+/// Угол колена (hip→knee→ankle).
+fn knee_angle(kps: &[KeyPoint]) -> Option<f32> {
+    side_angle(kps, L_HIP, L_KNEE, L_ANKLE, R_HIP, R_KNEE, R_ANKLE)
+}
+
+/// Угол локтя (shoulder→elbow→wrist) — для отжиманий.
+fn elbow_angle(kps: &[KeyPoint]) -> Option<f32> {
+    side_angle(
+        kps, L_SHOULDER, L_ELBOW, L_WRIST, R_SHOULDER, R_ELBOW, R_WRIST,
+    )
+}
+
+/// Угол целевого сустава для упражнения.
+fn joint_angle(exercise_id: &str, kps: &[KeyPoint]) -> Option<f32> {
+    match exercise_id {
+        "ex-pushup" => elbow_angle(kps),
+        _ => knee_angle(kps),
     }
 }
 
 /// Остановить камеру и сбросить состояние. Сигналы — Copy+Send, поэтому
 /// функция годится и для on_cleanup (требует Send+Sync).
+#[allow(clippy::too_many_arguments)]
 fn stop_camera(
     running: RwSignal<bool>,
     stream_sig: RwSignal<Option<JsValue>>,
     status: RwSignal<Status>,
     reps: RwSignal<u32>,
     fps: RwSignal<u32>,
+    calibrating: RwSignal<bool>,
 ) {
     running.set(false);
+    calibrating.set(false);
     let stream = stream_sig.get();
     stream_sig.set(None);
     if let Some(v) = stream
@@ -244,14 +330,27 @@ pub fn TrainerView() -> impl IntoView {
     let status = RwSignal::new(Status::Idle);
     let error_msg = RwSignal::new(String::new());
     let stage = RwSignal::new(String::new());
+    let info = RwSignal::new(String::new());
     let reps = RwSignal::new(0u32);
     let fps = RwSignal::new(0u32);
     let phase = RwSignal::new(Phase::Top);
     let running = RwSignal::new(false);
-    // Живая задача (камера+цикл). Защита от параллельных запусков.
+    let sets_saved = RwSignal::new(0u32);
+    // Выбранное упражнение и его угловые пороги (загружаются из БД).
+    let exercise = RwSignal::new("ex-squat".to_string());
+    let down_thr = RwSignal::new(100.0f32);
+    let up_thr = RwSignal::new(160.0f32);
+    // Калибровка.
+    let calibrating = RwSignal::new(false);
+    let calib_reps = RwSignal::new(0u32);
+    let calib_range = RwSignal::new(Option::<(f32, f32)>::None);
+    // Живая задача (камера+цикл) и поток.
     let task_alive = RwSignal::new(false);
-    // Живой MediaStream (JsValue — Send+Sync) для остановки камеры.
     let stream_sig: RwSignal<Option<JsValue>> = RwSignal::new(None);
+    // Сброс счётчика повторений (инкремент при сохранении подхода).
+    let reset_seq = RwSignal::new(0u32);
+    let saving_set = RwSignal::new(false);
+
     // Версия WebView — контекст для диагностики по скриншоту.
     let webview_info = {
         let ua = web_sys::window()
@@ -269,16 +368,170 @@ pub fn TrainerView() -> impl IntoView {
         }
     };
 
+    // Загрузить пороги упражнения (из БД либо дефолт) при смене выбора.
+    Effect::new(move |_| {
+        let ex = exercise.get();
+        spawn_local(async move {
+            let def = exercise_def(&ex);
+            match ipc::call::<_, Option<PoseConfigView>>(
+                "get_pose_config",
+                &serde_json::json!({ "exerciseId": ex }),
+            )
+            .await
+            {
+                Ok(Some(cfg)) => {
+                    down_thr.set(cfg.down_threshold);
+                    up_thr.set(cfg.up_threshold);
+                }
+                _ => {
+                    down_thr.set(def.default_down);
+                    up_thr.set(def.default_up);
+                }
+            }
+        });
+    });
+
     // Остановить камеру при уходе с экрана.
     Effect::new(move |_| {
         on_cleanup(move || {
-            stop_camera(running, stream_sig, status, reps, fps);
+            stop_camera(running, stream_sig, status, reps, fps, calibrating);
+        });
+    });
+
+    // Сохранить текущие пороги в БД (вызывается при отпускании ползунка).
+    let persist_thresholds = Callback::new(move |_: ()| {
+        let ex = exercise.get_untracked();
+        let down = down_thr.get_untracked();
+        let up = up_thr.get_untracked();
+        spawn_local(async move {
+            if let Err(e) = ipc::call::<_, PoseConfigView>(
+                "save_pose_config",
+                &serde_json::json!({
+                    "args": PoseConfigArgs {
+                        exercise_id: ex,
+                        down_threshold: down,
+                        up_threshold: up,
+                    }
+                }),
+            )
+            .await
+            {
+                web_sys::console::error_1(&format!("save_pose_config: {e}").into());
+            }
+        });
+    });
+
+    // Завершить guided-калибровку: пороги из наблюдаемого диапазона → БД.
+    let finish_calibration = Callback::new(move |_: ()| {
+        if !calibrating.get_untracked() {
+            return;
+        }
+        calibrating.set(false);
+        let Some((min, max)) = calib_range.get_untracked() else {
+            return;
+        };
+        if max - min < 15.0 {
+            info.set("Амплитуда слишком мала — калибровка не сохранена".into());
+            return;
+        }
+        let (down, up) = thresholds_from_range(min, max);
+        let ex = exercise.get_untracked();
+        down_thr.set(down);
+        up_thr.set(up);
+        spawn_local(async move {
+            match ipc::call::<_, PoseConfigView>(
+                "save_pose_config",
+                &serde_json::json!({
+                    "args": PoseConfigArgs {
+                        exercise_id: ex,
+                        down_threshold: down,
+                        up_threshold: up,
+                    }
+                }),
+            )
+            .await
+            {
+                Ok(_) => info.set("Калибровка сохранена".into()),
+                Err(e) => error_msg.set(format!("сохранение калибровки: {e}")),
+            }
+        });
+    });
+
+    // Начать guided-калибровку (нужна включённая камера).
+    let start_calibration = move |_| {
+        if running.get() && !calibrating.get() {
+            calib_reps.set(0);
+            calib_range.set(None);
+            calibrating.set(true);
+            info.set(format!(
+                "Сделайте {} медленных повторений…",
+                CALIB_REPS_NEEDED
+            ));
+        }
+    };
+
+    // Сохранить текущее число повторений как подход в активную тренировку.
+    let save_set = Callback::new(move |_: ()| {
+        let n = reps.get_untracked();
+        if n == 0 || saving_set.get_untracked() {
+            return;
+        }
+        saving_set.set(true);
+        let ex = exercise.get_untracked();
+        spawn_local(async move {
+            // Активная тренировка, либо создаём новую.
+            let workout_id = match ipc::get::<Option<WorkoutView>>("get_active_workout").await {
+                Ok(Some(w)) => Some(w.id),
+                Ok(None) => None,
+                Err(e) => {
+                    error_msg.set(format!("сессия: {e}"));
+                    saving_set.set(false);
+                    return;
+                }
+            };
+            let workout_id = match workout_id {
+                Some(id) => id,
+                None => match ipc::call::<_, WorkoutView>(
+                    "start_workout",
+                    &serde_json::json!({ "args": StartWorkoutArgs::default() }),
+                )
+                .await
+                {
+                    Ok(w) => w.id,
+                    Err(e) => {
+                        error_msg.set(format!("старт тренировки: {e}"));
+                        saving_set.set(false);
+                        return;
+                    }
+                },
+            };
+            let draft = SetDraft {
+                workout_id: Some(workout_id),
+                exercise_id: ex,
+                weight_kg: None,
+                bands: vec![],
+                stretch_at_bottom_pct: 0.0,
+                reps: n as u16,
+                rir: None,
+                tempo_ecc: None,
+                rest_sec: None,
+                note: Some("Тренер: камера".into()),
+            };
+            match ipc::call::<_, SetView>("add_set", &serde_json::json!({ "draft": draft })).await {
+                Ok(_) => {
+                    sets_saved.update(|c| *c += 1);
+                    reset_seq.update(|s| *s += 1); // обнулить счётчик
+                    info.set(format!("Подход сохранён: {n} повт."));
+                }
+                Err(e) => error_msg.set(format!("сохранение подхода: {e}")),
+            }
+            saving_set.set(false);
         });
     });
 
     let start = move |_| {
         if running.get() {
-            stop_camera(running, stream_sig, status, reps, fps);
+            stop_camera(running, stream_sig, status, reps, fps, calibrating);
             return;
         }
         if task_alive.get() {
@@ -287,6 +540,8 @@ pub fn TrainerView() -> impl IntoView {
         task_alive.set(true);
         status.set(Status::Loading);
         error_msg.set(String::new());
+        info.set(String::new());
+        sets_saved.set(0);
         stage.set("Запрос камеры…".to_string());
 
         let Some(video) = el_by_id::<HtmlVideoElement>("trainer-video") else {
@@ -305,11 +560,11 @@ pub fn TrainerView() -> impl IntoView {
             task_alive.set(false);
             return;
         };
-        // Очистить canvas от прошлого скелета.
         if let Some(ctx) = ctx2d(&canvas) {
             ctx.clear_rect(0.0, 0.0, canvas.width() as f64, canvas.height() as f64);
         }
 
+        let exercise_id = exercise.get();
         spawn_local(async move {
             // 1. Камера (задняя).
             let stream_res = async {
@@ -371,7 +626,16 @@ pub fn TrainerView() -> impl IntoView {
             status.set(Status::Running);
 
             // 3. Цикл: захват кадра → IPC pose_frame → скелет + счётчик.
-            let mut detector = RepDetector::new(RepConfig::default());
+            let mut detector = RepDetector::new(RepConfig {
+                down_threshold: down_thr.get_untracked(),
+                up_threshold: up_thr.get_untracked(),
+                bottom_timeout_ms: 3_000,
+            });
+            let mut cycle = CycleCounter::new();
+            let mut calib_min = f32::MAX;
+            let mut calib_max = f32::MIN;
+            let mut was_calibrating = calibrating.get();
+            let mut last_reset = reset_seq.get();
             let mut last_video_time = -1.0f64;
             let mut last_angle: Option<f32> = None;
             let mut frames = 0u32;
@@ -414,16 +678,75 @@ pub fn TrainerView() -> impl IntoView {
                             }
                         } else {
                             draw_skeleton(&canvas, &video, &kps);
-                            if let Some(angle) = knee_angle(&kps) {
+                            if let Some(angle) = joint_angle(&exercise_id, &kps) {
                                 // Сглаживаем угол (EMA) против шума детекции.
                                 let smooth =
                                     last_angle.map(|p| 0.5 * angle + 0.5 * p).unwrap_or(angle);
                                 last_angle = Some(smooth);
-                                let now = js_now();
-                                if detector.update(smooth, now as u64) {
-                                    reps.set(detector.reps());
+                                // Живая подстройка порогов (ползунки/калибровка).
+                                detector.set_thresholds(down_thr.get(), up_thr.get());
+
+                                // Transition калибровки: при старте сбросить счётчик.
+                                let cal = calibrating.get();
+                                if cal != was_calibrating {
+                                    if cal {
+                                        cycle.reset();
+                                        calib_min = f32::MAX;
+                                        calib_max = f32::MIN;
+                                        calib_reps.set(0);
+                                    }
+                                    was_calibrating = cal;
                                 }
-                                phase.set(detector.phase());
+
+                                if calibrating.get() {
+                                    // Guided-калибровка: копим диапазон + считаем циклы.
+                                    calib_min = calib_min.min(smooth);
+                                    calib_max = calib_max.max(smooth);
+                                    calib_range.set(Some((calib_min, calib_max)));
+                                    if cycle.update(smooth) {
+                                        calib_reps.set(cycle.reps());
+                                        if cycle.reps() >= CALIB_REPS_NEEDED {
+                                            let (down, up) =
+                                                thresholds_from_range(calib_min, calib_max);
+                                            down_thr.set(down);
+                                            up_thr.set(up);
+                                            let saved = ipc::call::<_, PoseConfigView>(
+                                                "save_pose_config",
+                                                &serde_json::json!({
+                                                    "args": PoseConfigArgs {
+                                                        exercise_id: exercise_id.clone(),
+                                                        down_threshold: down,
+                                                        up_threshold: up,
+                                                    }
+                                                }),
+                                            )
+                                            .await;
+                                            match saved {
+                                                Ok(_) => info.set(
+                                                    "Калибровка сохранена (3 повторения)".into(),
+                                                ),
+                                                Err(e) => error_msg
+                                                    .set(format!("сохранение калибровки: {e}")),
+                                            }
+                                            calibrating.set(false);
+                                            was_calibrating = false;
+                                            cycle.reset();
+                                            detector.restart();
+                                            reps.set(0);
+                                        }
+                                    }
+                                } else {
+                                    // Обычный счёт повторений.
+                                    let rs = reset_seq.get();
+                                    if rs != last_reset {
+                                        detector.restart();
+                                        last_reset = rs;
+                                    }
+                                    let now = js_now();
+                                    detector.update(smooth, now as u64);
+                                    reps.set(detector.reps());
+                                    phase.set(detector.phase());
+                                }
                             }
                         }
                     }
@@ -453,6 +776,7 @@ pub fn TrainerView() -> impl IntoView {
                 status.set(Status::Idle);
             }
             running.set(false);
+            calibrating.set(false);
             task_alive.set(false);
         });
     };
@@ -463,7 +787,9 @@ pub fn TrainerView() -> impl IntoView {
                 <div class="row spread">
                     <div>
                         <div class="muted">"Тренер по камере"</div>
-                        <div class="muted small">"Приседания: угол колена"</div>
+                        <div class="muted small">
+                            {move || format!("{}: угол {}", exercise_def(&exercise.get()).name, exercise_def(&exercise.get()).joint)}
+                        </div>
                         <div class="muted small">{webview_info}</div>
                     </div>
                     <span class="badge">
@@ -475,18 +801,34 @@ pub fn TrainerView() -> impl IntoView {
                         }}
                     </span>
                 </div>
+                <label class="field" style="margin-top:8px">
+                    <span class="muted">"Упражнение"</span>
+                    <select
+                        prop:value=move || exercise.get()
+                        disabled=move || running.get()
+                        on:change=move |ev| {
+                            exercise.set(event_target_value(&ev));
+                            reps.set(0);
+                            sets_saved.set(0);
+                            reset_seq.update(|s| *s += 1);
+                        }
+                    >
+                        <For
+                            each=move || EXERCISES.to_vec()
+                            key=|e: &ExerciseDef| e.id.to_string()
+                            let:ex
+                        >
+                            <option value=ex.id>{ex.name}</option>
+                        </For>
+                    </select>
+                </label>
                 <Show when=move || !stage.get().is_empty() && status.get() != Status::Running>
                     <div class="muted small" style="margin-top:6px">{move || stage.get()}</div>
                 </Show>
             </div>
 
             <div class="cam-wrap card">
-                <video
-                    id="trainer-video"
-                    playsinline=true
-                    muted=true
-                    autoplay=true
-                ></video>
+                <video id="trainer-video" playsinline=true muted=true autoplay=true></video>
                 <canvas id="trainer-canvas"></canvas>
                 <canvas id="trainer-capture" style="display:none"></canvas>
             </div>
@@ -510,12 +852,95 @@ pub fn TrainerView() -> impl IntoView {
                         </div>
                         <div class="muted small">"фаза"</div>
                     </div>
-                </div>
-                <Show when=move || status.get() == Status::Error>
-                    <div class="error-text" style="margin-top:8px">
-                        {move || error_msg.get()}
+                    <div>
+                        <div class="stat-big">{move || sets_saved.get()}</div>
+                        <div class="muted small">"подходов"</div>
                     </div>
+                </div>
+                <Show when=move || !info.get().is_empty()>
+                    <div class="muted small" style="margin-top:8px">{move || info.get()}</div>
                 </Show>
+                <Show when=move || status.get() == Status::Error>
+                    <div class="error-text" style="margin-top:8px">{move || error_msg.get()}</div>
+                </Show>
+            </div>
+
+            <div class="card">
+                <div class="row spread">
+                    <div class="muted">"Калибровка углов"</div>
+                    <span class="muted small">
+                        {move || format!("{}° / {}°", down_thr.get() as i32, up_thr.get() as i32)}
+                    </span>
+                </div>
+                <Show when=move || !calibrating.get()>
+                    <button
+                        class="btn"
+                        style="margin-top:8px;width:100%"
+                        disabled=move || !running.get()
+                        on:click=start_calibration
+                    >
+                        "🎯 Калибровать (3 повторения)"
+                    </button>
+                </Show>
+                <Show when=move || calibrating.get()>
+                    <div class="muted small" style="margin-top:8px">
+                        "Повторений: " {move || calib_reps.get()} "/3"
+                    </div>
+                    <button
+                        class="btn btn-primary"
+                        style="margin-top:8px;width:100%"
+                        on:click=move |_| finish_calibration.run(())
+                    >
+                        "Готово"
+                    </button>
+                </Show>
+                <div style="margin-top:12px">
+                    <div class="muted small">
+                        "Низ: угол < " {move || down_thr.get() as i32} "°"
+                    </div>
+                    <input
+                        type="range"
+                        min="60"
+                        max="175"
+                        step="1"
+                        style="width:100%"
+                        prop:value=move || down_thr.get()
+                        on:input=move |ev| {
+                            if let Ok(v) = event_target_value(&ev).parse::<f32>() {
+                                down_thr.set(v);
+                            }
+                        }
+                        on:change=move |_| persist_thresholds.run(())
+                    />
+                    <div class="muted small">
+                        "Верх: угол > " {move || up_thr.get() as i32} "°"
+                    </div>
+                    <input
+                        type="range"
+                        min="60"
+                        max="180"
+                        step="1"
+                        style="width:100%"
+                        prop:value=move || up_thr.get()
+                        on:input=move |ev| {
+                            if let Ok(v) = event_target_value(&ev).parse::<f32>() {
+                                up_thr.set(v);
+                            }
+                        }
+                        on:change=move |_| persist_thresholds.run(())
+                    />
+                </div>
+            </div>
+
+            <div class="card">
+                <button
+                    class="btn"
+                    style="width:100%"
+                    disabled=move || reps.get() == 0 || saving_set.get()
+                    on:click=move |_| save_set.run(())
+                >
+                    {move || if saving_set.get() { "Сохранение…" } else { "💾 Сохранить подход" }}
+                </button>
                 <button
                     class="btn btn-primary btn-big"
                     style="margin-top:10px;width:100%"

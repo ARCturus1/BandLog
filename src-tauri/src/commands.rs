@@ -3,8 +3,8 @@
 
 use bandlog_core::model::{
     BandDraft, BandView, CalibrationArgs, DashboardView, ExerciseDraft, ExerciseView,
-    FinishWorkoutArgs, HistoryPoint, SetDraft, SetIntensityArgs, SetView, StartWorkoutArgs,
-    WorkoutFilter, WorkoutSummary, WorkoutView,
+    FinishWorkoutArgs, HistoryPoint, PoseConfigArgs, PoseConfigView, SetDraft, SetIntensityArgs,
+    SetView, StartWorkoutArgs, WorkoutFilter, WorkoutSummary, WorkoutView,
 };
 use bandlog_db::repo;
 use tauri::State;
@@ -177,4 +177,21 @@ pub fn pose_frame(state: State<'_, AppState>, image: String) -> R<Vec<bandlog_po
     let mut guard = state.pose.lock().map_err(map_err)?;
     let detector = guard.as_mut().ok_or("pose detector unavailable")?;
     detector.detect(&bytes).map_err(map_err)
+}
+
+/// Сохранённая угловая калибровка тренера для упражнения (None — нет).
+#[tauri::command]
+pub fn get_pose_config(
+    state: State<'_, AppState>,
+    exercise_id: String,
+) -> R<Option<PoseConfigView>> {
+    let db = lock(&state).map_err(map_err)?;
+    repo::pose::get_pose_config(db.conn(), &exercise_id).map_err(map_err)
+}
+
+/// Сохранить (upsert) угловые пороги повторения для упражнения.
+#[tauri::command]
+pub fn save_pose_config(state: State<'_, AppState>, args: PoseConfigArgs) -> R<PoseConfigView> {
+    let db = lock(&state).map_err(map_err)?;
+    repo::pose::save_pose_config(db.conn(), &args).map_err(map_err)
 }

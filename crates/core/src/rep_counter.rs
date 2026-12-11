@@ -102,11 +102,11 @@ impl RepDetector {
             }
             Phase::Down => {
                 // Передёргивание: слишком долго внизу — сбрасываем попытку.
-                if let Some(t0) = self.bottom_since {
-                    if now_ms.saturating_sub(t0) > self.cfg.bottom_timeout_ms {
-                        self.reset();
-                        return false;
-                    }
+                if let Some(t0) = self.bottom_since
+                    && now_ms.saturating_sub(t0) > self.cfg.bottom_timeout_ms
+                {
+                    self.reset();
+                    return false;
                 }
                 if angle > self.cfg.up_threshold {
                     self.reps += 1;
@@ -116,6 +116,93 @@ impl RepDetector {
                 false
             }
         }
+    }
+
+    /// Обновить пороги без сброса счётчика — живая подстройка ползунками.
+    pub fn set_thresholds(&mut self, down: f32, up: f32) {
+        self.cfg.down_threshold = down;
+        self.cfg.up_threshold = up;
+    }
+
+    /// Обнулить счётчик и фазу (новый подход / смена упражнения).
+    pub fn restart(&mut self) {
+        self.reps = 0;
+        self.reset();
+    }
+}
+
+/// Отступы guided-калибровки: пороги ставятся внутри наблюдаемого
+/// диапазона угла с запасом, чтобы гистерезис был надёжным.
+pub const CALIB_DOWN_MARGIN: f32 = 10.0;
+pub const CALIB_UP_MARGIN: f32 = 10.0;
+
+/// Пороги из наблюдаемого диапазона [min; max] угла (guided-калибровка).
+/// down = min + отступ, up = max − отступ; гарантируем down < up.
+pub fn thresholds_from_range(min: f32, max: f32) -> (f32, f32) {
+    let down = min + CALIB_DOWN_MARGIN;
+    let up = (max - CALIB_UP_MARGIN).max(down + 5.0);
+    (down, up)
+}
+
+/// Счётчик циклов для guided-калибровки: считает повторения по локальным
+/// минимумам сглаженного угла (разворот «вниз → вверх»), без порогов заранее.
+/// Нужен, чтобы понять, что пользователь сделал нужное число повторений,
+/// пока мы накапливаем мин/макс диапазона для калибровки.
+#[derive(Debug, Clone)]
+pub struct CycleCounter {
+    reps: u32,
+    init: bool,
+    /// локальный минимум текущего снижения (кандидат в «дно»)
+    extremum: f32,
+    /// -1 = идём вниз, +1 = идём вверх
+    direction: i8,
+}
+
+impl Default for CycleCounter {
+    fn default() -> Self {
+        Self {
+            reps: 0,
+            init: false,
+            extremum: 0.0,
+            direction: 0,
+        }
+    }
+}
+
+impl CycleCounter {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn reps(&self) -> u32 {
+        self.reps
+    }
+
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    /// Вернуть true, когда завершён один цикл (подтверждён разворот от дна).
+    pub fn update(&mut self, angle: f32) -> bool {
+        if !self.init {
+            self.init = true;
+            self.extremum = angle;
+            return false;
+        }
+        const TURN: f32 = 4.0; // градусы — фильтр шума сглаженного сигнала
+        let mut completed = false;
+        if angle < self.extremum - TURN {
+            self.extremum = angle; // дно опускается
+            self.direction = -1;
+        } else if angle > self.extremum + TURN {
+            if self.direction == -1 {
+                self.reps += 1;
+                completed = true; // подтвердили разворот от дна
+                self.direction = 1;
+            }
+            self.extremum = angle;
+        }
+        completed
     }
 }
 
@@ -201,5 +288,61 @@ mod tests {
         assert!((straight - 180.0).abs() < 1e-4);
         let right = angle_deg((0.0, 1.0), (0.0, 0.0), (1.0, 0.0));
         assert!((right - 90.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn cycle_counter_counts_three_reps() {
+        let mut c = CycleCounter::new();
+        let mut completed = 0;
+        for _ in 0..3 {
+            for a in (90..=160).rev().step_by(5) {
+                if c.update(a as f32) {
+                    completed += 1;
+                }
+            }
+            for a in (90..=160).step_by(5) {
+                if c.update(a as f32) {
+                    completed += 1;
+                }
+            }
+        }
+        assert_eq!(c.reps(), 3, "reps={}", c.reps());
+        assert_eq!(completed, 3);
+    }
+
+    #[test]
+    fn cycle_counter_ignores_noise() {
+        let mut c = CycleCounter::new();
+        // мелкий шум вокруг 150° (размах 2° < TURN) не считается повторением
+        for i in 0..40 {
+            let a = 150.0 + ((i % 2) as f32) * 2.0;
+            assert!(!c.update(a));
+        }
+        assert_eq!(c.reps(), 0);
+    }
+
+    #[test]
+    fn thresholds_from_range_insets_and_orders() {
+        let (down, up) = thresholds_from_range(85.0, 170.0);
+        assert!((down - 95.0).abs() < 1e-3);
+        assert!((up - 160.0).abs() < 1e-3);
+        assert!(down < up);
+    }
+
+    #[test]
+    fn thresholds_from_range_narrow_keeps_order() {
+        let (down, up) = thresholds_from_range(150.0, 160.0);
+        assert!(down < up, "down={down} up={up}");
+    }
+
+    #[test]
+    fn restart_zeroes_count() {
+        let mut d = RepDetector::new(cfg());
+        assert!(!d.update(90.0, 0));
+        assert!(d.update(170.0, 100));
+        assert_eq!(d.reps(), 1);
+        d.restart();
+        assert_eq!(d.reps(), 0);
+        assert_eq!(d.phase(), Phase::Top);
     }
 }
