@@ -33,4 +33,17 @@ web-sys = { version = "0.3", features = [
   "ScrollBehavior",
   "ScrollLogicalPosition",
   "console",
+  # --- камера / видео / canvas (экран «Тренер») ---
+  "Navigator",
+  "MediaDevices",
+  "MediaStream",
+  "MediaStreamConstraints",
+  "MediaStreamTrack",
+  "MediaTrackConstraints",
+  "HtmlVideoElement",
+  "HtmlMediaElement",
+  "HtmlCanvasElement",
+  "CanvasRenderingContext2d",
+  "Url",
+  "Performance",
 ] }

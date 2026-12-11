@@ -161,3 +161,20 @@ pub fn dashboard(state: State<'_, AppState>, range_days: Option<i64>) -> R<Dashb
     let db = lock(&state).map_err(map_err)?;
     repo::analytics::dashboard(db.conn(), range_days.unwrap_or(30)).map_err(map_err)
 }
+
+// ------------------------------------------------------------------- Pose
+
+/// Run MoveNet pose detection on a JPEG video frame (base64-encoded).
+///
+/// Returns the 17 keypoints with coordinates normalized to the frame, so the
+/// frontend can draw the skeleton at any canvas resolution.
+#[tauri::command]
+pub fn pose_frame(state: State<'_, AppState>, image: String) -> R<Vec<bandlog_pose::KeyPoint>> {
+    use base64::{Engine as _, engine::general_purpose};
+    let bytes = general_purpose::STANDARD
+        .decode(image.trim())
+        .map_err(|e| format!("base64 decode: {e}"))?;
+    let mut guard = state.pose.lock().map_err(map_err)?;
+    let detector = guard.as_mut().ok_or("pose detector unavailable")?;
+    detector.detect(&bytes).map_err(map_err)
+}

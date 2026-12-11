@@ -11,6 +11,8 @@ use tauri::Manager;
 /// Application state: a single SQLite database under a mutex.
 pub struct AppState {
     pub db: Mutex<Database>,
+    /// Pose detector (MoveNet); `None` if ONNX Runtime failed to initialize.
+    pub pose: Mutex<Option<bandlog_pose::PoseDetector>>,
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -22,7 +24,19 @@ pub fn run() {
             let dir = app.path().app_data_dir()?;
             std::fs::create_dir_all(&dir)?;
             let db = Database::open(&dir.join("bandlog.sqlite3"))?;
-            app.manage(AppState { db: Mutex::new(db) });
+            // Pose inference is optional: if ONNX Runtime fails to initialize
+            // the app still runs and the trainer reports detection unavailable.
+            let pose = match bandlog_pose::PoseDetector::new() {
+                Ok(p) => Some(p),
+                Err(e) => {
+                    eprintln!("pose: init failed: {e}");
+                    None
+                }
+            };
+            app.manage(AppState {
+                db: Mutex::new(db),
+                pose: Mutex::new(pose),
+            });
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -50,6 +64,8 @@ pub fn run() {
             commands::workout_detail,
             commands::exercise_history,
             commands::dashboard,
+            // Pose / trainer
+            commands::pose_frame,
         ])
         .run(tauri::generate_context!())
         .expect("ошибка запуска tauri");

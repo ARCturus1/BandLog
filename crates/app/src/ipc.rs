@@ -12,7 +12,7 @@ extern "C" {
     fn invoke_raw(cmd: &str, args: JsValue) -> Promise;
 }
 
-fn js_to_string(e: JsValue) -> String {
+pub(crate) fn js_to_string(e: JsValue) -> String {
     if let Some(s) = e.as_string() {
         return s;
     }

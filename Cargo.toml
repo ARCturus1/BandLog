@@ -1,10 +1,11 @@
 [workspace]
-members = ["crates/core", "crates/db", "crates/app", "src-tauri"]
+members = ["crates/core", "crates/db", "crates/app", "crates/pose", "src-tauri"]
 resolver = "2"
 
 [workspace.dependencies]
 bandlog-core = { path = "crates/core" }
 bandlog-db = { path = "crates/db" }
+bandlog-pose = { path = "crates/pose" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"

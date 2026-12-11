@@ -13,6 +13,8 @@ tauri-build = { version = "2", features = [] }
 [dependencies]
 bandlog-core = { workspace = true }
 bandlog-db = { workspace = true }
+bandlog-pose = { workspace = true }
 tauri = { version = "2", features = [] }
 serde = { workspace = true }
 serde_json = { workspace = true }
+base64 = "0.22"
