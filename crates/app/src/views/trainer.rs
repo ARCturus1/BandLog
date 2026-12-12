@@ -1019,17 +1019,28 @@ pub fn TrainerView() -> impl IntoView {
                         </For>
                     </select>
                 </label>
+                <button
+                    class="btn btn-primary btn-big"
+                    style="margin-top:10px;width:100%"
+                    on:click=start
+                >
+                    {move || if running.get() { "Стоп" } else { "Начать" }}
+                </button>
                 <Show when=move || !stage.get().is_empty() && status.get() != Status::Running>
                     <div class="muted small" style="margin-top:6px">{move || stage.get()}</div>
                 </Show>
+                <Show when=move || status.get() == Status::Error>
+                    <div class="error-text" style="margin-top:8px">{move || error_msg.get()}</div>
+                </Show>
             </div>
 
-            <div class="cam-wrap card">
+            <div class="cam-wrap card" style=move || if status.get() == Status::Idle { "display:none" } else { "" }>
                 <video id="trainer-video" playsinline=true muted=true autoplay=true></video>
                 <canvas id="trainer-canvas"></canvas>
                 <canvas id="trainer-capture" style="display:none"></canvas>
             </div>
 
+            <Show when=move || running.get()>
             <div class="card">
                 <div class="row spread">
                     <div>
@@ -1056,9 +1067,6 @@ pub fn TrainerView() -> impl IntoView {
                 </div>
                 <Show when=move || !info.get().is_empty()>
                     <div class="muted small" style="margin-top:8px">{move || info.get()}</div>
-                </Show>
-                <Show when=move || status.get() == Status::Error>
-                    <div class="error-text" style="margin-top:8px">{move || error_msg.get()}</div>
                 </Show>
             </div>
 
@@ -1144,14 +1152,8 @@ pub fn TrainerView() -> impl IntoView {
                 >
                     {move || if saving_set.get() { "Сохранение…" } else { "💾 Сохранить подход" }}
                 </button>
-                <button
-                    class="btn btn-primary btn-big"
-                    style="margin-top:10px;width:100%"
-                    on:click=start
-                >
-                    {move || if running.get() { "Стоп" } else { "Начать" }}
-                </button>
             </div>
+            </Show>
         </div>
     }
 }
