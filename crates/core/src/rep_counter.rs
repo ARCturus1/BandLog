@@ -206,6 +206,53 @@ impl CycleCounter {
     }
 }
 
+/// Сторона тела — для парных (односторонних) упражнений: жим/тяга/сгибание
+/// поочерёдно одной рукой, потом другой, а в подход пишется сумма.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Side {
+    Left,
+    Right,
+}
+
+/// Активная сторона по движению: у какой стороны за кадр угол изменился
+/// сильнее. Возвращает `None`, если данных нет или обе стороны почти
+/// неподвижны (изменение меньше `min_motion` градусов) — в этом случае
+/// счётчик повторений не трогаем.
+///
+/// `left`/`right` — текущий угол стороны, `prev_left`/`prev_right` — угол
+/// на предыдущем кадре. Углы должны быть сглажены (EMA), чтобы шум детекции
+/// не создавал ложное «движение».
+pub fn active_side(
+    left: Option<f32>,
+    right: Option<f32>,
+    prev_left: Option<f32>,
+    prev_right: Option<f32>,
+    min_motion: f32,
+) -> Option<Side> {
+    let l_move = match (left, prev_left) {
+        (Some(l), Some(p)) => (l - p).abs(),
+        _ => 0.0,
+    };
+    let r_move = match (right, prev_right) {
+        (Some(r), Some(p)) => (r - p).abs(),
+        _ => 0.0,
+    };
+    match (left.is_some(), right.is_some()) {
+        (true, true) => {
+            if l_move < min_motion && r_move < min_motion {
+                None // обе стороны стоят — не считаем
+            } else if l_move >= r_move {
+                Some(Side::Left)
+            } else {
+                Some(Side::Right)
+            }
+        }
+        (true, false) => Some(Side::Left),
+        (false, true) => Some(Side::Right),
+        (false, false) => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -344,5 +391,70 @@ mod tests {
         d.restart();
         assert_eq!(d.reps(), 0);
         assert_eq!(d.phase(), Phase::Top);
+    }
+
+    #[test]
+    fn active_side_picks_more_moving() {
+        // левая движется strongly, правая стоит
+        assert_eq!(
+            active_side(Some(100.0), Some(170.0), Some(80.0), Some(170.0), 3.0),
+            Some(Side::Left)
+        );
+        // правая движется, левая стоит
+        assert_eq!(
+            active_side(Some(100.0), Some(150.0), Some(100.0), Some(170.0), 3.0),
+            Some(Side::Right)
+        );
+    }
+
+    #[test]
+    fn active_side_none_when_both_still() {
+        // обе стороны почти неподвижны (шум < min_motion)
+        assert_eq!(
+            active_side(Some(100.0), Some(170.0), Some(101.0), Some(171.0), 3.0),
+            None
+        );
+        // нет данных
+        assert_eq!(active_side(None, None, None, None, 3.0), None);
+    }
+
+    #[test]
+    fn active_side_single_visible() {
+        // видна только одна сторона
+        assert_eq!(
+            active_side(Some(100.0), None, None, None, 3.0),
+            Some(Side::Left)
+        );
+        assert_eq!(
+            active_side(None, Some(100.0), None, None, 3.0),
+            Some(Side::Right)
+        );
+    }
+
+    /// Один полный повтор: 170° → 90° → 170° (вниз и обратно вверх).
+    fn feed_rep(det: &mut RepDetector) {
+        for a in (90..=170).rev().step_by(10) {
+            det.update(a as f32, 0);
+        }
+        for a in (90..=170).step_by(10) {
+            det.update(a as f32, 0);
+        }
+    }
+
+    #[test]
+    fn pair_reps_sum_across_two_arms() {
+        // Левая рука: 2 повторения, затем правая: 2 повторения.
+        // Один детектор; при смене стороны фаза сбрасывается, счётчик копится.
+        let mut det = RepDetector::new(cfg());
+        feed_rep(&mut det);
+        feed_rep(&mut det);
+        assert_eq!(det.reps(), 2, "левая рука: 2");
+        // смена стороны: сброс фазы (счёт сохраняется)
+        det.reset();
+        assert_eq!(det.reps(), 2, "счёт копится между руками");
+        // правая рука: ещё 2 повторения
+        feed_rep(&mut det);
+        feed_rep(&mut det);
+        assert_eq!(det.reps(), 4, "сумма за обе руки = 4");
     }
 }

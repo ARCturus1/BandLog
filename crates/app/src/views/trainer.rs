@@ -22,12 +22,16 @@ use web_sys::{
     MediaStreamConstraints, MediaTrackConstraints,
 };
 
+use bandlog_core::domain::load::BandSel;
 use bandlog_core::model::{
     PoseConfigArgs, PoseConfigView, SetDraft, SetView, StartWorkoutArgs, WorkoutView,
 };
 use bandlog_core::rep_counter::{
-    CycleCounter, Phase, RepConfig, RepDetector, angle_deg, thresholds_from_range,
+    CycleCounter, Phase, RepConfig, RepDetector, Side, active_side, angle_deg,
+    thresholds_from_range,
 };
+
+use crate::components::set_fields::SetFields;
 
 use crate::ipc;
 
@@ -85,33 +89,155 @@ const CAPTURE_W: u32 = 320;
 /// Сколько повторений просим для guided-калибровки.
 const CALIB_REPS_NEEDED: u32 = 3;
 
-/// Упражнение, доступное в трене: какой сустав Measure и пороги по умолчанию.
+/// Сустав, по углу которого считается упражнение.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Joint {
+    Knee,
+    Elbow,
+}
+
+/// Упражнение, доступное в трене: сустав, парность и пороги по умолчанию.
 #[derive(Clone, Copy)]
 struct ExerciseDef {
     id: &'static str,
     name: &'static str,
-    /// подпись сустава для UI
-    joint: &'static str,
+    joint: Joint,
+    /// парное (одностороннее): поочерёдно одной рукой, потом другой;
+    /// счёт идёт по активной руке, в подход пишется сумма.
+    pair: bool,
     default_down: f32,
     default_up: f32,
 }
 
+impl ExerciseDef {
+    fn joint_label(&self) -> &'static str {
+        match self.joint {
+            Joint::Knee => "колено",
+            Joint::Elbow => "локоть",
+        }
+    }
+}
+
 const EXERCISES: &[ExerciseDef] = &[
+    // Ноги (угол колена)
     ExerciseDef {
         id: "ex-squat",
         name: "Присед",
-        joint: "колено",
+        joint: Joint::Knee,
+        pair: false,
         default_down: 100.0,
         default_up: 160.0,
     },
     ExerciseDef {
+        id: "ex-lunge",
+        name: "Выпады",
+        joint: Joint::Knee,
+        pair: false,
+        default_down: 100.0,
+        default_up: 160.0,
+    },
+    ExerciseDef {
+        id: "ex-band-squat",
+        name: "Присед с резиной",
+        joint: Joint::Knee,
+        pair: false,
+        default_down: 100.0,
+        default_up: 160.0,
+    },
+    // Руки (угол локтя)
+    ExerciseDef {
         id: "ex-pushup",
         name: "Отжимания",
-        joint: "локоть",
+        joint: Joint::Elbow,
+        pair: false,
         default_down: 95.0,
         default_up: 160.0,
     },
+    ExerciseDef {
+        id: "ex-bench",
+        name: "Жим лёжа",
+        joint: Joint::Elbow,
+        pair: false,
+        default_down: 95.0,
+        default_up: 160.0,
+    },
+    ExerciseDef {
+        id: "ex-ohp",
+        name: "Жим стоя",
+        joint: Joint::Elbow,
+        pair: false,
+        default_down: 95.0,
+        default_up: 160.0,
+    },
+    ExerciseDef {
+        id: "ex-row",
+        name: "Тяга штанги в наклоне",
+        joint: Joint::Elbow,
+        pair: false,
+        default_down: 90.0,
+        default_up: 160.0,
+    },
+    ExerciseDef {
+        id: "ex-band-row",
+        name: "Тяга резинки к поясу",
+        joint: Joint::Elbow,
+        pair: false,
+        default_down: 90.0,
+        default_up: 160.0,
+    },
+    ExerciseDef {
+        id: "ex-band-facepull",
+        name: "Тяга резинки к лицу",
+        joint: Joint::Elbow,
+        pair: false,
+        default_down: 90.0,
+        default_up: 160.0,
+    },
+    ExerciseDef {
+        id: "ex-band-bench",
+        name: "Жим лёжа с резиной",
+        joint: Joint::Elbow,
+        pair: false,
+        default_down: 95.0,
+        default_up: 160.0,
+    },
+    // Парные (односторонние, угол локтя)
+    ExerciseDef {
+        id: "ex-curl",
+        name: "Подъём на бицепс",
+        joint: Joint::Elbow,
+        pair: true,
+        default_down: 60.0,
+        default_up: 150.0,
+    },
+    ExerciseDef {
+        id: "ex-kb-press",
+        name: "Жим гири одной рукой",
+        joint: Joint::Elbow,
+        pair: true,
+        default_down: 95.0,
+        default_up: 160.0,
+    },
+    ExerciseDef {
+        id: "ex-band-press",
+        name: "Жим резинки одной рукой",
+        joint: Joint::Elbow,
+        pair: true,
+        default_down: 95.0,
+        default_up: 160.0,
+    },
+    ExerciseDef {
+        id: "ex-kb-row",
+        name: "Тяга гири одной рукой",
+        joint: Joint::Elbow,
+        pair: true,
+        default_down: 90.0,
+        default_up: 160.0,
+    },
 ];
+
+/// Минимальное изменение сглаженного угла (°), чтобы считать сторону «работающей».
+const MIN_MOTION: f32 = 3.0;
 
 fn exercise_def(id: &str) -> &'static ExerciseDef {
     EXERCISES
@@ -235,8 +361,8 @@ fn draw_skeleton(canvas: &HtmlCanvasElement, video: &HtmlVideoElement, kps: &[Ke
     }
 }
 
-/// Выбрать сторону (левую/правую) с большей суммой уверенности и вернуть угол.
-fn side_angle(
+/// Углы и уверенность обеих сторон сустава: (левая, правая) = (score, angle).
+fn side_angles(
     kps: &[KeyPoint],
     a: usize,
     b: usize,
@@ -244,7 +370,7 @@ fn side_angle(
     a2: usize,
     b2: usize,
     c2: usize,
-) -> Option<f32> {
+) -> (Option<(f32, f32)>, Option<(f32, f32)>) {
     let side = |p: usize, q: usize, r: usize| -> Option<(f32, f32)> {
         let (x, y, z) = (kps.get(p)?, kps.get(q)?, kps.get(r)?);
         if x.score < MIN_SCORE || y.score < MIN_SCORE || z.score < MIN_SCORE {
@@ -255,8 +381,25 @@ fn side_angle(
             angle_deg((x.x, x.y), (y.x, y.y), (z.x, z.y)),
         ))
     };
-    let left = side(a, b, c);
-    let right = side(a2, b2, c2);
+    (side(a, b, c), side(a2, b2, c2))
+}
+
+/// Углы целевого сустава для упражнения: (левая сторона, правая сторона).
+fn joint_side_angles(
+    def: &ExerciseDef,
+    kps: &[KeyPoint],
+) -> (Option<(f32, f32)>, Option<(f32, f32)>) {
+    match def.joint {
+        Joint::Knee => side_angles(kps, L_HIP, L_KNEE, L_ANKLE, R_HIP, R_KNEE, R_ANKLE),
+        Joint::Elbow => side_angles(
+            kps, L_SHOULDER, L_ELBOW, L_WRIST, R_SHOULDER, R_ELBOW, R_WRIST,
+        ),
+    }
+}
+
+/// Угол стороны с большей суммой уверенности (для непарных упражнений).
+fn joint_angle(def: &ExerciseDef, kps: &[KeyPoint]) -> Option<f32> {
+    let (left, right) = joint_side_angles(def, kps);
     match (left, right) {
         (Some((sl, al)), Some((sr, ar))) => Some(if sl >= sr { al } else { ar }),
         (Some((_, al)), None) => Some(al),
@@ -265,24 +408,10 @@ fn side_angle(
     }
 }
 
-/// Угол колена (hip→knee→ankle).
-fn knee_angle(kps: &[KeyPoint]) -> Option<f32> {
-    side_angle(kps, L_HIP, L_KNEE, L_ANKLE, R_HIP, R_KNEE, R_ANKLE)
-}
-
-/// Угол локтя (shoulder→elbow→wrist) — для отжиманий.
-fn elbow_angle(kps: &[KeyPoint]) -> Option<f32> {
-    side_angle(
-        kps, L_SHOULDER, L_ELBOW, L_WRIST, R_SHOULDER, R_ELBOW, R_WRIST,
-    )
-}
-
-/// Угол целевого сустава для упражнения.
-fn joint_angle(exercise_id: &str, kps: &[KeyPoint]) -> Option<f32> {
-    match exercise_id {
-        "ex-pushup" => elbow_angle(kps),
-        _ => knee_angle(kps),
-    }
+/// Углы обеих сторон (для парных упражнений): (левый, правый).
+fn joint_angles_both(def: &ExerciseDef, kps: &[KeyPoint]) -> (Option<f32>, Option<f32>) {
+    let (left, right) = joint_side_angles(def, kps);
+    (left.map(|(_, a)| a), right.map(|(_, a)| a))
 }
 
 /// Остановить камеру и сбросить состояние. Сигналы — Copy+Send, поэтому
@@ -350,6 +479,13 @@ pub fn TrainerView() -> impl IntoView {
     // Сброс счётчика повторений (инкремент при сохранении подхода).
     let reset_seq = RwSignal::new(0u32);
     let saving_set = RwSignal::new(false);
+
+    // Поля нагрузки подхода (общий SetFields): вес / RIR / резинка / растяжение.
+    let weight = RwSignal::new(0.0f64);
+    let rir = RwSignal::new(2u8);
+    let use_band = RwSignal::new(false);
+    let stretch = RwSignal::new(60.0f64);
+    let picked = RwSignal::new(Vec::<String>::new());
 
     // Версия WebView — контекст для диагностики по скриншоту.
     let webview_info = {
@@ -478,6 +614,11 @@ pub fn TrainerView() -> impl IntoView {
         }
         saving_set.set(true);
         let ex = exercise.get_untracked();
+        let w = weight.get_untracked();
+        let rir_v = rir.get_untracked();
+        let use_band_v = use_band.get_untracked();
+        let stretch_v = stretch.get_untracked();
+        let picked_ids = picked.get_untracked();
         spawn_local(async move {
             // Активная тренировка, либо создаём новую.
             let workout_id = match ipc::get::<Option<WorkoutView>>("get_active_workout").await {
@@ -508,11 +649,21 @@ pub fn TrainerView() -> impl IntoView {
             let draft = SetDraft {
                 workout_id: Some(workout_id),
                 exercise_id: ex,
-                weight_kg: None,
-                bands: vec![],
+                weight_kg: if w > 0.0 { Some(w) } else { None },
+                bands: if use_band_v {
+                    picked_ids
+                        .iter()
+                        .map(|id| BandSel {
+                            band_id: id.clone(),
+                            stretch_pct: stretch_v,
+                        })
+                        .collect()
+                } else {
+                    vec![]
+                },
                 stretch_at_bottom_pct: 0.0,
                 reps: n as u16,
-                rir: None,
+                rir: Some(rir_v),
                 tempo_ecc: None,
                 rest_sec: None,
                 note: Some("Тренер: камера".into()),
@@ -638,6 +789,11 @@ pub fn TrainerView() -> impl IntoView {
             let mut last_reset = reset_seq.get();
             let mut last_video_time = -1.0f64;
             let mut last_angle: Option<f32> = None;
+            // Парные упражнения: сглаженные углы сторон + активная сторона.
+            let mut prev_l_sm: Option<f32> = None;
+            let mut prev_r_sm: Option<f32> = None;
+            let mut last_side: Option<Side> = None;
+            let def = exercise_def(&exercise_id);
             let mut frames = 0u32;
             let mut fps_ts = js_now();
             let mut err_count = 0u32;
@@ -678,28 +834,25 @@ pub fn TrainerView() -> impl IntoView {
                             }
                         } else {
                             draw_skeleton(&canvas, &video, &kps);
-                            if let Some(angle) = joint_angle(&exercise_id, &kps) {
-                                // Сглаживаем угол (EMA) против шума детекции.
-                                let smooth =
-                                    last_angle.map(|p| 0.5 * angle + 0.5 * p).unwrap_or(angle);
-                                last_angle = Some(smooth);
-                                // Живая подстройка порогов (ползунки/калибровка).
-                                detector.set_thresholds(down_thr.get(), up_thr.get());
 
-                                // Transition калибровки: при старте сбросить счётчик.
-                                let cal = calibrating.get();
-                                if cal != was_calibrating {
-                                    if cal {
-                                        cycle.reset();
-                                        calib_min = f32::MAX;
-                                        calib_max = f32::MIN;
-                                        calib_reps.set(0);
-                                    }
-                                    was_calibrating = cal;
+                            // Transition калибровки: при старте сбросить счётчик.
+                            let cal = calibrating.get();
+                            if cal != was_calibrating {
+                                if cal {
+                                    cycle.reset();
+                                    calib_min = f32::MAX;
+                                    calib_max = f32::MIN;
+                                    calib_reps.set(0);
                                 }
+                                was_calibrating = cal;
+                            }
 
-                                if calibrating.get() {
-                                    // Guided-калибровка: копим диапазон + считаем циклы.
+                            if calibrating.get() {
+                                // Guided-калибровка: угол выбранной стороны, копим диапазон.
+                                if let Some(angle) = joint_angle(def, &kps) {
+                                    let smooth =
+                                        last_angle.map(|p| 0.5 * angle + 0.5 * p).unwrap_or(angle);
+                                    last_angle = Some(smooth);
                                     calib_min = calib_min.min(smooth);
                                     calib_max = calib_max.max(smooth);
                                     calib_range.set(Some((calib_min, calib_max)));
@@ -735,18 +888,54 @@ pub fn TrainerView() -> impl IntoView {
                                             reps.set(0);
                                         }
                                     }
-                                } else {
-                                    // Обычный счёт повторений.
+                                }
+                            } else if def.pair {
+                                // Парное: активная сторона по движению, счёт копится.
+                                let (l_raw, r_raw) = joint_angles_both(def, &kps);
+                                let l_sm = l_raw
+                                    .map(|a| prev_l_sm.map(|p| 0.5 * a + 0.5 * p).unwrap_or(a));
+                                let r_sm = r_raw
+                                    .map(|a| prev_r_sm.map(|p| 0.5 * a + 0.5 * p).unwrap_or(a));
+                                let active =
+                                    active_side(l_sm, r_sm, prev_l_sm, prev_r_sm, MIN_MOTION);
+                                prev_l_sm = l_sm;
+                                prev_r_sm = r_sm;
+                                if let Some(side) = active {
+                                    if Some(side) != last_side {
+                                        detector.reset(); // новая рука: сброс фазы, счёт копится
+                                        last_side = Some(side);
+                                    }
+                                    let angle = if side == Side::Left {
+                                        l_sm.unwrap_or(0.0)
+                                    } else {
+                                        r_sm.unwrap_or(0.0)
+                                    };
                                     let rs = reset_seq.get();
                                     if rs != last_reset {
                                         detector.restart();
                                         last_reset = rs;
                                     }
+                                    detector.set_thresholds(down_thr.get(), up_thr.get());
                                     let now = js_now();
-                                    detector.update(smooth, now as u64);
+                                    detector.update(angle, now as u64);
                                     reps.set(detector.reps());
                                     phase.set(detector.phase());
                                 }
+                            } else if let Some(angle) = joint_angle(def, &kps) {
+                                // Непарное: угол выбранной стороны.
+                                let smooth =
+                                    last_angle.map(|p| 0.5 * angle + 0.5 * p).unwrap_or(angle);
+                                last_angle = Some(smooth);
+                                let rs = reset_seq.get();
+                                if rs != last_reset {
+                                    detector.restart();
+                                    last_reset = rs;
+                                }
+                                detector.set_thresholds(down_thr.get(), up_thr.get());
+                                let now = js_now();
+                                detector.update(smooth, now as u64);
+                                reps.set(detector.reps());
+                                phase.set(detector.phase());
                             }
                         }
                     }
@@ -788,7 +977,15 @@ pub fn TrainerView() -> impl IntoView {
                     <div>
                         <div class="muted">"Тренер по камере"</div>
                         <div class="muted small">
-                            {move || format!("{}: угол {}", exercise_def(&exercise.get()).name, exercise_def(&exercise.get()).joint)}
+                            {move || {
+                                let d = exercise_def(&exercise.get());
+                                format!(
+                                    "{}: угол {}{}",
+                                    d.name,
+                                    d.joint_label(),
+                                    if d.pair { " · по руке" } else { "" }
+                                )
+                            }}
                         </div>
                         <div class="muted small">{webview_info}</div>
                     </div>
@@ -933,9 +1130,15 @@ pub fn TrainerView() -> impl IntoView {
             </div>
 
             <div class="card">
+                <SetFields weight=weight rir=rir use_band=use_band stretch=stretch picked=picked />
+                <Show when=move || exercise_def(&exercise.get()).pair>
+                    <div class="muted small" style="margin-top:6px">
+                        "Парное: работайте поочерёдно каждой рукой — в подход запишется сумма повторений."
+                    </div>
+                </Show>
                 <button
                     class="btn"
-                    style="width:100%"
+                    style="margin-top:10px;width:100%"
                     disabled=move || reps.get() == 0 || saving_set.get()
                     on:click=move |_| save_set.run(())
                 >
