@@ -8,7 +8,9 @@
 
 mod catalog;
 mod camera;
+mod components;
 mod detection;
+mod enums;
 mod review;
 
 use leptos::prelude::*;
@@ -19,10 +21,12 @@ use web_sys::{HtmlCanvasElement, HtmlVideoElement};
 use bandlog_core::model::{PoseConfigArgs, PoseConfigView, SetDraftView};
 use bandlog_core::rep_counter::{Phase, thresholds_from_range};
 
-use camera::{Status, ctx2d, el_by_id, sleep_ms, stop_camera};
+use camera::{ctx2d, el_by_id, sleep_ms, stop_camera};
 use catalog::{EXERCISES, ExerciseDef, exercise_def};
+use components::ReviewScreen;
 use detection::{CALIB_REPS_NEEDED, LoopSignals, run_detection_loop};
-use review::{ReviewScreen, SetEdit, load_drafts};
+use enums::Status;
+use review::{SetEdit, load_drafts};
 
 use crate::ipc;
 

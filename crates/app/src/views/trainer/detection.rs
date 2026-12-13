@@ -15,9 +15,10 @@ use bandlog_core::rep_counter::{
 };
 
 use super::camera::{
-    KeyPoint, PoseFrameArgs, Status, capture_jpeg_b64, ctx2d, draw_skeleton, js_now, next_frame,
+    KeyPoint, PoseFrameArgs, capture_jpeg_b64, ctx2d, draw_skeleton, js_now, next_frame,
     open_back_camera, wait_video_ready,
 };
+use super::enums::Status;
 use super::catalog::{MIN_MOTION, exercise_def, joint_angle, joint_angles_both};
 use crate::ipc;
 

@@ -10,6 +10,8 @@ use web_sys::{
     MediaStreamConstraints, MediaTrackConstraints,
 };
 
+use super::enums::Status;
+
 /// Ключевая точка позы: нормализованные координаты (0..1) + уверенность.
 #[derive(Deserialize, Clone, Copy)]
 pub struct KeyPoint {
@@ -48,15 +50,6 @@ const CONNECTIONS: &[(usize, usize)] = &[
 pub const MIN_SCORE: f32 = 0.3;
 /// Максимальная ширина захватываемого кадра (модель всё равно сжимает до 192).
 const CAPTURE_W: u32 = 320;
-
-/// Состояние экрана для UI.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Status {
-    Idle,
-    Loading,
-    Running,
-    Error,
-}
 
 /// Отдать event loop (~8 мс через setTimeout): UI остаётся отзывчивым, а
 /// кнопка «Стоп» обрабатывается. Без этого цикл детекции крутится холостым

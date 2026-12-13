@@ -2,6 +2,7 @@
 //! также вычисление углов из ключевых точек позы (одностороннее и парное).
 
 use super::camera::{KeyPoint, MIN_SCORE};
+use super::enums::Joint;
 use bandlog_core::rep_counter::angle_deg;
 
 // Угол колена (hip/knee/ankle).
@@ -18,13 +19,6 @@ const L_WRIST: usize = 9;
 const R_SHOULDER: usize = 6;
 const R_ELBOW: usize = 8;
 const R_WRIST: usize = 10;
-
-/// Сустав, по углу которого считается упражнение.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Joint {
-    Knee,
-    Elbow,
-}
 
 /// Упражнение, доступное в трене: сустав, парность и пороги по умолчанию.
 #[derive(Clone, Copy)]
