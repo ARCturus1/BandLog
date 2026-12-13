@@ -7,7 +7,7 @@ use leptos_router::path;
 use crate::state::provide_bands;
 use crate::views::{
     analytics::AnalyticsView, exercises::ExercisesView, history::HistoryView,
-    inventory::InventoryView, today::TodayView,
+    inventory::InventoryView, today::TodayView, trainer::TrainerView,
 };
 
 #[component]
@@ -27,6 +27,7 @@ pub fn App() -> impl IntoView {
                         <Route path=path!("/exercises") view=ExercisesView />
                         <Route path=path!("/history") view=HistoryView />
                         <Route path=path!("/analytics") view=AnalyticsView />
+                        <Route path=path!("/trainer") view=TrainerView />
                     </Routes>
                 </main>
                 <nav class="bottomnav">
@@ -36,6 +37,7 @@ pub fn App() -> impl IntoView {
                     <A href="/exercises" exact=true>"Упражнения"</A>
                     <A href="/history" exact=true>"История"</A>
                     <A href="/analytics" exact=true>"Аналитика"</A>
+                    <A href="/trainer" exact=true>"Тренер"</A>
                 </nav>
             </div>
         </Router>

@@ -3,8 +3,9 @@
 
 use bandlog_core::model::{
     BandDraft, BandView, CalibrationArgs, DashboardView, ExerciseDraft, ExerciseView,
-    FinishWorkoutArgs, HistoryPoint, SetDraft, SetIntensityArgs, SetView, StartWorkoutArgs,
-    WorkoutFilter, WorkoutSummary, WorkoutView,
+    FinishWorkoutArgs, HistoryPoint, PoseConfigArgs, PoseConfigView, SaveSetDraftArgs, SetDraft,
+    SetDraftView, SetIntensityArgs, SetView, SettingArgs, StartWorkoutArgs, WorkoutFilter,
+    WorkoutSummary, WorkoutView,
 };
 use bandlog_db::repo;
 use tauri::State;
@@ -160,4 +161,73 @@ pub fn exercise_history(
 pub fn dashboard(state: State<'_, AppState>, range_days: Option<i64>) -> R<DashboardView> {
     let db = lock(&state).map_err(map_err)?;
     repo::analytics::dashboard(db.conn(), range_days.unwrap_or(30)).map_err(map_err)
+}
+
+// ------------------------------------------------------------------- Pose
+
+/// Run MoveNet pose detection on a JPEG video frame (base64-encoded).
+///
+/// Returns the 17 keypoints with coordinates normalized to the frame, so the
+/// frontend can draw the skeleton at any canvas resolution.
+#[tauri::command]
+pub fn pose_frame(state: State<'_, AppState>, image: String) -> R<Vec<bandlog_pose::KeyPoint>> {
+    use base64::{Engine as _, engine::general_purpose};
+    let bytes = general_purpose::STANDARD
+        .decode(image.trim())
+        .map_err(|e| format!("base64 decode: {e}"))?;
+    let mut guard = state.pose.lock().map_err(map_err)?;
+    let detector = guard.as_mut().ok_or("pose detector unavailable")?;
+    detector.detect(&bytes).map_err(map_err)
+}
+
+/// Сохранённая угловая калибровка тренера для упражнения (None — нет).
+#[tauri::command]
+pub fn get_pose_config(
+    state: State<'_, AppState>,
+    exercise_id: String,
+) -> R<Option<PoseConfigView>> {
+    let db = lock(&state).map_err(map_err)?;
+    repo::pose::get_pose_config(db.conn(), &exercise_id).map_err(map_err)
+}
+
+/// Сохранить (upsert) угловые пороги повторения для упражнения.
+#[tauri::command]
+pub fn save_pose_config(state: State<'_, AppState>, args: PoseConfigArgs) -> R<PoseConfigView> {
+    let db = lock(&state).map_err(map_err)?;
+    repo::pose::save_pose_config(db.conn(), &args).map_err(map_err)
+}
+
+/// Автосохранение драфт-подхода тренера (повторения без веса/резинок).
+#[tauri::command]
+pub fn save_set_draft(state: State<'_, AppState>, args: SaveSetDraftArgs) -> R<SetDraftView> {
+    let db = lock(&state).map_err(map_err)?;
+    repo::drafts::save_set_draft(db.conn(), &args.exercise_id, args.reps).map_err(map_err)
+}
+
+/// Список драфт-подходов упражнения (экран «Закончить упражнение»).  
+#[tauri::command]
+pub fn list_set_drafts(state: State<'_, AppState>, exercise_id: String) -> R<Vec<SetDraftView>> {
+    let db = lock(&state).map_err(map_err)?;
+    repo::drafts::list_set_drafts(db.conn(), &exercise_id).map_err(map_err)
+}
+
+/// Очистить драфт-подходы упражнения (после финализации или новый старт).
+#[tauri::command]
+pub fn clear_set_drafts(state: State<'_, AppState>, exercise_id: String) -> R<()> {
+    let db = lock(&state).map_err(map_err)?;
+    repo::drafts::clear_set_drafts(db.conn(), &exercise_id).map_err(map_err)
+}
+
+/// Прочитать настройку приложения по ключу (None — не задана).
+#[tauri::command]
+pub fn get_setting(state: State<'_, AppState>, key: String) -> R<Option<String>> {
+    let db = lock(&state).map_err(map_err)?;
+    repo::settings::get_setting(db.conn(), &key).map_err(map_err)
+}
+
+/// Записать (upsert) настройку приложения.
+#[tauri::command]
+pub fn set_setting(state: State<'_, AppState>, args: SettingArgs) -> R<()> {
+    let db = lock(&state).map_err(map_err)?;
+    repo::settings::set_setting(db.conn(), &args.key, &args.value).map_err(map_err)
 }

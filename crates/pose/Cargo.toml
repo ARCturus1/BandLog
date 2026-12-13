@@ -1,0 +1,13 @@
+[package]
+name = "bandlog-pose"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+# ONNX Runtime (static, prebuilt for desktop + Android arm64) — MoveNet inference.
+ort = "2.0.0-rc.15"
+ndarray = "0.17"
+# JPEG frame decode (frontend sends JPEG video frames).
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+serde = { workspace = true }
+thiserror = { workspace = true }
