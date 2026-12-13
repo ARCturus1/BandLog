@@ -59,7 +59,10 @@ pub fn list_set_drafts(conn: &Connection, exercise_id: &str) -> Result<Vec<SetDr
 
 /// Удалить все драфт-подходы упражнения (после финализации или новый старт).
 pub fn clear_set_drafts(conn: &Connection, exercise_id: &str) -> Result<()> {
-    conn.execute("DELETE FROM set_draft WHERE exercise_id = ?1", [exercise_id])?;
+    conn.execute(
+        "DELETE FROM set_draft WHERE exercise_id = ?1",
+        [exercise_id],
+    )?;
     Ok(())
 }
 

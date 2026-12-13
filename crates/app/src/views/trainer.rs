@@ -753,16 +753,16 @@ pub fn TrainerView() -> impl IntoView {
                     rest_sec: None,
                     note: Some("Тренер: камера".into()),
                 };
-                match ipc::call::<_, SetView>("add_set", &serde_json::json!({ "draft": draft })).await {
+                match ipc::call::<_, SetView>("add_set", &serde_json::json!({ "draft": draft }))
+                    .await
+                {
                     Ok(_) => saved += 1,
                     Err(e) => error_msg.set(format!("сохранение подхода: {e}")),
                 }
             }
-            let _ = ipc::call::<_, ()>(
-                "clear_set_drafts",
-                &serde_json::json!({ "exerciseId": ex }),
-            )
-            .await;
+            let _ =
+                ipc::call::<_, ()>("clear_set_drafts", &serde_json::json!({ "exerciseId": ex }))
+                    .await;
             saving_set.set(false);
             reviewing.set(false);
             edits_sig.set(Vec::new());
@@ -795,7 +795,11 @@ pub fn TrainerView() -> impl IntoView {
         {
             let ex_clear = exercise.get();
             spawn_local(async move {
-                let _ = ipc::call::<_, ()>("clear_set_drafts", &serde_json::json!({ "exerciseId": ex_clear })).await;
+                let _ = ipc::call::<_, ()>(
+                    "clear_set_drafts",
+                    &serde_json::json!({ "exerciseId": ex_clear }),
+                )
+                .await;
             });
         }
         stage.set("Запрос камеры…".to_string());
@@ -1319,7 +1323,7 @@ pub fn TrainerView() -> impl IntoView {
                     >
                         {
                             let id = e.id.clone();
-                            let reps_sig = e.reps.clone();
+                            let reps_sig = e.reps;
                             view! {
                                 <div class="set-block">
                                     <div class="row spread">
@@ -1347,11 +1351,11 @@ pub fn TrainerView() -> impl IntoView {
                                         />
                                     </label>
                                     <SetFields
-                                        weight=e.weight.clone()
-                                        rir=e.rir.clone()
-                                        use_band=e.use_band.clone()
-                                        stretch=e.stretch.clone()
-                                        picked=e.picked.clone()
+                                        weight=e.weight
+                                        rir=e.rir
+                                        use_band=e.use_band
+                                        stretch=e.stretch
+                                        picked=e.picked
                                     />
                                 </div>
                             }
