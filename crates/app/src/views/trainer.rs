@@ -19,7 +19,7 @@ use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::JsFuture;
 use web_sys::{
     CanvasRenderingContext2d, HtmlCanvasElement, HtmlVideoElement, MediaStream,
-    MediaStreamConstraints, MediaTrackConstraints,
+    MediaStreamConstraints, MediaTrackConstraints, ScrollIntoViewOptions, ScrollLogicalPosition,
 };
 
 use bandlog_core::domain::load::BandSel;
@@ -775,6 +775,13 @@ pub fn TrainerView() -> impl IntoView {
                 return;
             }
             status.set(Status::Running);
+            // Прокрутить камеру к верхнему краю экрана.
+            next_frame().await;
+            if let Some(cam) = el_by_id::<web_sys::Element>("trainer-cam") {
+                let opts = ScrollIntoViewOptions::new();
+                opts.set_block(ScrollLogicalPosition::Start);
+                cam.scroll_into_view_with_scroll_into_view_options(&opts);
+            }
 
             // 3. Цикл: захват кадра → IPC pose_frame → скелет + счётчик.
             let mut detector = RepDetector::new(RepConfig {
@@ -972,6 +979,7 @@ pub fn TrainerView() -> impl IntoView {
 
     view! {
         <div class="view">
+            <Show when=move || !running.get()>
             <div class="card">
                 <div class="row spread">
                     <div>
@@ -987,7 +995,7 @@ pub fn TrainerView() -> impl IntoView {
                                 )
                             }}
                         </div>
-                        <div class="muted small">{webview_info}</div>
+                        <div class="muted small">{webview_info.clone()}</div>
                     </div>
                     <span class="badge">
                         {move || match status.get() {
@@ -998,77 +1006,77 @@ pub fn TrainerView() -> impl IntoView {
                         }}
                     </span>
                 </div>
-                <label class="field" style="margin-top:8px">
-                    <span class="muted">"Упражнение"</span>
-                    <select
-                        prop:value=move || exercise.get()
-                        disabled=move || running.get()
-                        on:change=move |ev| {
-                            exercise.set(event_target_value(&ev));
-                            reps.set(0);
-                            sets_saved.set(0);
-                            reset_seq.update(|s| *s += 1);
-                        }
-                    >
-                        <For
-                            each=move || EXERCISES.to_vec()
-                            key=|e: &ExerciseDef| e.id.to_string()
-                            let:ex
+                <Show when=move || !running.get()>
+                    <label class="field" style="margin-top:8px">
+                        <span class="muted">"Упражнение"</span>
+                        <select
+                            prop:value=move || exercise.get()
+                            on:change=move |ev| {
+                                exercise.set(event_target_value(&ev));
+                                reps.set(0);
+                                sets_saved.set(0);
+                                reset_seq.update(|s| *s += 1);
+                            }
                         >
-                            <option value=ex.id>{ex.name}</option>
-                        </For>
-                    </select>
-                </label>
-                <button
-                    class="btn btn-primary btn-big"
-                    style="margin-top:10px;width:100%"
-                    on:click=start
-                >
-                    {move || if running.get() { "Стоп" } else { "Начать" }}
-                </button>
-                <Show when=move || !stage.get().is_empty() && status.get() != Status::Running>
+                            <For
+                                each=move || EXERCISES.to_vec()
+                                key=|e: &ExerciseDef| e.id.to_string()
+                                let:ex
+                            >
+                                <option value=ex.id>{ex.name}</option>
+                            </For>
+                        </select>
+                    </label>
+                </Show>
+                <Show when=move || !running.get()>
+                    <button
+                        class="btn btn-primary btn-big"
+                        style="margin-top:10px;width:100%"
+                        on:click=start
+                    >
+                        "Начать"
+                    </button>
+                </Show>
+                <Show when=move || status.get() == Status::Loading && !stage.get().is_empty()>
                     <div class="muted small" style="margin-top:6px">{move || stage.get()}</div>
                 </Show>
                 <Show when=move || status.get() == Status::Error>
                     <div class="error-text" style="margin-top:8px">{move || error_msg.get()}</div>
                 </Show>
             </div>
+            </Show>
 
-            <div class="cam-wrap card" style=move || if status.get() == Status::Idle { "display:none" } else { "" }>
+            <div
+                id="trainer-cam"
+                class="cam-wrap card"
+                style=move || if status.get() == Status::Idle { "display:none" } else { "" }
+            >
                 <video id="trainer-video" playsinline=true muted=true autoplay=true></video>
                 <canvas id="trainer-canvas"></canvas>
                 <canvas id="trainer-capture" style="display:none"></canvas>
+                <Show when=move || running.get()>
+                    <div class="cam-stats">
+                        <span class="cs"><b>{move || reps.get()}</b> повт</span>
+                        <span class="cs">
+                            <b>{move || match phase.get() { Phase::Top => "—", Phase::Down => "▼" }}</b> фаза
+                        </span>
+                        <span class="cs"><b>{move || sets_saved.get()}</b> подх</span>
+                        <span class="cs cs-right"><b>{move || fps.get()}</b> FPS</span>
+                    </div>
+                </Show>
             </div>
 
             <Show when=move || running.get()>
-            <div class="card">
-                <div class="row spread">
-                    <div>
-                        <div class="stat-big">{move || reps.get()}</div>
-                        <div class="muted small">"повторений"</div>
-                    </div>
-                    <div>
-                        <div class="stat-big">{move || fps.get()}</div>
-                        <div class="muted small">"FPS"</div>
-                    </div>
-                    <div>
-                        <div class="stat-big">
-                            {move || match phase.get() {
-                                Phase::Top => "—",
-                                Phase::Down => "▼",
-                            }}
-                        </div>
-                        <div class="muted small">"фаза"</div>
-                    </div>
-                    <div>
-                        <div class="stat-big">{move || sets_saved.get()}</div>
-                        <div class="muted small">"подходов"</div>
-                    </div>
-                </div>
+                <button
+                    class="btn btn-primary btn-big"
+                    style="width:100%"
+                    on:click=start
+                >
+                    "■ Стоп"
+                </button>
                 <Show when=move || !info.get().is_empty()>
                     <div class="muted small" style="margin-top:8px">{move || info.get()}</div>
                 </Show>
-            </div>
 
             <div class="card">
                 <div class="row spread">
