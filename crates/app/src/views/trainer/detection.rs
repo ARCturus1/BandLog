@@ -7,7 +7,7 @@
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 use wasm_bindgen::prelude::*;
-use web_sys::{HtmlCanvasElement, HtmlVideoElement};
+use web_sys::{HtmlCanvasElement, HtmlVideoElement, MediaStream};
 
 use bandlog_core::model::{PoseConfigArgs, PoseConfigView, SaveSetDraftArgs, SetDraftView};
 use bandlog_core::rep_counter::{
@@ -16,10 +16,10 @@ use bandlog_core::rep_counter::{
 
 use super::camera::{
     KeyPoint, PoseFrameArgs, capture_jpeg_b64, ctx2d, draw_skeleton, js_now, next_frame,
-    open_back_camera, wait_video_ready,
+    open_camera, wait_video_ready,
 };
-use super::enums::Status;
 use super::catalog::{MIN_MOTION, exercise_def, joint_angle, joint_angles_both};
+use super::enums::Status;
 use crate::ipc;
 
 /// Сколько повторений просим для guided-калибровки.
@@ -46,6 +46,8 @@ pub struct LoopSignals {
     pub reset_seq: RwSignal<u32>,
     pub sets_saved: RwSignal<u32>,
     pub info: RwSignal<String>,
+    pub facing_front: RwSignal<bool>,
+    pub flip_seq: RwSignal<u32>,
 }
 
 /// Запустить камеру и крутить цикл детекции, пока камера не остановлена.
@@ -75,10 +77,12 @@ pub async fn run_detection_loop(
         reset_seq,
         sets_saved,
         info,
+        facing_front,
+        flip_seq,
     } = sig;
 
-    // 1. Камера (задняя).
-    let stream = match open_back_camera().await {
+    // 1. Камера (фронтальная или основная — по сигналу).
+    let stream = match open_camera(facing_front.get()).await {
         Ok(s) => s,
         Err(e) => {
             status.set(Status::Error);
@@ -105,234 +109,254 @@ pub async fn run_detection_loop(
     }
     status.set(Status::Running);
 
-            // 3. Цикл: захват кадра → IPC pose_frame → скелет + счётчик.
-            let mut detector = RepDetector::new(RepConfig {
-                down_threshold: down_thr.get_untracked(),
-                up_threshold: up_thr.get_untracked(),
-                bottom_timeout_ms: 3_000,
-            });
-            let mut cycle = CycleCounter::new();
-            let mut calib_min = f32::MAX;
-            let mut calib_max = f32::MIN;
-            let mut was_calibrating = calibrating.get();
-            let mut last_reset = reset_seq.get();
-            let mut last_video_time = -1.0f64;
-            let mut last_angle: Option<f32> = None;
-            // Автосохранение подхода: последний счёт повторений и время его роста.
-            let mut last_rep_count: u32 = 0;
-            let mut last_rep_time = js_now();
-            // Парные упражнения: сглаженные углы сторон + активная сторона.
-            let mut prev_l_sm: Option<f32> = None;
-            let mut prev_r_sm: Option<f32> = None;
-            let mut last_side: Option<Side> = None;
-            let def = exercise_def(&exercise_id);
-            let mut frames = 0u32;
-            let mut fps_ts = js_now();
-            let mut err_count = 0u32;
+    // 3. Цикл: захват кадра → IPC pose_frame → скелет + счётчик.
+    let mut detector = RepDetector::new(RepConfig {
+        down_threshold: down_thr.get_untracked(),
+        up_threshold: up_thr.get_untracked(),
+        bottom_timeout_ms: 3_000,
+    });
+    let mut cycle = CycleCounter::new();
+    let mut calib_min = f32::MAX;
+    let mut calib_max = f32::MIN;
+    let mut was_calibrating = calibrating.get();
+    let mut last_reset = reset_seq.get();
+    let mut last_video_time = -1.0f64;
+    let mut last_angle: Option<f32> = None;
+    // Автосохранение подхода: последний счёт повторений и время его роста.
+    let mut last_rep_count: u32 = 0;
+    let mut last_rep_time = js_now();
+    // Парные упражнения: сглаженные углы сторон + активная сторона.
+    let mut prev_l_sm: Option<f32> = None;
+    let mut prev_r_sm: Option<f32> = None;
+    let mut last_side: Option<Side> = None;
+    let def = exercise_def(&exercise_id);
+    let mut frames = 0u32;
+    let mut fps_ts = js_now();
+    let mut err_count = 0u32;
+    let mut last_flip = flip_seq.get();
 
-            loop {
-                if !running.get() {
-                    break;
+    loop {
+        if !running.get() {
+            break;
+        }
+        next_frame().await;
+
+        // Переключение камеры: пересобрать поток при смене facing.
+        if flip_seq.get() != last_flip {
+            last_flip = flip_seq.get();
+            if let Some(v) = stream_sig.get()
+                && let Ok(old) = v.dyn_into::<MediaStream>()
+            {
+                let tracks = old.get_tracks();
+                for i in 0..tracks.length() {
+                    if let Some(t) = tracks.get(i).dyn_ref::<web_sys::MediaStreamTrack>() {
+                        t.stop();
+                    }
                 }
-                next_frame().await;
-
-                let ct = video.current_time();
-                if ct == last_video_time {
-                    continue; // нового кадра нет
-                }
-                last_video_time = ct;
-
-                let Some(b64) = capture_jpeg_b64(&video, &capture) else {
+            }
+            stream_sig.set(None);
+            let new_stream = match open_camera(facing_front.get()).await {
+                Ok(s) => s,
+                Err(e) => {
+                    error_msg.set(format!("камера: {e}"));
                     continue;
-                };
-                match ipc::call::<PoseFrameArgs, Vec<KeyPoint>>(
-                    "pose_frame",
-                    &PoseFrameArgs { image: b64 },
-                )
-                .await
-                {
-                    Ok(kps) => {
-                        err_count = 0;
-                        if kps.is_empty() {
-                            detector.reset();
-                            last_angle = None;
-                            if let Some(ctx) = ctx2d(&canvas) {
-                                ctx.clear_rect(
-                                    0.0,
-                                    0.0,
-                                    canvas.width() as f64,
-                                    canvas.height() as f64,
-                                );
-                            }
-                        } else {
-                            draw_skeleton(&canvas, &video, &kps);
+                }
+            };
+            video.set_src_object(Some(&new_stream));
+            if let Err(e) = video.play() {
+                error_msg.set(format!("play(): {e:?}"));
+            }
+            stream_sig.set(Some(new_stream.unchecked_ref::<JsValue>().clone()));
+            wait_video_ready(&video, running).await;
+            last_video_time = -1.0;
+            last_angle = None;
+            continue;
+        }
 
-                            // Transition калибровки: при старте сбросить счётчик.
-                            let cal = calibrating.get();
-                            if cal != was_calibrating {
-                                if cal {
-                                    cycle.reset();
-                                    calib_min = f32::MAX;
-                                    calib_max = f32::MIN;
-                                    calib_reps.set(0);
-                                }
-                                was_calibrating = cal;
-                            }
+        let ct = video.current_time();
+        if ct == last_video_time {
+            continue; // нового кадра нет
+        }
+        last_video_time = ct;
 
-                            if calibrating.get() {
-                                // Guided-калибровка: угол выбранной стороны, копим диапазон.
-                                if let Some(angle) = joint_angle(def, &kps) {
-                                    let smooth =
-                                        last_angle.map(|p| 0.5 * angle + 0.5 * p).unwrap_or(angle);
-                                    last_angle = Some(smooth);
-                                    calib_min = calib_min.min(smooth);
-                                    calib_max = calib_max.max(smooth);
-                                    calib_range.set(Some((calib_min, calib_max)));
-                                    if cycle.update(smooth) {
-                                        calib_reps.set(cycle.reps());
-                                        if cycle.reps() >= CALIB_REPS_NEEDED {
-                                            let (down, up) =
-                                                thresholds_from_range(calib_min, calib_max);
-                                            down_thr.set(down);
-                                            up_thr.set(up);
-                                            let saved = ipc::call::<_, PoseConfigView>(
-                                                "save_pose_config",
-                                                &serde_json::json!({
-                                                    "args": PoseConfigArgs {
-                                                        exercise_id: exercise_id.clone(),
-                                                        down_threshold: down,
-                                                        up_threshold: up,
-                                                    }
-                                                }),
-                                            )
-                                            .await;
-                                            match saved {
-                                                Ok(_) => info.set(
-                                                    "Калибровка сохранена (3 повторения)".into(),
-                                                ),
-                                                Err(e) => error_msg
-                                                    .set(format!("сохранение калибровки: {e}")),
+        let Some(b64) = capture_jpeg_b64(&video, &capture) else {
+            continue;
+        };
+        match ipc::call::<PoseFrameArgs, Vec<KeyPoint>>("pose_frame", &PoseFrameArgs { image: b64 })
+            .await
+        {
+            Ok(kps) => {
+                err_count = 0;
+                if kps.is_empty() {
+                    detector.reset();
+                    last_angle = None;
+                    if let Some(ctx) = ctx2d(&canvas) {
+                        ctx.clear_rect(0.0, 0.0, canvas.width() as f64, canvas.height() as f64);
+                    }
+                } else {
+                    draw_skeleton(&canvas, &video, &kps);
+
+                    // Transition калибровки: при старте сбросить счётчик.
+                    let cal = calibrating.get();
+                    if cal != was_calibrating {
+                        if cal {
+                            cycle.reset();
+                            calib_min = f32::MAX;
+                            calib_max = f32::MIN;
+                            calib_reps.set(0);
+                        }
+                        was_calibrating = cal;
+                    }
+
+                    if calibrating.get() {
+                        // Guided-калибровка: угол выбранной стороны, копим диапазон.
+                        if let Some(angle) = joint_angle(def, &kps) {
+                            let smooth = last_angle.map(|p| 0.5 * angle + 0.5 * p).unwrap_or(angle);
+                            last_angle = Some(smooth);
+                            calib_min = calib_min.min(smooth);
+                            calib_max = calib_max.max(smooth);
+                            calib_range.set(Some((calib_min, calib_max)));
+                            if cycle.update(smooth) {
+                                calib_reps.set(cycle.reps());
+                                if cycle.reps() >= CALIB_REPS_NEEDED {
+                                    let (down, up) = thresholds_from_range(calib_min, calib_max);
+                                    down_thr.set(down);
+                                    up_thr.set(up);
+                                    let saved = ipc::call::<_, PoseConfigView>(
+                                        "save_pose_config",
+                                        &serde_json::json!({
+                                            "args": PoseConfigArgs {
+                                                exercise_id: exercise_id.clone(),
+                                                down_threshold: down,
+                                                up_threshold: up,
                                             }
-                                            calibrating.set(false);
-                                            was_calibrating = false;
-                                            cycle.reset();
-                                            detector.restart();
-                                            reps.set(0);
+                                        }),
+                                    )
+                                    .await;
+                                    match saved {
+                                        Ok(_) => {
+                                            info.set("Калибровка сохранена (3 повторения)".into())
+                                        }
+                                        Err(e) => {
+                                            error_msg.set(format!("сохранение калибровки: {e}"))
                                         }
                                     }
-                                }
-                            } else if calib_countdown.get() > 0 {
-                                // Отсчёт перед калибровкой: пользователь готовится, счёт не ведём.
-                            } else if def.pair {
-                                // Парное: активная сторона по движению, счёт копится.
-                                let (l_raw, r_raw) = joint_angles_both(def, &kps);
-                                let l_sm = l_raw
-                                    .map(|a| prev_l_sm.map(|p| 0.5 * a + 0.5 * p).unwrap_or(a));
-                                let r_sm = r_raw
-                                    .map(|a| prev_r_sm.map(|p| 0.5 * a + 0.5 * p).unwrap_or(a));
-                                let active =
-                                    active_side(l_sm, r_sm, prev_l_sm, prev_r_sm, MIN_MOTION);
-                                prev_l_sm = l_sm;
-                                prev_r_sm = r_sm;
-                                if let Some(side) = active {
-                                    if Some(side) != last_side {
-                                        detector.reset(); // новая рука: сброс фазы, счёт копится
-                                        last_side = Some(side);
-                                    }
-                                    let angle = if side == Side::Left {
-                                        l_sm.unwrap_or(0.0)
-                                    } else {
-                                        r_sm.unwrap_or(0.0)
-                                    };
-                                    let rs = reset_seq.get();
-                                    if rs != last_reset {
-                                        detector.restart();
-                                        last_reset = rs;
-                                    }
-                                    detector.set_thresholds(down_thr.get(), up_thr.get());
-                                    let now = js_now();
-                                    detector.update(angle, now as u64);
-                                    reps.set(detector.reps());
-                                    phase.set(detector.phase());
-                                }
-                            } else if let Some(angle) = joint_angle(def, &kps) {
-                                // Непарное: угол выбранной стороны.
-                                let smooth =
-                                    last_angle.map(|p| 0.5 * angle + 0.5 * p).unwrap_or(angle);
-                                last_angle = Some(smooth);
-                                let rs = reset_seq.get();
-                                if rs != last_reset {
+                                    calibrating.set(false);
+                                    was_calibrating = false;
+                                    cycle.reset();
                                     detector.restart();
-                                    last_reset = rs;
+                                    reps.set(0);
                                 }
-                                detector.set_thresholds(down_thr.get(), up_thr.get());
-                                let now = js_now();
-                                detector.update(smooth, now as u64);
-                                reps.set(detector.reps());
-                                phase.set(detector.phase());
                             }
                         }
-                    }
-                    Err(e) => {
-                        err_count += 1;
-                        web_sys::console::error_1(&JsValue::from_str(&format!("pose_frame: {e}")));
-                        // терпим короткими сбоями, но падаем при устойчивой ошибке
-                        if err_count >= 20 {
-                            status.set(Status::Error);
-                            error_msg.set(e);
-                            break;
-                        }
-                    }
-                }
-
-                // Автосохранение подхода: 5 секунд без новых повторений →
-                // драфт-подход в БД и старт нового сета (счёт обнуляется).
-                if !calibrating.get() && calib_countdown.get() == 0 {
-                    let cur = detector.reps();
-                    let t = js_now();
-                    if cur > last_rep_count {
-                        last_rep_count = cur;
-                        last_rep_time = t;
-                    } else if cur > 0 && t - last_rep_time >= AUTO_SAVE_MS {
-                        let reps_to_save = cur as u16;
-                        let ex = exercise_id.clone();
-                        detector.restart();
-                        last_rep_count = 0;
-                        last_rep_time = t;
-                        reps.set(0);
-                        sets_saved.update(|c| *c += 1);
-                        spawn_local(async move {
-                            if let Err(e) = ipc::call::<_, SetDraftView>(
-                                "save_set_draft",
-                                &serde_json::json!({
-                                    "args": SaveSetDraftArgs {
-                                        exercise_id: ex,
-                                        reps: reps_to_save,
-                                    }
-                                }),
-                            )
-                            .await
-                            {
-                                web_sys::console::error_1(&format!("save_set_draft: {e}").into());
+                    } else if calib_countdown.get() > 0 {
+                        // Отсчёт перед калибровкой: пользователь готовится, счёт не ведём.
+                    } else if def.pair {
+                        // Парное: активная сторона по движению, счёт копится.
+                        let (l_raw, r_raw) = joint_angles_both(def, &kps);
+                        let l_sm = l_raw.map(|a| prev_l_sm.map(|p| 0.5 * a + 0.5 * p).unwrap_or(a));
+                        let r_sm = r_raw.map(|a| prev_r_sm.map(|p| 0.5 * a + 0.5 * p).unwrap_or(a));
+                        let active = active_side(l_sm, r_sm, prev_l_sm, prev_r_sm, MIN_MOTION);
+                        prev_l_sm = l_sm;
+                        prev_r_sm = r_sm;
+                        if let Some(side) = active {
+                            if Some(side) != last_side {
+                                detector.reset(); // новая рука: сброс фазы, счёт копится
+                                last_side = Some(side);
                             }
-                        });
+                            let angle = if side == Side::Left {
+                                l_sm.unwrap_or(0.0)
+                            } else {
+                                r_sm.unwrap_or(0.0)
+                            };
+                            let rs = reset_seq.get();
+                            if rs != last_reset {
+                                detector.restart();
+                                last_reset = rs;
+                            }
+                            detector.set_thresholds(down_thr.get(), up_thr.get());
+                            let now = js_now();
+                            detector.update(angle, now as u64);
+                            reps.set(detector.reps());
+                            phase.set(detector.phase());
+                        }
+                    } else if let Some(angle) = joint_angle(def, &kps) {
+                        // Непарное: угол выбранной стороны.
+                        let smooth = last_angle.map(|p| 0.5 * angle + 0.5 * p).unwrap_or(angle);
+                        last_angle = Some(smooth);
+                        let rs = reset_seq.get();
+                        if rs != last_reset {
+                            detector.restart();
+                            last_reset = rs;
+                        }
+                        detector.set_thresholds(down_thr.get(), up_thr.get());
+                        let now = js_now();
+                        detector.update(smooth, now as u64);
+                        reps.set(detector.reps());
+                        phase.set(detector.phase());
                     }
                 }
-
-                frames += 1;
-                let now = js_now();
-                if now - fps_ts >= 1000.0 {
-                    fps.set(frames);
-                    frames = 0;
-                    fps_ts = now;
+            }
+            Err(e) => {
+                err_count += 1;
+                web_sys::console::error_1(&JsValue::from_str(&format!("pose_frame: {e}")));
+                // терпим короткими сбоями, но падаем при устойчивой ошибке
+                if err_count >= 20 {
+                    status.set(Status::Error);
+                    error_msg.set(e);
+                    break;
                 }
             }
+        }
 
-            // Не перезаписывать ошибку: пользователь должен её увидеть.
-            if status.get() != Status::Error {
-                status.set(Status::Idle);
+        // Автосохранение подхода: 5 секунд без новых повторений →
+        // драфт-подход в БД и старт нового сета (счёт обнуляется).
+        if !calibrating.get() && calib_countdown.get() == 0 {
+            let cur = detector.reps();
+            let t = js_now();
+            if cur > last_rep_count {
+                last_rep_count = cur;
+                last_rep_time = t;
+            } else if cur > 0 && t - last_rep_time >= AUTO_SAVE_MS {
+                let reps_to_save = cur as u16;
+                let ex = exercise_id.clone();
+                detector.restart();
+                last_rep_count = 0;
+                last_rep_time = t;
+                reps.set(0);
+                sets_saved.update(|c| *c += 1);
+                spawn_local(async move {
+                    if let Err(e) = ipc::call::<_, SetDraftView>(
+                        "save_set_draft",
+                        &serde_json::json!({
+                            "args": SaveSetDraftArgs {
+                                exercise_id: ex,
+                                reps: reps_to_save,
+                            }
+                        }),
+                    )
+                    .await
+                    {
+                        web_sys::console::error_1(&format!("save_set_draft: {e}").into());
+                    }
+                });
             }
-            running.set(false);
-            calibrating.set(false);
-            task_alive.set(false);
+        }
+
+        frames += 1;
+        let now = js_now();
+        if now - fps_ts >= 1000.0 {
+            fps.set(frames);
+            frames = 0;
+            fps_ts = now;
+        }
+    }
+
+    // Не перезаписывать ошибку: пользователь должен её увидеть.
+    if status.get() != Status::Error {
+        status.set(Status::Idle);
+    }
+    running.set(false);
+    calibrating.set(false);
+    task_alive.set(false);
 }

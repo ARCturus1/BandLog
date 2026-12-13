@@ -4,8 +4,8 @@
 use bandlog_core::model::{
     BandDraft, BandView, CalibrationArgs, DashboardView, ExerciseDraft, ExerciseView,
     FinishWorkoutArgs, HistoryPoint, PoseConfigArgs, PoseConfigView, SaveSetDraftArgs, SetDraft,
-    SetDraftView, SetIntensityArgs, SetView, StartWorkoutArgs, WorkoutFilter, WorkoutSummary,
-    WorkoutView,
+    SetDraftView, SetIntensityArgs, SetView, SettingArgs, StartWorkoutArgs, WorkoutFilter,
+    WorkoutSummary, WorkoutView,
 };
 use bandlog_db::repo;
 use tauri::State;
@@ -216,4 +216,18 @@ pub fn list_set_drafts(state: State<'_, AppState>, exercise_id: String) -> R<Vec
 pub fn clear_set_drafts(state: State<'_, AppState>, exercise_id: String) -> R<()> {
     let db = lock(&state).map_err(map_err)?;
     repo::drafts::clear_set_drafts(db.conn(), &exercise_id).map_err(map_err)
+}
+
+/// Прочитать настройку приложения по ключу (None — не задана).
+#[tauri::command]
+pub fn get_setting(state: State<'_, AppState>, key: String) -> R<Option<String>> {
+    let db = lock(&state).map_err(map_err)?;
+    repo::settings::get_setting(db.conn(), &key).map_err(map_err)
+}
+
+/// Записать (upsert) настройку приложения.
+#[tauri::command]
+pub fn set_setting(state: State<'_, AppState>, args: SettingArgs) -> R<()> {
+    let db = lock(&state).map_err(map_err)?;
+    repo::settings::set_setting(db.conn(), &args.key, &args.value).map_err(map_err)
 }

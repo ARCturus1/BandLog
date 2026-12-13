@@ -122,6 +122,14 @@ pub struct PoseConfigArgs {
     pub up_threshold: f32,
 }
 
+/// Аргументы команды `set_setting` — key-value настройка приложения.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SettingArgs {
+    pub key: String,
+    pub value: String,
+}
+
 /// Драфт-подход тренера: автосохранение повторений во время упражнения
 /// до финализации в тренировку («Готово»). Вес/резинки обычно пусты.
 #[derive(Clone, Debug, Serialize, Deserialize)]

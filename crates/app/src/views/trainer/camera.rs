@@ -206,14 +206,15 @@ pub fn stop_camera(
     fps.set(0);
 }
 
-/// Включить заднюю камеру (getUserMedia). Ошибки — строкой для UI.
-pub async fn open_back_camera() -> Result<MediaStream, String> {
+/// Включить камеру (getUserMedia): фронтальную (`facing_front`) или основную.
+/// Ошибки — строкой для UI.
+pub async fn open_camera(facing_front: bool) -> Result<MediaStream, String> {
     let Some(window) = web_sys::window() else {
         return Err("нет window".to_string());
     };
     let constraints = MediaStreamConstraints::new();
     let vt = MediaTrackConstraints::new();
-    vt.set_facing_mode_str("environment");
+    vt.set_facing_mode_str(if facing_front { "user" } else { "environment" });
     constraints.set_video_media_track_constraints(&vt);
     constraints.set_audio_bool(false);
 

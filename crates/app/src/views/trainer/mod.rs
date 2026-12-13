@@ -6,8 +6,8 @@
 //! повторения. Оркестрация (сигналы, колбэки, разметка) — здесь; камера/рендер,
 //! каталог упражнений, цикл детекции и экран итога вынесены в подмодули.
 
-mod catalog;
 mod camera;
+mod catalog;
 mod components;
 mod detection;
 mod enums;
@@ -18,7 +18,7 @@ use leptos::task::spawn_local;
 use wasm_bindgen::prelude::*;
 use web_sys::{HtmlCanvasElement, HtmlVideoElement};
 
-use bandlog_core::model::{PoseConfigArgs, PoseConfigView, SetDraftView};
+use bandlog_core::model::{PoseConfigArgs, PoseConfigView, SetDraftView, SettingArgs};
 use bandlog_core::rep_counter::{Phase, thresholds_from_range};
 
 use camera::{ctx2d, el_by_id, sleep_ms, stop_camera};
@@ -57,6 +57,9 @@ pub fn TrainerView() -> impl IntoView {
     // Сброс счётчика повторений (инкремент при сохранении подхода).
     let reset_seq = RwSignal::new(0u32);
     let saving_set = RwSignal::new(false);
+    // Режим камеры: true — фронтальная, false — тыловая (сохраняется в БД).
+    let facing_front = RwSignal::new(false);
+    let flip_seq = RwSignal::new(0u32);
 
     // Экран «Итог упражнения»: редактируемый список драфт-подходов.
     let reviewing = RwSignal::new(false);
@@ -98,6 +101,20 @@ pub fn TrainerView() -> impl IntoView {
                     down_thr.set(def.default_down);
                     up_thr.set(def.default_up);
                 }
+            }
+        });
+    });
+
+    // Загрузить сохранённый режим камеры при входе на экран.
+    Effect::new(move |_| {
+        spawn_local(async move {
+            if let Ok(Some(v)) = ipc::call::<_, Option<String>>(
+                "get_setting",
+                &serde_json::json!({ "key": "camera_facing" }),
+            )
+            .await
+            {
+                facing_front.set(v == "front");
             }
         });
     });
@@ -234,6 +251,25 @@ pub fn TrainerView() -> impl IntoView {
         );
     });
 
+    // Переключить фронтальную/тыловую камеру и сохранить выбор в БД.
+    let flip_camera = Callback::new(move |_: ()| {
+        facing_front.update(|f| *f = !*f);
+        flip_seq.update(|s| *s += 1);
+        let value = if facing_front.get() { "front" } else { "back" };
+        spawn_local(async move {
+            let _ = ipc::call::<_, ()>(
+                "set_setting",
+                &serde_json::json!({
+                    "args": SettingArgs {
+                        key: "camera_facing".to_string(),
+                        value: value.to_string(),
+                    }
+                }),
+            )
+            .await;
+        });
+    });
+
     let start = move |_| {
         if running.get() {
             calib_countdown.set(0);
@@ -299,6 +335,8 @@ pub fn TrainerView() -> impl IntoView {
             reset_seq,
             sets_saved,
             info,
+            facing_front,
+            flip_seq,
         };
         spawn_local(async move {
             run_detection_loop(sig, video, canvas, capture, exercise_id, task_alive).await;
@@ -383,6 +421,9 @@ pub fn TrainerView() -> impl IntoView {
                 <canvas id="trainer-canvas"></canvas>
                 <canvas id="trainer-capture" style="display:none"></canvas>
                 <Show when=move || running.get()>
+                    <button class="cam-flip" on:click=move |_| flip_camera.run(())>
+                        {move || if facing_front.get() { "Фронтальная" } else { "Задняя" }}
+                    </button>
                     <div class="cam-stats">
                         <span class="cs"><b>{move || reps.get()}</b> повт</span>
                         <span class="cs">

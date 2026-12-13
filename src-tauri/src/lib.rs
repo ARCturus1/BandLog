@@ -71,6 +71,8 @@ pub fn run() {
             commands::save_set_draft,
             commands::list_set_drafts,
             commands::clear_set_drafts,
+            commands::get_setting,
+            commands::set_setting,
         ])
         .run(tauri::generate_context!())
         .expect("ошибка запуска tauri");

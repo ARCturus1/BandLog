@@ -789,6 +789,27 @@ optgroup {
   color: rgba(255, 255, 255, 0.92);
 }
 
+/* Кнопка переключения фронтальной/тыловой камеры (слева снизу поверх видео). */
+.cam-flip {
+  position: absolute;
+  left: 12px;
+  bottom: 12px;
+  z-index: 2;
+  padding: 6px 12px;
+  font-size: 12px;
+  font-weight: 600;
+  color: rgba(255, 255, 255, 0.92);
+  background: rgba(0, 0, 0, 0.45);
+  border: 1px solid rgba(255, 255, 255, 0.25);
+  border-radius: 10px;
+  cursor: pointer;
+  backdrop-filter: blur(2px);
+}
+
+.cam-flip:active {
+  background: rgba(0, 0, 0, 0.65);
+}
+
 .error-text {
   color: var(--danger);
   font-size: 14px;
