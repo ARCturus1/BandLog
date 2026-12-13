@@ -115,9 +115,7 @@ pub fn finish_review(
                 rest_sec: None,
                 note: Some("Тренер: камера".into()),
             };
-            match ipc::call::<_, SetView>("add_set", &serde_json::json!({ "draft": draft }))
-                .await
-            {
+            match ipc::call::<_, SetView>("add_set", &serde_json::json!({ "draft": draft })).await {
                 Ok(_) => saved += 1,
                 Err(e) => error_msg.set(format!("сохранение подхода: {e}")),
             }
