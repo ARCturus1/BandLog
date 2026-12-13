@@ -3,8 +3,9 @@
 
 use bandlog_core::model::{
     BandDraft, BandView, CalibrationArgs, DashboardView, ExerciseDraft, ExerciseView,
-    FinishWorkoutArgs, HistoryPoint, PoseConfigArgs, PoseConfigView, SetDraft, SetIntensityArgs,
-    SetView, StartWorkoutArgs, WorkoutFilter, WorkoutSummary, WorkoutView,
+    FinishWorkoutArgs, HistoryPoint, PoseConfigArgs, PoseConfigView, SaveSetDraftArgs, SetDraft,
+    SetDraftView, SetIntensityArgs, SetView, StartWorkoutArgs, WorkoutFilter, WorkoutSummary,
+    WorkoutView,
 };
 use bandlog_db::repo;
 use tauri::State;
@@ -194,4 +195,25 @@ pub fn get_pose_config(
 pub fn save_pose_config(state: State<'_, AppState>, args: PoseConfigArgs) -> R<PoseConfigView> {
     let db = lock(&state).map_err(map_err)?;
     repo::pose::save_pose_config(db.conn(), &args).map_err(map_err)
+}
+
+/// Автосохранение драфт-подхода тренера (повторения без веса/резинок).
+#[tauri::command]
+pub fn save_set_draft(state: State<'_, AppState>, args: SaveSetDraftArgs) -> R<SetDraftView> {
+    let db = lock(&state).map_err(map_err)?;
+    repo::drafts::save_set_draft(db.conn(), &args.exercise_id, args.reps).map_err(map_err)
+}
+
+/// Список драфт-подходов упражнения (экран «Закончить упражнение»).  
+#[tauri::command]
+pub fn list_set_drafts(state: State<'_, AppState>, exercise_id: String) -> R<Vec<SetDraftView>> {
+    let db = lock(&state).map_err(map_err)?;
+    repo::drafts::list_set_drafts(db.conn(), &exercise_id).map_err(map_err)
+}
+
+/// Очистить драфт-подходы упражнения (после финализации или новый старт).
+#[tauri::command]
+pub fn clear_set_drafts(state: State<'_, AppState>, exercise_id: String) -> R<()> {
+    let db = lock(&state).map_err(map_err)?;
+    repo::drafts::clear_set_drafts(db.conn(), &exercise_id).map_err(map_err)
 }

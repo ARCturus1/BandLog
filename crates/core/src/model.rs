@@ -122,6 +122,26 @@ pub struct PoseConfigArgs {
     pub up_threshold: f32,
 }
 
+/// Драфт-подход тренера: автосохранение повторений во время упражнения
+/// до финализации в тренировку («Готово»). Вес/резинки обычно пусты.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetDraftView {
+    pub id: String,
+    pub exercise_id: String,
+    pub idx: i64,
+    pub reps: u16,
+    pub weight_kg: Option<f64>,
+    pub bands: Vec<BandSel>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SaveSetDraftArgs {
+    pub exercise_id: String,
+    pub reps: u16,
+}
+
 // ------------------------------------------------------------- Сессия
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]

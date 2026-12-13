@@ -19,12 +19,13 @@ use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::JsFuture;
 use web_sys::{
     CanvasRenderingContext2d, HtmlCanvasElement, HtmlVideoElement, MediaStream,
-    MediaStreamConstraints, MediaTrackConstraints, ScrollIntoViewOptions, ScrollLogicalPosition,
+    MediaStreamConstraints, MediaTrackConstraints,
 };
 
 use bandlog_core::domain::load::BandSel;
 use bandlog_core::model::{
-    PoseConfigArgs, PoseConfigView, SetDraft, SetView, StartWorkoutArgs, WorkoutView,
+    PoseConfigArgs, PoseConfigView, SaveSetDraftArgs, SetDraft, SetDraftView, SetView,
+    StartWorkoutArgs, WorkoutView,
 };
 use bandlog_core::rep_counter::{
     CycleCounter, Phase, RepConfig, RepDetector, Side, active_side, angle_deg,
@@ -88,6 +89,9 @@ const MIN_SCORE: f32 = 0.3;
 const CAPTURE_W: u32 = 320;
 /// Сколько повторений просим для guided-калибровки.
 const CALIB_REPS_NEEDED: u32 = 3;
+
+/// Через сколько миллисекунд без новых повторений подход автосохраняется (драфт).
+const AUTO_SAVE_MS: f64 = 5000.0;
 
 /// Сустав, по углу которого считается упражнение.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -264,6 +268,15 @@ async fn next_frame() {
     }
     let timer = js_sys::eval("new Promise(r => setTimeout(r, 8))");
     if let Ok(p) = timer.and_then(|v| v.dyn_into::<js_sys::Promise>()) {
+        let _ = JsFuture::from(p).await;
+    }
+}
+
+/// Пауза на `ms` миллисекунд (таймер через setTimeout), не блокируя UI.
+async fn sleep_ms(ms: u32) {
+    if let Ok(p) = js_sys::eval(&format!("new Promise(r => setTimeout(r, {ms}))"))
+        .and_then(|v| v.dyn_into::<js_sys::Promise>())
+    {
         let _ = JsFuture::from(p).await;
     }
 }
@@ -454,6 +467,19 @@ fn stop_camera(
     fps.set(0);
 }
 
+/// Редактируемый драфт-подход на экране «Итог упражнения». Сигналы создаются
+/// один раз при загрузке драфтов и читаются при сохранении («Готово»).
+#[derive(Clone)]
+struct SetEdit {
+    id: String,
+    reps: RwSignal<u16>,
+    weight: RwSignal<f64>,
+    rir: RwSignal<u8>,
+    use_band: RwSignal<bool>,
+    stretch: RwSignal<f64>,
+    picked: RwSignal<Vec<String>>,
+}
+
 #[component]
 pub fn TrainerView() -> impl IntoView {
     let status = RwSignal::new(Status::Idle);
@@ -473,6 +499,8 @@ pub fn TrainerView() -> impl IntoView {
     let calibrating = RwSignal::new(false);
     let calib_reps = RwSignal::new(0u32);
     let calib_range = RwSignal::new(Option::<(f32, f32)>::None);
+    // Отсчёт перед калибровкой: 5…1 секунд «приготовьтесь», потом сбор по повторениям.
+    let calib_countdown = RwSignal::new(0u8);
     // Живая задача (камера+цикл) и поток.
     let task_alive = RwSignal::new(false);
     let stream_sig: RwSignal<Option<JsValue>> = RwSignal::new(None);
@@ -480,12 +508,9 @@ pub fn TrainerView() -> impl IntoView {
     let reset_seq = RwSignal::new(0u32);
     let saving_set = RwSignal::new(false);
 
-    // Поля нагрузки подхода (общий SetFields): вес / RIR / резинка / растяжение.
-    let weight = RwSignal::new(0.0f64);
-    let rir = RwSignal::new(2u8);
-    let use_band = RwSignal::new(false);
-    let stretch = RwSignal::new(60.0f64);
-    let picked = RwSignal::new(Vec::<String>::new());
+    // Экран «Итог упражнения»: редактируемый список драфт-подходов.
+    let reviewing = RwSignal::new(false);
+    let edits_sig: RwSignal<Vec<SetEdit>> = RwSignal::new(Vec::new());
 
     // Версия WebView — контекст для диагностики по скриншоту.
     let webview_info = {
@@ -593,32 +618,81 @@ pub fn TrainerView() -> impl IntoView {
         });
     });
 
-    // Начать guided-калибровку (нужна включённая камера).
+    // Начать guided-калибровку: сначала отсчёт 5 секунд («приготовьтесь»),
+    // затем сбор диапазона по повторениям. Нужна включённая камера.
     let start_calibration = move |_| {
-        if running.get() && !calibrating.get() {
+        if running.get() && !calibrating.get() && calib_countdown.get() == 0 {
             calib_reps.set(0);
             calib_range.set(None);
-            calibrating.set(true);
-            info.set(format!(
-                "Сделайте {} медленных повторений…",
-                CALIB_REPS_NEEDED
-            ));
+            calib_countdown.set(5);
+            info.set("Приготовьтесь…".into());
+            spawn_local(async move {
+                for i in (1..=5u8).rev() {
+                    if !running.get() {
+                        calib_countdown.set(0);
+                        info.set(String::new());
+                        return;
+                    }
+                    calib_countdown.set(i);
+                    sleep_ms(1000).await;
+                }
+                calib_countdown.set(0);
+                if running.get() {
+                    calibrating.set(true);
+                    info.set(format!(
+                        "Сделайте {} медленных повторений…",
+                        CALIB_REPS_NEEDED
+                    ));
+                }
+            });
         }
     };
 
-    // Сохранить текущее число повторений как подход в активную тренировку.
-    let save_set = Callback::new(move |_: ()| {
-        let n = reps.get_untracked();
-        if n == 0 || saving_set.get_untracked() {
+    // «Закончить упражнение»: остановить камеру и показать список драфт-подходов.
+    let finish_exercise = Callback::new(move |_: ()| {
+        calib_countdown.set(0);
+        stop_camera(running, stream_sig, status, reps, fps, calibrating);
+        let ex = exercise.get_untracked();
+        spawn_local(async move {
+            match ipc::call::<_, Vec<SetDraftView>>(
+                "list_set_drafts",
+                &serde_json::json!({ "exerciseId": ex }),
+            )
+            .await
+            {
+                Ok(list) => {
+                    let edits: Vec<SetEdit> = list
+                        .into_iter()
+                        .map(|d| SetEdit {
+                            id: d.id,
+                            reps: RwSignal::new(d.reps),
+                            weight: RwSignal::new(d.weight_kg.unwrap_or(0.0)),
+                            rir: RwSignal::new(2u8),
+                            use_band: RwSignal::new(!d.bands.is_empty()),
+                            stretch: RwSignal::new(
+                                d.bands.first().map(|b| b.stretch_pct).unwrap_or(60.0),
+                            ),
+                            picked: RwSignal::new(
+                                d.bands.iter().map(|b| b.band_id.clone()).collect(),
+                            ),
+                        })
+                        .collect();
+                    edits_sig.set(edits);
+                    reviewing.set(true);
+                }
+                Err(e) => error_msg.set(format!("подходы: {e}")),
+            }
+        });
+    });
+
+    // «Готово»: записать драфт-подходы упражнения в тренировку и очистить их.
+    let finish_review = Callback::new(move |_: ()| {
+        if saving_set.get_untracked() {
             return;
         }
         saving_set.set(true);
         let ex = exercise.get_untracked();
-        let w = weight.get_untracked();
-        let rir_v = rir.get_untracked();
-        let use_band_v = use_band.get_untracked();
-        let stretch_v = stretch.get_untracked();
-        let picked_ids = picked.get_untracked();
+        let edits = edits_sig.get_untracked();
         spawn_local(async move {
             // Активная тренировка, либо создаём новую.
             let workout_id = match ipc::get::<Option<WorkoutView>>("get_active_workout").await {
@@ -646,42 +720,66 @@ pub fn TrainerView() -> impl IntoView {
                     }
                 },
             };
-            let draft = SetDraft {
-                workout_id: Some(workout_id),
-                exercise_id: ex,
-                weight_kg: if w > 0.0 { Some(w) } else { None },
-                bands: if use_band_v {
-                    picked_ids
-                        .iter()
-                        .map(|id| BandSel {
-                            band_id: id.clone(),
-                            stretch_pct: stretch_v,
-                        })
-                        .collect()
-                } else {
-                    vec![]
-                },
-                stretch_at_bottom_pct: 0.0,
-                reps: n as u16,
-                rir: Some(rir_v),
-                tempo_ecc: None,
-                rest_sec: None,
-                note: Some("Тренер: камера".into()),
-            };
-            match ipc::call::<_, SetView>("add_set", &serde_json::json!({ "draft": draft })).await {
-                Ok(_) => {
-                    sets_saved.update(|c| *c += 1);
-                    reset_seq.update(|s| *s += 1); // обнулить счётчик
-                    info.set(format!("Подход сохранён: {n} повт."));
+            let mut saved = 0u32;
+            for e in &edits {
+                let n = e.reps.get_untracked();
+                if n == 0 {
+                    continue;
                 }
-                Err(e) => error_msg.set(format!("сохранение подхода: {e}")),
+                let w = e.weight.get_untracked();
+                let use_band_v = e.use_band.get_untracked();
+                let stretch_v = e.stretch.get_untracked();
+                let picked_ids = e.picked.get_untracked();
+                let rir_v = e.rir.get_untracked();
+                let draft = SetDraft {
+                    workout_id: Some(workout_id.clone()),
+                    exercise_id: ex.clone(),
+                    weight_kg: if w > 0.0 { Some(w) } else { None },
+                    bands: if use_band_v {
+                        picked_ids
+                            .iter()
+                            .map(|id| BandSel {
+                                band_id: id.clone(),
+                                stretch_pct: stretch_v,
+                            })
+                            .collect()
+                    } else {
+                        vec![]
+                    },
+                    stretch_at_bottom_pct: 0.0,
+                    reps: n,
+                    rir: Some(rir_v),
+                    tempo_ecc: None,
+                    rest_sec: None,
+                    note: Some("Тренер: камера".into()),
+                };
+                match ipc::call::<_, SetView>("add_set", &serde_json::json!({ "draft": draft })).await {
+                    Ok(_) => saved += 1,
+                    Err(e) => error_msg.set(format!("сохранение подхода: {e}")),
+                }
             }
+            let _ = ipc::call::<_, ()>(
+                "clear_set_drafts",
+                &serde_json::json!({ "exerciseId": ex }),
+            )
+            .await;
             saving_set.set(false);
+            reviewing.set(false);
+            edits_sig.set(Vec::new());
+            reps.set(0);
+            sets_saved.set(0);
+            reset_seq.update(|s| *s += 1);
+            info.set(if saved > 0 {
+                format!("Упражнение сохранено: {saved} подх.")
+            } else {
+                "Упражнение завершено.".into()
+            });
         });
     });
 
     let start = move |_| {
         if running.get() {
+            calib_countdown.set(0);
             stop_camera(running, stream_sig, status, reps, fps, calibrating);
             return;
         }
@@ -693,6 +791,13 @@ pub fn TrainerView() -> impl IntoView {
         error_msg.set(String::new());
         info.set(String::new());
         sets_saved.set(0);
+        // Свежая сессия упражнения — убрать драфт-подходы от прошлых замеров.
+        {
+            let ex_clear = exercise.get();
+            spawn_local(async move {
+                let _ = ipc::call::<_, ()>("clear_set_drafts", &serde_json::json!({ "exerciseId": ex_clear })).await;
+            });
+        }
         stage.set("Запрос камеры…".to_string());
 
         let Some(video) = el_by_id::<HtmlVideoElement>("trainer-video") else {
@@ -775,13 +880,6 @@ pub fn TrainerView() -> impl IntoView {
                 return;
             }
             status.set(Status::Running);
-            // Прокрутить камеру к верхнему краю экрана.
-            next_frame().await;
-            if let Some(cam) = el_by_id::<web_sys::Element>("trainer-cam") {
-                let opts = ScrollIntoViewOptions::new();
-                opts.set_block(ScrollLogicalPosition::Start);
-                cam.scroll_into_view_with_scroll_into_view_options(&opts);
-            }
 
             // 3. Цикл: захват кадра → IPC pose_frame → скелет + счётчик.
             let mut detector = RepDetector::new(RepConfig {
@@ -796,6 +894,9 @@ pub fn TrainerView() -> impl IntoView {
             let mut last_reset = reset_seq.get();
             let mut last_video_time = -1.0f64;
             let mut last_angle: Option<f32> = None;
+            // Автосохранение подхода: последний счёт повторений и время его роста.
+            let mut last_rep_count: u32 = 0;
+            let mut last_rep_time = js_now();
             // Парные упражнения: сглаженные углы сторон + активная сторона.
             let mut prev_l_sm: Option<f32> = None;
             let mut prev_r_sm: Option<f32> = None;
@@ -896,6 +997,8 @@ pub fn TrainerView() -> impl IntoView {
                                         }
                                     }
                                 }
+                            } else if calib_countdown.get() > 0 {
+                                // Отсчёт перед калибровкой: пользователь готовится, счёт не ведём.
                             } else if def.pair {
                                 // Парное: активная сторона по движению, счёт копится.
                                 let (l_raw, r_raw) = joint_angles_both(def, &kps);
@@ -958,6 +1061,40 @@ pub fn TrainerView() -> impl IntoView {
                     }
                 }
 
+                // Автосохранение подхода: 5 секунд без новых повторений →
+                // драфт-подход в БД и старт нового сета (счёт обнуляется).
+                if !calibrating.get() && calib_countdown.get() == 0 {
+                    let cur = detector.reps();
+                    let t = js_now();
+                    if cur > last_rep_count {
+                        last_rep_count = cur;
+                        last_rep_time = t;
+                    } else if cur > 0 && t - last_rep_time >= AUTO_SAVE_MS {
+                        let reps_to_save = cur as u16;
+                        let ex = exercise_id.clone();
+                        detector.restart();
+                        last_rep_count = 0;
+                        last_rep_time = t;
+                        reps.set(0);
+                        sets_saved.update(|c| *c += 1);
+                        spawn_local(async move {
+                            if let Err(e) = ipc::call::<_, SetDraftView>(
+                                "save_set_draft",
+                                &serde_json::json!({
+                                    "args": SaveSetDraftArgs {
+                                        exercise_id: ex,
+                                        reps: reps_to_save,
+                                    }
+                                }),
+                            )
+                            .await
+                            {
+                                web_sys::console::error_1(&format!("save_set_draft: {e}").into());
+                            }
+                        });
+                    }
+                }
+
                 frames += 1;
                 let now = js_now();
                 if now - fps_ts >= 1000.0 {
@@ -979,7 +1116,7 @@ pub fn TrainerView() -> impl IntoView {
 
     view! {
         <div class="view">
-            <Show when=move || !running.get()>
+            <Show when=move || !running.get() && !reviewing.get()>
             <div class="card">
                 <div class="row spread">
                     <div>
@@ -1070,9 +1207,9 @@ pub fn TrainerView() -> impl IntoView {
                 <button
                     class="btn btn-primary btn-big"
                     style="width:100%"
-                    on:click=start
+                    on:click=move |_| finish_exercise.run(())
                 >
-                    "■ Стоп"
+                    "■ Закончить упражнение"
                 </button>
                 <Show when=move || !info.get().is_empty()>
                     <div class="muted small" style="margin-top:8px">{move || info.get()}</div>
@@ -1085,7 +1222,7 @@ pub fn TrainerView() -> impl IntoView {
                         {move || format!("{}° / {}°", down_thr.get() as i32, up_thr.get() as i32)}
                     </span>
                 </div>
-                <Show when=move || !calibrating.get()>
+                <Show when=move || !calibrating.get() && calib_countdown.get() == 0>
                     <button
                         class="btn"
                         style="margin-top:8px;width:100%"
@@ -1094,6 +1231,11 @@ pub fn TrainerView() -> impl IntoView {
                     >
                         "🎯 Калибровать (3 повторения)"
                     </button>
+                </Show>
+                <Show when=move || !calibrating.get() && (calib_countdown.get() > 0)>
+                    <div class="muted small" style="margin-top:8px">
+                        "Приготовьтесь… " {move || calib_countdown.get()} " с"
+                    </div>
                 </Show>
                 <Show when=move || calibrating.get()>
                     <div class="muted small" style="margin-top:8px">
@@ -1145,22 +1287,85 @@ pub fn TrainerView() -> impl IntoView {
                 </div>
             </div>
 
-            <div class="card">
-                <SetFields weight=weight rir=rir use_band=use_band stretch=stretch picked=picked />
-                <Show when=move || exercise_def(&exercise.get()).pair>
-                    <div class="muted small" style="margin-top:6px">
-                        "Парное: работайте поочерёдно каждой рукой — в подход запишется сумма повторений."
+            <Show when=move || exercise_def(&exercise.get()).pair>
+                <div class="muted small" style="margin-top:8px">
+                    "Парное: работайте поочерёдно каждой рукой — в подход запишется сумма повторений."
+                </div>
+            </Show>
+            </Show>
+
+            <Show when=move || reviewing.get()>
+                <div class="card">
+                    <div class="row spread">
+                        <div>
+                            <div class="muted">"Итог упражнения"</div>
+                            <div class="muted small">
+                                {move || exercise_def(&exercise.get()).name.to_string()}
+                            </div>
+                        </div>
+                        <span class="badge">
+                            {move || format!("{} подх.", edits_sig.get().len())}
+                        </span>
                     </div>
-                </Show>
-                <button
-                    class="btn"
-                    style="margin-top:10px;width:100%"
-                    disabled=move || reps.get() == 0 || saving_set.get()
-                    on:click=move |_| save_set.run(())
-                >
-                    {move || if saving_set.get() { "Сохранение…" } else { "💾 Сохранить подход" }}
-                </button>
-            </div>
+                    <Show when=move || edits_sig.get().is_empty()>
+                        <div class="muted small" style="margin-top:8px">
+                            "Повторения не зафиксированы — подходов нет."
+                        </div>
+                    </Show>
+                    <For
+                        each=move || edits_sig.get()
+                        key=|e: &SetEdit| e.id.clone()
+                        let:e
+                    >
+                        {
+                            let id = e.id.clone();
+                            let reps_sig = e.reps.clone();
+                            view! {
+                                <div class="set-block">
+                                    <div class="row spread">
+                                        <div class="muted">"Подход"</div>
+                                        <button
+                                            class="btn-icon"
+                                            on:click=move |_| {
+                                                edits_sig.update(|v| v.retain(|x| x.id != id));
+                                            }
+                                        >
+                                            "✕"
+                                        </button>
+                                    </div>
+                                    <label class="field">
+                                        <span class="muted">"Повторения"</span>
+                                        <input
+                                            type="number"
+                                            min="1"
+                                            prop:value=move || reps_sig.get().to_string()
+                                            on:input=move |ev| {
+                                                if let Ok(v) = event_target_value(&ev).parse::<u16>() {
+                                                    reps_sig.set(v);
+                                                }
+                                            }
+                                        />
+                                    </label>
+                                    <SetFields
+                                        weight=e.weight.clone()
+                                        rir=e.rir.clone()
+                                        use_band=e.use_band.clone()
+                                        stretch=e.stretch.clone()
+                                        picked=e.picked.clone()
+                                    />
+                                </div>
+                            }
+                        }
+                    </For>
+                    <button
+                        class="btn btn-primary btn-big"
+                        style="margin-top:10px;width:100%"
+                        disabled=move || saving_set.get()
+                        on:click=move |_| finish_review.run(())
+                    >
+                        {move || if saving_set.get() { "Сохранение…" } else { "✅ Готово" }}
+                    </button>
+                </div>
             </Show>
         </div>
     }

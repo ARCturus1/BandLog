@@ -421,6 +421,19 @@ optgroup {
   font-variant-numeric: tabular-nums;
 }
 
+/* Блок одного подхода на экране «Итог упражнения» (редактирование драфта). */
+.set-block {
+  margin-top: 12px;
+  padding-top: 12px;
+  border-top: 1px solid var(--card-2);
+}
+
+.set-block:first-of-type {
+  border-top: none;
+  padding-top: 0;
+  margin-top: 4px;
+}
+
 .error {
   color: var(--danger);
   font-size: 14px;
