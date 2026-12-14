@@ -25,6 +25,15 @@ use crate::ipc;
 /// Сколько повторений просим для guided-калибровки.
 pub const CALIB_REPS_NEEDED: u32 = 3;
 
+/// Минимальный интервал между двумя инференсами, мс (~28 FPS максимум).
+///
+/// Камера отдаёт кадры чаще, чем конвейер успевает их обработать (захват →
+/// кодирование → IPC → декод → инференс → отрисовка). Прогонять каждый кадр
+/// бессмысленно: повторение всегда длится 500 мс+, а лишние кадры — это
+/// CPU и батарея. Раньше инференс шёл на каждый кадр, а показанный FPS был
+/// частотой итераций цикла, а не реальной детекции.
+const MIN_INFER_INTERVAL_MS: f64 = 36.0;
+
 /// Через сколько миллисекунд без новых повторений подход автосохраняется (драфт).
 const AUTO_SAVE_MS: f64 = 5000.0;
 
@@ -130,20 +139,23 @@ pub async fn run_detection_loop(
     let mut prev_r_sm: Option<f32> = None;
     let mut last_side: Option<Side> = None;
     let def = exercise_def(&exercise_id);
-    let mut frames = 0u32;
+    // Счётчик инференсов (а не итераций цикла) — то, что реально показывает
+    // скорость детекции. Плюс время последнего инференса для throttle'а.
+    let mut inferences = 0u32;
     let mut fps_ts = js_now();
+    let mut last_infer_ts = fps_ts;
     let mut err_count = 0u32;
     let mut last_flip = flip_seq.get();
 
     loop {
-        if !running.get() {
+        if !running.get_untracked() {
             break;
         }
         next_frame().await;
 
         // Переключение камеры: пересобрать поток при смене facing.
-        if flip_seq.get() != last_flip {
-            last_flip = flip_seq.get();
+        if flip_seq.get_untracked() != last_flip {
+            last_flip = flip_seq.get_untracked();
             if let Some(v) = stream_sig.get()
                 && let Ok(old) = v.dyn_into::<MediaStream>()
             {
@@ -179,6 +191,14 @@ pub async fn run_detection_loop(
         }
         last_video_time = ct;
 
+        // Throttle: захват и кодирование кадра стоят дороже, чем интервал до
+        // следующего инференса, поэтому кадр пропускаем, а не обрабатываем.
+        let now = js_now();
+        if now - last_infer_ts < MIN_INFER_INTERVAL_MS {
+            continue;
+        }
+        last_infer_ts = now;
+
         let Some(b64) = capture_jpeg_b64(&video, &capture) else {
             continue;
         };
@@ -197,7 +217,7 @@ pub async fn run_detection_loop(
                     draw_skeleton(&canvas, &video, &kps);
 
                     // Transition калибровки: при старте сбросить счётчик.
-                    let cal = calibrating.get();
+                    let cal = calibrating.get_untracked();
                     if cal != was_calibrating {
                         if cal {
                             cycle.reset();
@@ -208,7 +228,7 @@ pub async fn run_detection_loop(
                         was_calibrating = cal;
                     }
 
-                    if calibrating.get() {
+                    if calibrating.get_untracked() {
                         // Guided-калибровка: угол выбранной стороны, копим диапазон.
                         if let Some(angle) = joint_angle(def, &kps) {
                             let smooth = last_angle.map(|p| 0.5 * angle + 0.5 * p).unwrap_or(angle);
@@ -249,7 +269,7 @@ pub async fn run_detection_loop(
                                 }
                             }
                         }
-                    } else if calib_countdown.get() > 0 {
+                    } else if calib_countdown.get_untracked() > 0 {
                         // Отсчёт перед калибровкой: пользователь готовится, счёт не ведём.
                     } else if def.pair {
                         // Парное: активная сторона по движению, счёт копится.
@@ -269,12 +289,16 @@ pub async fn run_detection_loop(
                             } else {
                                 r_sm.unwrap_or(0.0)
                             };
-                            let rs = reset_seq.get();
+                            // Чтение сигналов по кадру — только untracked: подписка
+                            // здесь не нужна (цикл и так опрашивает их сам),
+                            // а get() каждый кадр платит за реактивный механизм.
+                            let rs = reset_seq.get_untracked();
                             if rs != last_reset {
                                 detector.restart();
                                 last_reset = rs;
                             }
-                            detector.set_thresholds(down_thr.get(), up_thr.get());
+                            detector
+                                .set_thresholds(down_thr.get_untracked(), up_thr.get_untracked());
                             let now = js_now();
                             detector.update(angle, now as u64);
                             reps.set(detector.reps());
@@ -284,12 +308,12 @@ pub async fn run_detection_loop(
                         // Непарное: угол выбранной стороны.
                         let smooth = last_angle.map(|p| 0.5 * angle + 0.5 * p).unwrap_or(angle);
                         last_angle = Some(smooth);
-                        let rs = reset_seq.get();
+                        let rs = reset_seq.get_untracked();
                         if rs != last_reset {
                             detector.restart();
                             last_reset = rs;
                         }
-                        detector.set_thresholds(down_thr.get(), up_thr.get());
+                        detector.set_thresholds(down_thr.get_untracked(), up_thr.get_untracked());
                         let now = js_now();
                         detector.update(smooth, now as u64);
                         reps.set(detector.reps());
@@ -311,7 +335,7 @@ pub async fn run_detection_loop(
 
         // Автосохранение подхода: 5 секунд без новых повторений →
         // драфт-подход в БД и старт нового сета (счёт обнуляется).
-        if !calibrating.get() && calib_countdown.get() == 0 {
+        if !calibrating.get_untracked() && calib_countdown.get_untracked() == 0 {
             let cur = detector.reps();
             let t = js_now();
             if cur > last_rep_count {
@@ -343,11 +367,11 @@ pub async fn run_detection_loop(
             }
         }
 
-        frames += 1;
+        inferences += 1;
         let now = js_now();
         if now - fps_ts >= 1000.0 {
-            fps.set(frames);
-            frames = 0;
+            fps.set(inferences);
+            inferences = 0;
             fps_ts = now;
         }
     }

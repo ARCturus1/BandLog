@@ -48,29 +48,63 @@ const CONNECTIONS: &[(usize, usize)] = &[
 
 /// Минимальная уверенность точки, чтобы рисовать её / использовать в счёте.
 pub const MIN_SCORE: f32 = 0.3;
-/// Максимальная ширина захватываемого кадра (модель всё равно сжимает до 192).
-const CAPTURE_W: u32 = 320;
+/// Максимальная ширина захватываемого кадра. MoveNet ест 192×192, поэтому
+/// широкий кадр ничего не даёт, а стоит дорого: base64 (+33% к байтам),
+/// JSON-строка через IPC и декод масштабируются с площадью кадра.
+const CAPTURE_W: u32 = 256;
+/// Качество JPEG для кадра, который уходит на инференс. Дефолт браузера ~0.92,
+/// для входа 192×192 это лишние байты в транспорте при нулевой пользе для углов.
+const JPEG_QUALITY: f64 = 0.7;
+/// Пауза «отдать цикл событий» между кадрами детекции, мс.
+const YIELD_MS: i32 = 8;
+
+/// Promise, который резолвится через `ms` миллисекунд.
+///
+/// Раньше таймер собирался строкой — `js_sys::eval("new Promise(r => setTimeout(r, 8))")`:
+/// движок WebView парсил JS-исходник на каждый кадр (40-120 раз в секунду), а при
+/// любой включённой CSP такой вызов вообще упал бы (нужен `unsafe-eval`).
+fn timeout_promise(ms: i32) -> Option<js_sys::Promise> {
+    let window = web_sys::window()?;
+    Some(js_sys::Promise::new(
+        &mut |resolve: js_sys::Function, _reject| {
+            let cb = wasm_bindgen::closure::Closure::once(move || {
+                let _ = resolve.call0(&JsValue::undefined());
+            });
+            match window.set_timeout_with_callback_and_timeout_and_arguments_0(
+                cb.as_ref().unchecked_ref(),
+                ms,
+            ) {
+                // Таймер принят — WebView вызовет колбэк, он же и резолвит промис.
+                Ok(_) => cb.forget(),
+                // Таймер не поставился: выбрасываем колбэк и гасим промис, иначе
+                // цикл детекции зависнет на никогда не резолвящемся промисе.
+                Err(_) => {
+                    let _ = _reject.call1(
+                        &JsValue::undefined(),
+                        &JsValue::from_str("setTimeout failed"),
+                    );
+                }
+            }
+        },
+    ))
+}
 
 /// Отдать event loop (~8 мс через setTimeout): UI остаётся отзывчивым, а
 /// кнопка «Стоп» обрабатывается. Без этого цикл детекции крутится холостым
 /// спинном и блокирует main-поток WebView.
 pub async fn next_frame() {
-    if web_sys::window().is_none() {
+    let Some(p) = timeout_promise(YIELD_MS) else {
         return;
-    }
-    let timer = js_sys::eval("new Promise(r => setTimeout(r, 8))");
-    if let Ok(p) = timer.and_then(|v| v.dyn_into::<js_sys::Promise>()) {
-        let _ = JsFuture::from(p).await;
-    }
+    };
+    let _ = JsFuture::from(p).await;
 }
 
 /// Пауза на `ms` миллисекунд (таймер через setTimeout), не блокируя UI.
 pub async fn sleep_ms(ms: u32) {
-    if let Ok(p) = js_sys::eval(&format!("new Promise(r => setTimeout(r, {ms}))"))
-        .and_then(|v| v.dyn_into::<js_sys::Promise>())
-    {
-        let _ = JsFuture::from(p).await;
-    }
+    let Some(p) = timeout_promise(ms as i32) else {
+        return;
+    };
+    let _ = JsFuture::from(p).await;
 }
 
 /// 2D-контекст canvas (web-sys даёт generic get_context — кастим).
@@ -112,7 +146,9 @@ pub fn capture_jpeg_b64(video: &HtmlVideoElement, capture: &HtmlCanvasElement) -
     let ctx = ctx2d(capture)?;
     ctx.draw_image_with_html_video_element_and_dw_and_dh(video, 0.0, 0.0, cw as f64, ch as f64)
         .ok()?;
-    let url = capture.to_data_url_with_type("image/jpeg").ok()?;
+    let url = capture
+        .to_data_url_with_type_and_encoder_options("image/jpeg", &JsValue::from_f64(JPEG_QUALITY))
+        .ok()?;
     url.split_once(',').map(|(_, b64)| b64.to_string())
 }
 
