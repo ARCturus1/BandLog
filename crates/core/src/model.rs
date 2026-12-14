@@ -1,5 +1,5 @@
-//! DTO, пересекающие границу IPC: одни и те же типы в нативном процессе
-//! и в wasm-вью, никаких ts-rs.
+//! DTO crossing the IPC boundary: the same types in the native process
+//! and in the wasm view, no ts-rs.
 
 use serde::{Deserialize, Serialize};
 
@@ -7,21 +7,21 @@ use crate::domain::band::{BandSpec, CalibPoint};
 use crate::domain::intensity::{Intensity, IntensitySource};
 use crate::domain::load::{BandSel, LoadResult};
 
-// ---------------------------------------------------------------- Инвентарь
+// ---------------------------------------------------------------- Inventory
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct BandDraft {
-    /// None — создать новую
+    /// None — create a new one
     pub id: Option<String>,
     pub name: String,
     pub color: Option<String>,
     pub length_mm: Option<i32>,
-    /// Паспорт «от», кг
+    /// Passport spec "from", kg
     pub min_kg: f64,
-    /// Паспорт «до», кг
+    /// Passport spec "to", kg
     pub max_kg: f64,
-    /// Предельное растяжение, доля (1.0 = 100%)
+    /// Maximum stretch, fraction (1.0 = 100%)
     pub max_stretch: f64,
     pub notes: Option<String>,
 }
@@ -61,7 +61,7 @@ pub struct CalibrationArgs {
     pub points: Vec<CalibPoint>,
 }
 
-// -------------------------------------------------------------- Упражнения
+// -------------------------------------------------------------- Exercises
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -73,7 +73,7 @@ pub enum Equipment {
     Band,
     Cable,
     Machine,
-    /// Гибрид: веса + резинка
+    /// Hybrid: weights + band
     #[default]
     Mixed,
 }
@@ -98,18 +98,18 @@ pub struct ExerciseView {
     pub archived: bool,
 }
 
-// ---------------------------------------------------------------- Сессия
+// ---------------------------------------------------------------- Session
 
-// ------------------------------------------------- Позная калибровка тренера
+// ------------------------------------------------- Trainer pose calibration
 
-/// Сохранённые угловые пороги повторений для упражнения (тренер по камере).
+/// Saved angle thresholds for rep counting of an exercise (camera trainer).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PoseConfigView {
     pub exercise_id: String,
-    /// Угол ниже которого фаза «внизу», градусы
+    /// Angle below which the phase is "down", degrees
     pub down_threshold: f32,
-    /// Угол выше которого повторение засчитывается (гистерезис), градусы
+    /// Angle above which a rep counts (hysteresis), degrees
     pub up_threshold: f32,
     pub calibrated_at: Option<String>,
 }
@@ -122,7 +122,7 @@ pub struct PoseConfigArgs {
     pub up_threshold: f32,
 }
 
-/// Аргументы команды `set_setting` — key-value настройка приложения.
+/// Arguments of the `set_setting` command — an application key-value setting.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SettingArgs {
@@ -130,8 +130,8 @@ pub struct SettingArgs {
     pub value: String,
 }
 
-/// Драфт-подход тренера: автосохранение повторений во время упражнения
-/// до финализации в тренировку («Готово»). Вес/резинки обычно пусты.
+/// Trainer draft set: reps auto-saved during the exercise
+/// before being finalized into the workout ("Done"). Weight/bands are usually empty.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SetDraftView {
@@ -150,12 +150,12 @@ pub struct SaveSetDraftArgs {
     pub reps: u16,
 }
 
-// ------------------------------------------------------------- Сессия
+// ------------------------------------------------------------- Session
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct StartWorkoutArgs {
-    /// RFC3339; None — сейчас (на бэкенде)
+    /// RFC3339; None — now (on the backend)
     pub started_at: Option<String>,
     pub bodyweight_kg: Option<f64>,
     pub intensity: Option<Intensity>,
@@ -164,14 +164,14 @@ pub struct StartWorkoutArgs {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SetDraft {
-    /// workout_id обязателен только при редактировании; при добавлении
-    /// бэкенд берёт активную сессию.
+    /// workout_id is only required when editing; when adding,
+    /// the backend takes the active session.
     pub workout_id: Option<String>,
     pub exercise_id: String,
-    /// Постоянная нагрузка (вес), кг
+    /// Constant load (weight), kg
     pub weight_kg: Option<f64>,
     pub bands: Vec<BandSel>,
-    /// Растяжение в нижней точке амплитуды, % (обычно 0)
+    /// Stretch at the bottom of the range of motion, % (usually 0)
     pub stretch_at_bottom_pct: f64,
     pub reps: u16,
     pub rir: Option<u8>,
@@ -195,7 +195,7 @@ pub struct SetView {
     pub rir: Option<u8>,
     pub tempo_ecc: Option<f64>,
     pub rest_sec: Option<u16>,
-    /// Кэшированный расчёт (история не «поезжает» при правке модели)
+    /// Cached computation (history does not drift when the model changes)
     pub working_load_kg: f64,
     pub peak_load_kg: f64,
     pub bottom_load_kg: f64,
@@ -213,7 +213,7 @@ pub struct WorkoutView {
     pub intensity: Option<Intensity>,
     pub intensity_source: IntensitySource,
     pub intensity_locked: bool,
-    /// Что бы посчиталось сейчас из RIR подходов
+    /// What would be computed now from the sets' RIR
     pub inferred_intensity: Option<Intensity>,
     pub sets: Vec<SetView>,
 }
@@ -229,7 +229,7 @@ pub struct WorkoutSummary {
     pub intensity_source: IntensitySource,
     pub sets_count: i64,
     pub volume_kg: f64,
-    /// Средний RIR по сессии
+    /// Average RIR across the session
     pub avg_rir: Option<f64>,
 }
 
@@ -246,7 +246,7 @@ pub struct WorkoutFilter {
 pub struct SetIntensityArgs {
     pub workout_id: String,
     pub intensity: Intensity,
-    /// true — ручная метка, больше не перезаписывается
+    /// true — a manual label, no longer overwritten
     pub locked: bool,
 }
 
@@ -257,12 +257,12 @@ pub struct FinishWorkoutArgs {
     pub note: Option<String>,
 }
 
-// ------------------------------------------------------------- Аналитика
+// ------------------------------------------------------------- Analytics
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WeeklyBalance {
-    /// ISO-неделя, "2026-W07"
+    /// ISO week, "2026-W07"
     pub week: String,
     pub heavy: i64,
     pub moderate: i64,
@@ -287,11 +287,11 @@ pub struct DashboardView {
 pub struct ExerciseBest {
     pub exercise_id: String,
     pub exercise_name: String,
-    /// Лучший e1RM за период, кг
+    /// Best e1RM over the period, kg
     pub best_e1rm_kg: f64,
 }
 
-/// Точка прогрессии упражнения: подход → пиковая нагрузка.
+/// One exercise progression point: set → peak load.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HistoryPoint {
@@ -300,7 +300,7 @@ pub struct HistoryPoint {
     pub reps: u16,
     pub rir: Option<u8>,
     pub peak_load_kg: f64,
-    /// Максимальное растяжение среди резинок подхода, %
+    /// Maximum stretch among the set's bands, %
     pub max_stretch_pct: f64,
 }
 
@@ -316,7 +316,7 @@ impl From<&LoadResult> for SetComputed {
     }
 }
 
-/// Кэшируемые в set_entry поля расчёта.
+/// Computation fields cached in set_entry.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct SetComputed {
     pub working_load_kg: f64,

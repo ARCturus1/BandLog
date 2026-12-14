@@ -1,11 +1,11 @@
-// BandLog — тёмная mobile-first тема.
+// BandLog — dark mobile-first theme.
 //
-// Токены — в _tokens.scss, переиспользуемые паттерны — в _mixins.scss.
-// Выносом занято только оформление: разметка (view! в Rust) не меняется.
+// Tokens live in _tokens.scss, reusable patterns in _mixins.scss.
+// Only styling was extracted: the markup (view! in Rust) is unchanged.
 //
-// Шкала отступов покрывает повторяющиеся значения (4/8/12/14). Там, где в
-// исходной вёрстке встречались 6px и 10px, они оставлены литералами:
-// вводить ради них токен означало бы сдвинуть реальные отступы.
+// The spacing scale covers the recurring values (4/8/12/14). Where the
+// original markup used 6px and 10px, they are left as literals:
+// adding a token for them would shift real spacing.
 
 @use "tokens";
 @use "mixins" as *;
@@ -86,7 +86,7 @@ body {
   font-size: 20px; /* same size as .logo */
   padding: var(--space-2) 10px;
   border-radius: var(--radius-sm);
-  @include tap-size; /* у ссылки cursor уже pointer по умолчанию */
+  @include tap-size; /* a link already has cursor: pointer by default */
 }
 
 /* Center items via auto margins so they stay reachable when scrolling. */
@@ -179,13 +179,13 @@ optgroup {
   @include control;
   padding: 10px var(--space-3);
   font-size: 16px;
-  // tap-size, не tap: у текстового поля курсор должен оставаться I-beam.
+  // tap-size, not tap: a text field must keep the I-beam cursor.
   @include tap-size;
 }
 
 .check {
   @include flex-row;
-  // label перед чекбоксом: cursor pointer здесь был бы лишним.
+  // a label in front of a checkbox: a pointer cursor would be redundant here.
   @include tap-size;
 }
 
@@ -239,7 +239,7 @@ optgroup {
   background: rgba(0, 0, 0, 0.55);
   @include flex-row(null);
   justify-content: center;
-  padding: 16px; // не var(--space-3): здесь именно 16px, а не 12px
+  padding: 16px; // not var(--space-3): this is exactly 16px, not 12px
   z-index: 50;
 }
 
@@ -366,7 +366,7 @@ optgroup {
   @include metric(26px);
 }
 
-/* Блок одного подхода на экране «Итог упражнения» (редактирование драфта). */
+/* One set block on the "Exercise summary" screen (draft editing). */
 .set-block {
   @include hairline(top, var(--card-2));
   margin-top: var(--space-3);
@@ -393,7 +393,7 @@ optgroup {
 }
 
 .badge-dim {
-  // радиус не задаём: форму даёт .badge (999px), своё значение исказило бы плашку
+  // no radius set: .badge provides the shape (999px), a value here would distort the plaque
   @include panel(var(--card-2), null, false);
   color: var(--muted);
 }
@@ -444,7 +444,7 @@ optgroup {
   width: 26px;
   height: 26px;
   border-radius: 50%;
-  // без panel: миксин внедряет свой border-radius и затёр бы круг
+  // without panel: the mixin injects its own border-radius and would erase the circle
   background: var(--card-2);
   color: var(--muted);
   font-size: 13px;
@@ -497,7 +497,7 @@ optgroup {
   display: inline-flex;
   border-radius: var(--radius-md);
   overflow: hidden;
-  // полная рамка, не hairline(): миксин ставит только одну сторону
+  // a full border, not hairline(): the mixin sets only one side
   border: 1px solid var(--border);
 }
 
@@ -651,7 +651,7 @@ optgroup {
   background: var(--week-light);
 }
 
-/* ---------- Экран «Тренер» (камера + скелет) ---------- */
+/* ---------- "Trainer" screen (camera + skeleton) ---------- */
 
 .cam-wrap {
   position: relative;
@@ -679,7 +679,7 @@ optgroup {
   line-height: 1.1;
 }
 
-/* Полупрозрачная статистика поверх камеры (мельче, чем .stat-big) */
+/* Translucent stats over the camera (smaller than .stat-big) */
 .cam-stats {
   @include over-camera(rgba(0, 0, 0, 0.35), rgba(255, 255, 255, 0.65));
   position: absolute;
@@ -712,7 +712,7 @@ optgroup {
   color: rgba(255, 255, 255, 0.92);
 }
 
-/* Кнопка переключения фронтальной/тыловой камеры (слева снизу поверх видео). */
+/* Front/rear camera toggle button (bottom-left, over the video). */
 .cam-flip {
   @include over-camera(rgba(0, 0, 0, 0.45));
   position: absolute;

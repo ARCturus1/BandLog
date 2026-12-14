@@ -207,7 +207,7 @@ pub async fn pose_frame(app: tauri::AppHandle, image: String) -> R<Vec<bandlog_p
     .map_err(map_err)?
 }
 
-/// Сохранённая угловая калибровка тренера для упражнения (None — нет).
+/// Saved trainer angle calibration for the exercise (None — none).
 #[tauri::command]
 pub async fn get_pose_config(
     state: State<'_, AppState>,
@@ -217,7 +217,7 @@ pub async fn get_pose_config(
     repo::pose::get_pose_config(db.conn(), &exercise_id).map_err(map_err)
 }
 
-/// Сохранить (upsert) угловые пороги повторения для упражнения.
+/// Save (upsert) the angle thresholds for rep counting of an exercise.
 #[tauri::command]
 pub async fn save_pose_config(
     state: State<'_, AppState>,
@@ -227,14 +227,14 @@ pub async fn save_pose_config(
     repo::pose::save_pose_config(db.conn(), &args).map_err(map_err)
 }
 
-/// Автосохранение драфт-подхода тренера (повторения без веса/резинок).
+/// Auto-save a trainer draft set (reps without weight/bands).
 #[tauri::command]
 pub async fn save_set_draft(state: State<'_, AppState>, args: SaveSetDraftArgs) -> R<SetDraftView> {
     let db = lock(&state).map_err(map_err)?;
     repo::drafts::save_set_draft(db.conn(), &args.exercise_id, args.reps).map_err(map_err)
 }
 
-/// Список драфт-подходов упражнения (экран «Закончить упражнение»).  
+/// List of the exercise's draft sets (the "Finish exercise" screen).
 #[tauri::command]
 pub async fn list_set_drafts(
     state: State<'_, AppState>,
@@ -244,21 +244,21 @@ pub async fn list_set_drafts(
     repo::drafts::list_set_drafts(db.conn(), &exercise_id).map_err(map_err)
 }
 
-/// Очистить драфт-подходы упражнения (после финализации или новый старт).
+/// Clear the exercise's draft sets (after finalization or a fresh start).
 #[tauri::command]
 pub async fn clear_set_drafts(state: State<'_, AppState>, exercise_id: String) -> R<()> {
     let db = lock(&state).map_err(map_err)?;
     repo::drafts::clear_set_drafts(db.conn(), &exercise_id).map_err(map_err)
 }
 
-/// Прочитать настройку приложения по ключу (None — не задана).
+/// Read an application setting by key (None — not set).
 #[tauri::command]
 pub async fn get_setting(state: State<'_, AppState>, key: String) -> R<Option<String>> {
     let db = lock(&state).map_err(map_err)?;
     repo::settings::get_setting(db.conn(), &key).map_err(map_err)
 }
 
-/// Записать (upsert) настройку приложения.
+/// Write (upsert) an application setting.
 #[tauri::command]
 pub async fn set_setting(state: State<'_, AppState>, args: SettingArgs) -> R<()> {
     let db = lock(&state).map_err(map_err)?;

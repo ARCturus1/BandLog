@@ -1,5 +1,5 @@
-//! Камера и рендер позы: захват кадра (JPEG/base64), скелет MoveNet на
-//! canvas, DOM/JS-хелперы, состояние камеры и её остановка.
+//! Camera and pose rendering: frame capture (JPEG/base64), MoveNet skeleton on
+//! canvas, DOM/JS helpers, camera state and its shutdown.
 
 use leptos::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -12,7 +12,7 @@ use web_sys::{
 
 use super::enums::Status;
 
-/// Ключевая точка позы: нормализованные координаты (0..1) + уверенность.
+/// One pose keypoint: normalized coordinates (0..1) + confidence.
 #[derive(Deserialize, Clone, Copy)]
 pub struct KeyPoint {
     pub x: f32,
@@ -20,49 +20,49 @@ pub struct KeyPoint {
     pub score: f32,
 }
 
-/// Аргумент команды `pose_frame`: JPEG-кадр в base64 (без data-URI префикса).
+/// Argument of the `pose_frame` command: a JPEG frame in base64 (no data-URI prefix).
 #[derive(Serialize)]
 pub struct PoseFrameArgs {
     pub image: String,
 }
 
-/// Соединения скелета MoveNet (17 точек, COCO-порядок): пары индексов.
+/// MoveNet skeleton connections (17 points, COCO order): index pairs.
 const CONNECTIONS: &[(usize, usize)] = &[
     (0, 1),
     (0, 2),
     (1, 3),
-    (2, 4), // голова
-    (5, 6), // плечи
+    (2, 4), // head
+    (5, 6), // shoulders
     (5, 7),
-    (7, 9), // левая рука
+    (7, 9), // left arm
     (6, 8),
-    (8, 10), // правая рука
+    (8, 10), // right arm
     (5, 11),
-    (6, 12),  // плечи-бёдра
-    (11, 12), // бёдра
+    (6, 12),  // shoulders-hips
+    (11, 12), // hips
     (11, 13),
-    (13, 15), // левая нога
+    (13, 15), // left leg
     (12, 14),
-    (14, 16), // правая нога
+    (14, 16), // right leg
 ];
 
-/// Минимальная уверенность точки, чтобы рисовать её / использовать в счёте.
+/// Minimum point confidence to draw it / use it in the count.
 pub const MIN_SCORE: f32 = 0.3;
-/// Максимальная ширина захватываемого кадра. MoveNet ест 192×192, поэтому
-/// широкий кадр ничего не даёт, а стоит дорого: base64 (+33% к байтам),
-/// JSON-строка через IPC и декод масштабируются с площадью кадра.
+/// Maximum width of the captured frame. MoveNet eats 192×192, so
+/// a wide frame gives nothing extra and is expensive: base64 (+33% of bytes),
+/// the JSON string over IPC and the decode all scale with frame area.
 const CAPTURE_W: u32 = 256;
-/// Качество JPEG для кадра, который уходит на инференс. Дефолт браузера ~0.92,
-/// для входа 192×192 это лишние байты в транспорте при нулевой пользе для углов.
+/// JPEG quality for the frame sent to inference. The browser default is ~0.92,
+/// for a 192×192 input that is wasted transport bytes with no benefit for the angles.
 const JPEG_QUALITY: f64 = 0.7;
-/// Пауза «отдать цикл событий» между кадрами детекции, мс.
+/// "yield the event loop" pause between detection frames, ms.
 const YIELD_MS: i32 = 8;
 
-/// Promise, который резолвится через `ms` миллисекунд.
+/// A promise that resolves after `ms` milliseconds.
 ///
-/// Раньше таймер собирался строкой — `js_sys::eval("new Promise(r => setTimeout(r, 8))")`:
-/// движок WebView парсил JS-исходник на каждый кадр (40-120 раз в секунду), а при
-/// любой включённой CSP такой вызов вообще упал бы (нужен `unsafe-eval`).
+/// The timer used to be built from a string — `js_sys::eval("new Promise(r => setTimeout(r, 8))")`:
+/// the WebView engine parsed the JS source on every frame (40-120 times per second), and with
+/// any CSP enabled that call would fail outright (it needs `unsafe-eval`).
 fn timeout_promise(ms: i32) -> Option<js_sys::Promise> {
     let window = web_sys::window()?;
     Some(js_sys::Promise::new(
@@ -74,10 +74,10 @@ fn timeout_promise(ms: i32) -> Option<js_sys::Promise> {
                 cb.as_ref().unchecked_ref(),
                 ms,
             ) {
-                // Таймер принят — WebView вызовет колбэк, он же и резолвит промис.
+                // The timer was accepted — WebView will call the callback, which resolves the promise.
                 Ok(_) => cb.forget(),
-                // Таймер не поставился: выбрасываем колбэк и гасим промис, иначе
-                // цикл детекции зависнет на никогда не резолвящемся промисе.
+                // The timer was not scheduled: drop the callback and settle the promise, otherwise
+                // the detection loop would hang on a promise that never resolves.
                 Err(_) => {
                     let _ = _reject.call1(
                         &JsValue::undefined(),
@@ -89,9 +89,9 @@ fn timeout_promise(ms: i32) -> Option<js_sys::Promise> {
     ))
 }
 
-/// Отдать event loop (~8 мс через setTimeout): UI остаётся отзывчивым, а
-/// кнопка «Стоп» обрабатывается. Без этого цикл детекции крутится холостым
-/// спинном и блокирует main-поток WebView.
+/// Yield the event loop (~8 ms via setTimeout): the UI stays responsive and the
+/// "Stop" button gets handled. Without this the detection loop spins idle
+/// and blocks the WebView main thread.
 pub async fn next_frame() {
     let Some(p) = timeout_promise(YIELD_MS) else {
         return;
@@ -99,7 +99,7 @@ pub async fn next_frame() {
     let _ = JsFuture::from(p).await;
 }
 
-/// Пауза на `ms` миллисекунд (таймер через setTimeout), не блокируя UI.
+/// Pause for `ms` milliseconds (setTimeout), without blocking the UI.
 pub async fn sleep_ms(ms: u32) {
     let Some(p) = timeout_promise(ms as i32) else {
         return;
@@ -107,7 +107,7 @@ pub async fn sleep_ms(ms: u32) {
     let _ = JsFuture::from(p).await;
 }
 
-/// 2D-контекст canvas (web-sys даёт generic get_context — кастим).
+/// Canvas 2D context (web-sys exposes a generic get_context — we cast).
 pub fn ctx2d(canvas: &HtmlCanvasElement) -> Option<CanvasRenderingContext2d> {
     canvas
         .get_context("2d")
@@ -115,7 +115,7 @@ pub fn ctx2d(canvas: &HtmlCanvasElement) -> Option<CanvasRenderingContext2d> {
         .and_then(|obj| obj.dyn_into::<CanvasRenderingContext2d>().ok())
 }
 
-/// Найти элемент по id и привести к web-sys-типу.
+/// Find an element by id and cast it to a web-sys type.
 pub fn el_by_id<T: wasm_bindgen::JsCast + Clone>(id: &str) -> Option<T> {
     let doc = web_sys::window()?.document()?;
     let el = doc.get_element_by_id(id)?;
@@ -129,8 +129,8 @@ pub fn js_now() -> f64 {
         .unwrap_or(0.0)
 }
 
-/// Захватить текущий кадр видео как JPEG (base64) через offscreen-canvas.
-/// Кадр ужимается до CAPTURE_W по ширине с сохранением пропорций.
+/// Capture the current video frame as JPEG (base64) via an offscreen canvas.
+/// The frame is scaled to CAPTURE_W wide, preserving the aspect ratio.
 pub fn capture_jpeg_b64(video: &HtmlVideoElement, capture: &HtmlCanvasElement) -> Option<String> {
     let vw = video.video_width() as f64;
     let vh = video.video_height() as f64;
@@ -152,7 +152,7 @@ pub fn capture_jpeg_b64(video: &HtmlVideoElement, capture: &HtmlCanvasElement) -
     url.split_once(',').map(|(_, b64)| b64.to_string())
 }
 
-/// Нарисовать скелет MoveNet поверх видео (оверлей-canvas).
+/// Draw the MoveNet skeleton over the video (overlay canvas).
 pub fn draw_skeleton(canvas: &HtmlCanvasElement, video: &HtmlVideoElement, kps: &[KeyPoint]) {
     let vw = video.video_width() as f64;
     let vh = video.video_height() as f64;
@@ -168,7 +168,7 @@ pub fn draw_skeleton(canvas: &HtmlCanvasElement, video: &HtmlVideoElement, kps: 
     };
     ctx.clear_rect(0.0, 0.0, vw, vh);
 
-    // Линии скелета.
+    // Skeleton lines.
     ctx.set_stroke_style_str("#22d3ee");
     ctx.set_line_width(3.0);
     ctx.begin_path();
@@ -184,7 +184,7 @@ pub fn draw_skeleton(canvas: &HtmlCanvasElement, video: &HtmlVideoElement, kps: 
     }
     ctx.stroke();
 
-    // Суставы.
+    // Joints.
     ctx.set_fill_style_str("#f43f5e");
     for kp in kps {
         if kp.score < MIN_SCORE {
@@ -202,8 +202,8 @@ pub fn draw_skeleton(canvas: &HtmlCanvasElement, video: &HtmlVideoElement, kps: 
     }
 }
 
-/// Остановить камеру и сбросить состояние. Сигналы — Copy+Send, поэтому
-/// функция годится и для on_cleanup (требует Send+Sync).
+/// Stop the camera and reset the state. The signals are Copy+Send, so
+/// the function also works from on_cleanup (which requires Send+Sync).
 #[allow(clippy::too_many_arguments)]
 pub fn stop_camera(
     running: RwSignal<bool>,
@@ -231,7 +231,7 @@ pub fn stop_camera(
         let _ = video.pause();
         video.set_src_object(None);
     }
-    // Очистить canvas — иначе «призрак» прошлой детекции остаётся на экране.
+    // Clear the canvas — otherwise the "ghost" of the last detection stays on screen.
     if let Some(canvas) = el_by_id::<HtmlCanvasElement>("trainer-canvas")
         && let Some(ctx) = ctx2d(&canvas)
     {
@@ -242,8 +242,8 @@ pub fn stop_camera(
     fps.set(0);
 }
 
-/// Включить камеру (getUserMedia): фронтальную (`facing_front`) или основную.
-/// Ошибки — строкой для UI.
+/// Turn the camera on (getUserMedia): front (`facing_front`) or rear.
+/// Errors are returned as a string for the UI.
 pub async fn open_camera(facing_front: bool) -> Result<MediaStream, String> {
     let Some(window) = web_sys::window() else {
         return Err("нет window".to_string());
@@ -270,8 +270,8 @@ pub async fn open_camera(facing_front: bool) -> Result<MediaStream, String> {
     Ok(stream)
 }
 
-/// Дождаться реальных кадров (readyState >= HAVE_CURRENT_DATA). Вернёт false,
-/// если камеру остановили по дороге.
+/// Wait for real frames (readyState >= HAVE_CURRENT_DATA). Returns false
+/// if the camera was stopped along the way.
 pub async fn wait_video_ready(video: &HtmlVideoElement, running: RwSignal<bool>) -> bool {
     while (video.ready_state() < 2 || video.video_width() == 0) && running.get() {
         next_frame().await;

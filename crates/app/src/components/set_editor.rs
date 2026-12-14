@@ -1,6 +1,6 @@
-//! Быстрый лог подхода: повторения → поля нагрузки (вес/RIR/резинка/растяжение)
-//! → сохранение. Поля нагрузки вынесены в общий [`SetFields`] (тот же UI и тот
-//! же расчёт превью, что и в трене). Расчёт — локальный `compute()` из core.
+//! Quick set logging: reps → load fields (weight/RIR/band/stretch)
+//! → save. The load fields live in the shared [`SetFields`] (same UI and the same
+//! preview computation as the trainer. The calculation is a local `compute()` from core.
 
 use bandlog_core::domain::load::BandSel;
 use bandlog_core::model::{SetDraft, SetView};
@@ -16,7 +16,7 @@ pub fn SetEditor(
     /// Last set of this exercise — weight, RIR and bands (incl. stretch)
     /// are prefilled from the previous set of the same exercise.
     last_set: Option<SetView>,
-    /// Вызывается после успешного сохранения («данные изменились»).
+    /// Called after a successful save ("data changed").
     on_changed: Callback<()>,
 ) -> impl IntoView {
     let last_weight = last_set.as_ref().and_then(|s| s.weight_kg);
@@ -31,7 +31,7 @@ pub fn SetEditor(
         .and_then(|s| s.bands.first().map(|b| b.stretch_pct))
         .unwrap_or(60.0);
 
-    // --- состояние подхода ---
+    // --- set state ---
     let (reps, set_reps) = signal(10u16);
     let weight = RwSignal::new(last_weight.unwrap_or(0.0));
     let rir = RwSignal::new(last_rir.unwrap_or(2));
@@ -98,7 +98,7 @@ pub fn SetEditor(
                 </div>
             </div>
 
-            // ВЕС / RIR / РЕЗИНКА / РАСТЯЖЕНИЕ / ПРЕВЬЮ — общий компонент
+            // WEIGHT / RIR / BAND / STRETCH / PREVIEW — the shared component
             <SetFields weight=weight rir=rir use_band=use_band stretch=stretch picked=picked />
 
             <Show when=move || !error.get().is_empty()>

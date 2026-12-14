@@ -4,8 +4,8 @@ use crate::{Result, new_id};
 use bandlog_core::model::{ExerciseDraft, ExerciseView};
 use rusqlite::{Connection, OptionalExtension, Row};
 
-/// Строка `exercise` -> `ExerciseView`. `equipment` хранится как serde-имя
-/// варианта, поэтому перечитывается через обёртку в JSON-строку.
+/// `exercise` row -> `ExerciseView`. `equipment` is stored as the serde name
+/// of the variant, so it is re-read wrapped in a JSON string.
 fn row_to_exercise_view(row: &Row) -> rusqlite::Result<ExerciseView> {
     let equipment: String = row.get(3)?;
     Ok(ExerciseView {
@@ -53,8 +53,8 @@ pub fn save_exercise(conn: &Connection, draft: &ExerciseDraft) -> Result<Exercis
            equipment = excluded.equipment",
         (&id, &draft.name, &draft.muscle_group, &equipment, is_custom),
     )?;
-    // Раньше здесь был полный скан list_exercises, чтобы найти ровно одну
-    // сохранённую запись.
+    // This used to be a full list_exercises scan to find exactly one
+    // stored row.
     exercise_detail(conn, &id)?.ok_or_else(|| {
         crate::DbError::from(bandlog_core::Error::Invalid(format!(
             "exercise {id} пропало"
@@ -62,7 +62,7 @@ pub fn save_exercise(conn: &Connection, draft: &ExerciseDraft) -> Result<Exercis
     })
 }
 
-/// Одно упражнение по id — без скана и сортировки всего каталога.
+/// One exercise by id — without scanning and sorting the whole catalog.
 pub fn exercise_detail(conn: &Connection, exercise_id: &str) -> Result<Option<ExerciseView>> {
     Ok(conn
         .query_row(

@@ -1,5 +1,5 @@
-//! BandLog DB: rusqlite + refinery-миграции + репозитории.
-//! Только нативная сторона (wasm-вью ходит сюда через IPC-команды).
+//! BandLog DB: rusqlite + refinery migrations + repositories.
+//! Native side only (the wasm view reaches it through IPC commands).
 
 use std::path::Path;
 
@@ -8,7 +8,7 @@ use rusqlite::Connection;
 pub mod repo;
 pub mod util;
 
-// Миграции из crates/db/migrations вкомпилированы в модуль `migrations`.
+// Migrations from crates/db/migrations are compiled into the `migrations` module.
 refinery::embed_migrations!("migrations");
 
 #[derive(thiserror::Error, Debug)]
@@ -30,7 +30,7 @@ pub struct Database {
 }
 
 impl Database {
-    /// Открыть (или создать) БД и прогнать миграции.
+    /// Open (or create) the DB and run migrations.
     pub fn open(path: &Path) -> Result<Self> {
         let mut conn = Connection::open(path)?;
         configure_pragmas(&conn)?;
@@ -38,7 +38,7 @@ impl Database {
         Ok(Self { conn })
     }
 
-    /// БД в памяти — для тестов.
+    /// In-memory DB — for tests.
     pub fn open_in_memory() -> Result<Self> {
         let mut conn = Connection::open_in_memory()?;
         configure_pragmas(&conn)?;
@@ -51,16 +51,16 @@ impl Database {
     }
 }
 
-/// rusqlite по умолчанию выключает FK — без этого ON DELETE CASCADE
-/// в схеме не работает (сеты-сироты после discard_workout).
+/// rusqlite disables FK by default — without this ON DELETE CASCADE
+/// does not work in the schema (orphan sets after discard_workout).
 ///
-/// Здесь же настройки, которые влияют на надёжность и пропускную способность
-/// записей (актуально для Android, где процесс убивается без предупреждения):
-/// - `journal_mode = WAL` — читатели не блокируют писателя. На БД в памяти
-///   SQLite вернёт `memory` и молча проигнорирует, что нам и нужно.
-/// - `synchronous = NORMAL` — при WAL это безопасно (данные не теряются при
-///   падении процесса, только при потере питания) и заметно быстрее записи.
-/// - `busy_timeout` — ждать блокировку вместо немедленного SQLITE_BUSY.
+/// Also set here are the settings affecting durability and write throughput
+/// (relevant for Android, where the process is killed without warning):
+/// - `journal_mode = WAL` — readers do not block the writer. On an in-memory DB
+///   SQLite returns `memory` and silently ignores it, which is what we want.
+/// - `synchronous = NORMAL` — with WAL this is safe (data is not lost on a
+///   process crash, only on power loss) and noticeably faster.
+/// - `busy_timeout` — wait for the lock instead of failing with SQLITE_BUSY.
 fn configure_pragmas(conn: &Connection) -> Result<()> {
     conn.execute_batch(
         "PRAGMA foreign_keys = ON;\
@@ -71,7 +71,7 @@ fn configure_pragmas(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
-/// Прогнать вкомпилированные миграции.
+/// Run the compiled-in migrations.
 pub fn migrate(conn: &mut Connection) -> Result<()> {
     migrations::runner()
         .run(conn)

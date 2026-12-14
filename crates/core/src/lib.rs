@@ -1,5 +1,5 @@
-//! BandLog core — чистый домен: расчёт нагрузки, интенсивность, DTO.
-//! Без tauri / leptos / rusqlite — собирается и под wasm, и под натив.
+//! BandLog core — the pure domain: load computation, intensity, DTO.
+//! No tauri / leptos / rusqlite — builds both for wasm and native.
 
 pub mod domain;
 pub mod error;

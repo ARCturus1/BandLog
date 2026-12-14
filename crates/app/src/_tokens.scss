@@ -1,15 +1,15 @@
-// Токены темы: цвета, радиусы, шкала отступов, размер тач-зоны.
+// Theme tokens: colors, radii, spacing scale, tap-target size.
 //
-// Emit'ится один раз — файл подключается через @use в style.scss.
-// Всё остаётся CSS custom properties (а не SCSS-переменными), чтобы тему
-// можно было переопределить из рантайма и чтобы значения были видны в
-// инспекторе как есть.
+// Emitted once — the file is pulled in via @use in style.scss.
+// Everything stays as CSS custom properties (not SCSS variables), so the theme
+// can be overridden at runtime and the values are visible as-is in
+// the inspector.
 
 :root {
   /* dark native widgets: <select> lists, scrollbars, spinners */
   color-scheme: dark;
 
-  // --- палитра ---
+  // --- palette ---
   --bg: #18181b;
   --card: #232329;
   --card-2: #2a2a31;
@@ -21,26 +21,26 @@
   --amber: #f59e0b;
   --border: #3f3f46;
 
-  // --- радиусы ---
+  // --- radii ---
   --radius-sm: 10px;
   --radius-md: 12px;
   --radius-lg: 14px;
   --radius-pill: 999px;
 
-  // --- тач-зона: минимум для попадания пальцем ---
+  // --- tap target: the minimum for a finger hit ---
   --tap: 44px;
 
-  // --- шкала отступов ---
+  // --- spacing scale ---
   --space-1: 4px;
   --space-2: 8px;
   --space-3: 12px;
   --space-4: 14px;
 
-  // --- акцент с прозрачностью (активный чип, метка интенсивности) ---
+  // --- accent with alpha (active chip, intensity label) ---
   --accent-soft: rgba(16, 185, 129, 0.15);
   --accent-soft-strong: rgba(16, 185, 129, 0.18);
 
-  // --- интенсивность: фон и текст плашки / выбранного сегмента ---
+  // --- intensity: badge background and text / selected segment ---
   --int-light-bg: #065f46;
   --int-light-fg: #a7f3d0;
   --int-moderate-bg: #92400e;
@@ -48,8 +48,8 @@
   --int-heavy-bg: #9f1239;
   --int-heavy-fg: #fecdd3;
 
-  // --- заполнение недельного бара: намеренно другая палитра,
-  // чем у бейджей (на тёмном фоне бара нужны более насыщенные цвета) ---
+  // --- weekly bar fill: deliberately a different palette from
+  // the badges (the dark bar background needs stronger colors) ---
   --week-light: #059669;
   --week-moderate: #d97706;
   --week-heavy: #e11d48;

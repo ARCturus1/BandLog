@@ -1,18 +1,18 @@
-//! Каталог упражнений тренера: сустав, парность и пороги по умолчанию, а
-//! также вычисление углов из ключевых точек позы (одностороннее и парное).
+//! Trainer exercise catalog: joint, paired-ness and default thresholds, plus
+//! computing angles from pose keypoints (single-sided and paired).
 
 use super::camera::{KeyPoint, MIN_SCORE};
 use super::enums::Joint;
 use bandlog_core::rep_counter::angle_deg;
 
-// Угол колена (hip/knee/ankle).
+// Knee angle (hip/knee/ankle).
 const L_HIP: usize = 11;
 const L_KNEE: usize = 13;
 const L_ANKLE: usize = 15;
 const R_HIP: usize = 12;
 const R_KNEE: usize = 14;
 const R_ANKLE: usize = 16;
-// Угол локтя (shoulder/elbow/wrist).
+// Elbow angle (shoulder/elbow/wrist).
 const L_SHOULDER: usize = 5;
 const L_ELBOW: usize = 7;
 const L_WRIST: usize = 9;
@@ -20,14 +20,14 @@ const R_SHOULDER: usize = 6;
 const R_ELBOW: usize = 8;
 const R_WRIST: usize = 10;
 
-/// Упражнение, доступное в трене: сустав, парность и пороги по умолчанию.
+/// An exercise available in the trainer: joint, paired-ness and default thresholds.
 #[derive(Clone, Copy)]
 pub struct ExerciseDef {
     pub id: &'static str,
     pub name: &'static str,
     pub joint: Joint,
-    /// парное (одностороннее): поочерёдно одной рукой, потом другой;
-    /// счёт идёт по активной руке, в подход пишется сумма.
+    /// paired (one-sided): one arm, then the other;
+    /// counting follows the active arm, the set records the sum.
     pub pair: bool,
     pub default_down: f32,
     pub default_up: f32,
@@ -43,7 +43,7 @@ impl ExerciseDef {
 }
 
 pub const EXERCISES: &[ExerciseDef] = &[
-    // Ноги (угол колена)
+    // Legs (knee angle)
     ExerciseDef {
         id: "ex-squat",
         name: "Присед",
@@ -68,7 +68,7 @@ pub const EXERCISES: &[ExerciseDef] = &[
         default_down: 100.0,
         default_up: 160.0,
     },
-    // Руки (угол локтя)
+    // Arms (elbow angle)
     ExerciseDef {
         id: "ex-pushup",
         name: "Отжимания",
@@ -125,7 +125,7 @@ pub const EXERCISES: &[ExerciseDef] = &[
         default_down: 95.0,
         default_up: 160.0,
     },
-    // Парные (односторонние, угол локтя)
+    // Paired (one-sided, elbow angle)
     ExerciseDef {
         id: "ex-curl",
         name: "Подъём на бицепс",
@@ -160,7 +160,7 @@ pub const EXERCISES: &[ExerciseDef] = &[
     },
 ];
 
-/// Минимальное изменение сглаженного угла (°), чтобы считать сторону «работающей».
+/// Minimum change of the smoothed angle (°) for a side to count as "working".
 pub const MIN_MOTION: f32 = 3.0;
 
 pub fn exercise_def(id: &str) -> &'static ExerciseDef {
@@ -170,12 +170,12 @@ pub fn exercise_def(id: &str) -> &'static ExerciseDef {
         .unwrap_or(&EXERCISES[0])
 }
 
-/// Одно измерение стороны сустава: (сумма уверенностей, угол в градусах).
+/// One side reading: (sum of confidences, angle in degrees).
 type SideReading = Option<(f32, f32)>;
-/// Пара измерений (левая сторона, правая сторона).
+/// A pair of readings (left side, right side).
 type SidePair = (SideReading, SideReading);
 
-/// Углы и уверенность обеих сторон сустава: (левая, правая).
+/// Angles and confidence of both sides of a joint: (left, right).
 fn side_angles(
     kps: &[KeyPoint],
     a: usize,
@@ -198,7 +198,7 @@ fn side_angles(
     (side(a, b, c), side(a2, b2, c2))
 }
 
-/// Углы целевого сустава для упражнения: (левая сторона, правая сторона).
+/// Target joint angles for the exercise: (left side, right side).
 fn joint_side_angles(def: &ExerciseDef, kps: &[KeyPoint]) -> SidePair {
     match def.joint {
         Joint::Knee => side_angles(kps, L_HIP, L_KNEE, L_ANKLE, R_HIP, R_KNEE, R_ANKLE),
@@ -208,7 +208,7 @@ fn joint_side_angles(def: &ExerciseDef, kps: &[KeyPoint]) -> SidePair {
     }
 }
 
-/// Угол стороны с большей суммой уверенности (для непарных упражнений).
+/// Angle of the side with the higher confidence sum (for non-paired exercises).
 pub fn joint_angle(def: &ExerciseDef, kps: &[KeyPoint]) -> Option<f32> {
     let (left, right) = joint_side_angles(def, kps);
     match (left, right) {
@@ -219,7 +219,7 @@ pub fn joint_angle(def: &ExerciseDef, kps: &[KeyPoint]) -> Option<f32> {
     }
 }
 
-/// Углы обеих сторон (для парных упражнений): (левый, правый).
+/// Angles of both sides (for paired exercises): (left, right).
 pub fn joint_angles_both(def: &ExerciseDef, kps: &[KeyPoint]) -> (Option<f32>, Option<f32>) {
     let (left, right) = joint_side_angles(def, kps);
     (left.map(|(_, a)| a), right.map(|(_, a)| a))

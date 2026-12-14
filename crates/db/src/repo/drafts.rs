@@ -1,5 +1,5 @@
-//! Драфт-подходы тренера: автосохранение повторений во время упражнения
-//! до финализации в тренировку («Готово»). Вес/резинки у драфта пусты.
+//! Trainer draft sets: reps auto-saved during the exercise
+//! before being finalized into the workout ("Done"). Draft weight/bands are empty.
 
 use bandlog_core::domain::load::BandSel;
 use bandlog_core::model::SetDraftView;
@@ -27,7 +27,7 @@ fn get_draft(conn: &Connection, id: &str) -> Option<SetDraftView> {
     conn.query_row(&sql, [id], row_to_draft_view).ok()
 }
 
-/// Сохранить драфт-подход (только повторения; вес/резинки пусты).
+/// Save a draft set (reps only; weight/bands empty).
 pub fn save_set_draft(conn: &Connection, exercise_id: &str, reps: u16) -> Result<SetDraftView> {
     let id = new_id();
     let now = now_rfc3339();
@@ -47,7 +47,7 @@ pub fn save_set_draft(conn: &Connection, exercise_id: &str, reps: u16) -> Result
         .ok_or_else(|| bandlog_core::Error::Invalid("set_draft не сохранился".to_string()).into())
 }
 
-/// Все драфт-подходы упражнения (по порядку idx).
+/// All draft sets of the exercise (ordered by idx).
 pub fn list_set_drafts(conn: &Connection, exercise_id: &str) -> Result<Vec<SetDraftView>> {
     let sql = format!("SELECT {DRAFT_COLUMNS} FROM set_draft WHERE exercise_id = ?1 ORDER BY idx");
     let mut stmt = conn.prepare(&sql)?;
@@ -57,7 +57,7 @@ pub fn list_set_drafts(conn: &Connection, exercise_id: &str) -> Result<Vec<SetDr
     Ok(rows)
 }
 
-/// Удалить все драфт-подходы упражнения (после финализации или новый старт).
+/// Delete all draft sets of the exercise (after finalization or a fresh start).
 pub fn clear_set_drafts(conn: &Connection, exercise_id: &str) -> Result<()> {
     conn.execute(
         "DELETE FROM set_draft WHERE exercise_id = ?1",

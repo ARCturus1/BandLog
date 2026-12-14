@@ -1,4 +1,4 @@
-//! Репозиторий сессий и подходов. Нагрузка считается доменом при записи.
+//! Workout and set repository. The load is computed by the domain on write.
 
 use bandlog_core::domain::intensity::{Intensity, IntensitySource, from_rir};
 use bandlog_core::domain::load::{LoadInput, compute};
@@ -13,7 +13,7 @@ use crate::{Result, new_id, now_rfc3339};
 
 pub fn start_workout(conn: &Connection, args: &StartWorkoutArgs) -> Result<WorkoutView> {
     let id = new_id();
-    // started_at от клиента валидируем и нормализуем к UTC.
+    // started_at comes from the client: validate it and normalize to UTC.
     let started_at = match &args.started_at {
         Some(raw) => {
             let dt = chrono::DateTime::parse_from_rfc3339(raw).map_err(|_| {
@@ -58,10 +58,10 @@ pub fn get_active_workout(conn: &Connection) -> Result<Option<WorkoutView>> {
     }
 }
 
-/// Расчёт нагрузки домена для сета (authoritative — серверный).
+/// Domain load computation for a set (authoritative — server-side).
 fn compute_set(conn: &Connection, draft: &SetDraft) -> Result<SetComputed> {
-    // Только резинки этого подхода, а не весь инвентарь: неизвестный id
-    // не попадёт в инвентарь, так что compute вернёт BandNotFound.
+    // Only this set's bands, not the whole inventory: an unknown id
+    // will not land in the inventory, so compute returns BandNotFound.
     let inventory = crate::util::build_inventory_for(conn, &draft.bands)?;
     let input = LoadInput {
         weight_kg: draft.weight_kg,
@@ -73,7 +73,7 @@ fn compute_set(conn: &Connection, draft: &SetDraft) -> Result<SetComputed> {
 }
 
 pub fn add_set(conn: &Connection, draft: &SetDraft) -> Result<SetView> {
-    // активная сессия, если workout_id не задан
+    // the active session, when workout_id is not given
     let workout_id = match &draft.workout_id {
         Some(id) => id.clone(),
         None => conn
@@ -90,11 +90,11 @@ pub fn add_set(conn: &Connection, draft: &SetDraft) -> Result<SetView> {
             })?,
     };
 
-    // Расчёт домена — до транзакции: при ошибке ничего не пишем.
+    // Domain computation happens before the transaction: on error nothing is written.
     let computed = compute_set(conn, draft)?;
     let bands_json = serde_json::to_string(&draft.bands)?;
 
-    // idx-вычисление + вставка — в одной транзакции (иначе гонка/dup idx).
+    // idx computation + insert in one transaction (otherwise a race / duplicate idx).
     let tx = conn.unchecked_transaction()?;
     let id = new_id();
     {
@@ -214,13 +214,13 @@ pub fn discard_workout(conn: &Connection, workout_id: &str) -> Result<()> {
             bandlog_core::Error::Invalid(format!("тренировка {workout_id} не найдена")).into(),
         );
     }
-    // Удаление завершённых разрешено; сеты удаляются каскадом (FK ON).
+    // Deleting finished workouts is allowed; sets are removed by cascade (FK ON).
     conn.execute("DELETE FROM workout WHERE id = ?1", [workout_id])?;
     Ok(())
 }
 
-/// Ручная метка интенсивности. source='manual'; locked управляет тем,
-/// можно ли автоматике перезаписать метку позже.
+/// Manual intensity label. source='manual'; locked controls whether
+/// automation may overwrite the label later.
 pub fn set_workout_intensity(conn: &Connection, args: &SetIntensityArgs) -> Result<WorkoutView> {
     conn.execute(
         "UPDATE workout SET intensity = ?2, intensity_source = 'manual', intensity_locked = ?3 \
@@ -289,12 +289,12 @@ pub fn set_detail(conn: &Connection, set_id: &str) -> Result<SetView> {
 pub fn list_workouts(conn: &Connection, filter: &WorkoutFilter) -> Result<Vec<WorkoutSummary>> {
     let limit = filter.limit.unwrap_or(50).min(500);
     let offset = filter.offset.unwrap_or(0);
-    // Агрегаты подходов одним LEFT JOIN + GROUP BY. Раньше это были три
-    // коррелированных подзапроса (COUNT / SUM / AVG по set_entry), то есть
-    // отдельный скан set_entry на каждую строку выдачи.
+    // Set aggregates in one LEFT JOIN + GROUP BY. This used to be three
+    // correlated subqueries (COUNT / SUM / AVG over set_entry), i.e.
+    // a separate set_entry scan per result row.
     //
-    // COALESCE(SUM(...), 0) и AVG(s.rir) сохраняют прежнюю семантику: у
-    // тренировки без подходов тоннаж 0, а avg_rir — NULL.
+    // COALESCE(SUM(...), 0) and AVG(s.rir) keep the previous semantics: a
+    // workout without sets gets tonnage 0 and avg_rir NULL.
     let mut sql = String::from(
         "SELECT w.id, w.started_at, w.finished_at, w.note, w.intensity, w.intensity_source, \
          COUNT(s.id), COALESCE(SUM(s.peak_load_kg * s.reps), 0), AVG(s.rir) \
@@ -417,7 +417,7 @@ mod tests {
         );
     }
 
-    /// FK CASCADE: после discard_workout сеты должны исчезнуть (PRAGMA foreign_keys = ON).
+    /// FK CASCADE: after discard_workout the sets must be gone (PRAGMA foreign_keys = ON).
     #[test]
     fn discard_workout_cascades_sets() {
         let (db, ex) = setup();
@@ -486,10 +486,10 @@ mod tests {
         .unwrap();
         // 70 + (8 + 12*0.7) = 70 + 16.4
         assert!((s.peak_load_kg - 86.4).abs() < 1e-9);
-        // низ: 8 + 12*0.2 = 10.4 => 80.4
+        // bottom: 8 + 12*0.2 = 10.4 => 80.4
         assert!((s.bottom_load_kg - 80.4).abs() < 1e-9);
         assert_eq!(s.idx, 1);
-        // повторный подход того же упражнения — idx=2
+        // another set of the same exercise — idx=2
         let s2 = add_set(
             db.conn(),
             &SetDraft {
@@ -625,7 +625,7 @@ mod tests {
         assert!((light[0].volume_kg - 500.0).abs() < 1e-9);
     }
 
-    /// locked=false — метка ручная, но автоматика имеет право её перезаписать.
+    /// locked=false — the label is manual, but automation may still overwrite it.
     #[test]
     fn intensity_locked_flag_respected() {
         let (db, _ex) = setup();
@@ -685,7 +685,7 @@ mod tests {
     #[test]
     fn started_at_validated_and_normalized_to_utc() {
         let db = crate::Database::open_in_memory().unwrap();
-        // мусор — ошибка
+        // garbage — an error
         let e = start_workout(
             db.conn(),
             &StartWorkoutArgs {
@@ -698,7 +698,7 @@ mod tests {
             e,
             crate::DbError::Core(bandlog_core::Error::Invalid(_))
         ));
-        // offset +03:00 → нормализация к UTC
+        // offset +03:00 → normalized to UTC
         let w = start_workout(
             db.conn(),
             &StartWorkoutArgs {
@@ -717,7 +717,7 @@ mod tests {
     #[test]
     fn add_set_failure_writes_nothing() {
         let (db, ex) = setup();
-        // резинки нет в инвентаре — расчёт падает, вставка не должна произойти
+        // the band is not in the inventory — computation fails, nothing must be inserted
         let w = start_workout(db.conn(), &StartWorkoutArgs::default()).unwrap();
         let e = add_set(
             db.conn(),

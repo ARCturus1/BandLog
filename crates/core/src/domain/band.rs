@@ -1,42 +1,42 @@
-//! Ядро модели натяжения резинок.
+//! Core of the band tension model.
 //!
-//! Натяжение резинки при заданном растяжении:
-//! - если есть калибровочные точки (замеры динамометром) — линейная
-//!   интерполяция между ними, экстраполяция по крайним сегментам;
-//! - иначе — линейно от паспорта: `min_kg` при 0% растяжения,
-//!   `max_kg` при `max_stretch` растяжения.
+//! Band tension at a given stretch:
+//! - with calibration points (dynamometer readings) — linear
+//!   interpolation between them, extrapolation along the outer segments;
+//! - otherwise linearly from the spec: `min_kg` at 0% stretch,
+//!   `max_kg` at `max_stretch` stretch.
 
 use serde::{Deserialize, Serialize};
 
-/// Точка калибровки: растяжение в % → натяжение в кг.
+/// One calibration point: stretch in % → tension in kg.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CalibPoint {
-    /// 0..=120 (проценты растяжения от исходной длины)
+    /// 0..=120 (percent stretch relative to the original length)
     pub stretch_pct: f64,
     pub tension_kg: f64,
 }
 
-/// Паспорт + калибровка одной резинки.
+/// Passport spec + calibration of one band.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct BandSpec {
-    /// Идентификатор (ключ в инвентаре)
+    /// Identifier (inventory key)
     pub id: String,
     pub name: String,
-    /// Паспорт «от», кг
+    /// Passport spec "from", kg
     pub min_kg: f64,
-    /// Паспорт «до», кг
+    /// Passport spec "to", kg
     pub max_kg: f64,
-    /// Предельное растяжение (доля, 1.0 = 100%)
+    /// Maximum stretch (fraction, 1.0 = 100%)
     pub max_stretch: f64,
-    /// Точки калибровки, отсортированные по stretch_pct.
+    /// Calibration points, sorted by stretch_pct.
     pub calibration: Vec<CalibPoint>,
 }
 
 impl BandSpec {
-    /// Натяжение резинки при растяжении `stretch_pct` (проценты, 0..=120).
-    /// Значения за границами не обрываются: экстраполируем по крайнему
-    /// сегменту, но не ниже нуля.
+    /// Band tension at stretch `stretch_pct` (percent, 0..=120).
+    /// Values beyond the bounds are not cut off: we extrapolate along the outermost
+    /// segment, but never below zero.
     pub fn tension_at(&self, stretch_pct: f64) -> f64 {
         let pct = stretch_pct.max(0.0);
         if self.calibration.len() >= 2 {
@@ -46,7 +46,7 @@ impl BandSpec {
         }
     }
 
-    /// Паспортная линейная модель: min_kg при 0%, max_kg при max_stretch*100%.
+    /// Linear passport model: min_kg at 0%, max_kg at max_stretch*100%.
     fn tension_passport(&self, pct: f64) -> f64 {
         let full = self.max_stretch.max(0.01) * 100.0;
         let k = (self.max_kg - self.min_kg) / full;
@@ -54,9 +54,9 @@ impl BandSpec {
     }
 }
 
-/// Линейная интерполяция отсортированных точек калибровки.
-/// Слева от первой точки — экстраполяция по первому сегменту,
-/// справа от последней — по последнему.
+/// Linear interpolation over sorted calibration points.
+/// Left of the first point — extrapolation along the first segment,
+/// right of the last one — along the last one.
 fn interp_calibrated(points: &[CalibPoint], pct: f64) -> f64 {
     debug_assert!(
         points
@@ -134,7 +134,7 @@ mod tests {
             ..passport()
         };
         assert!((b.tension_at(60.0) - 14.0).abs() < 1e-9);
-        // интерполяция между 30 и 60
+        // interpolation between 30 and 60
         assert!((b.tension_at(45.0) - 10.0).abs() < 1e-9);
     }
 
@@ -153,9 +153,9 @@ mod tests {
             ],
             ..passport()
         };
-        // за правым boundary: сегмент 30→60 даёт наклон 8 кг на 30 %
+        // beyond the right bound: the 30→60 segment gives 8 kg per 30 %
         assert!((b.tension_at(90.0) - (14.0 + 30.0 * 8.0 / 30.0)).abs() < 1e-9);
-        // за левый boundary не ниже нуля
+        // left of the left bound: never below zero
         assert!(b.tension_at(0.0) >= 0.0);
     }
 

@@ -9,7 +9,7 @@ use leptos::task::spawn_local;
 use crate::ipc;
 use crate::state::CtxReloadBands;
 
-/// Состояние формы редактирования/создания резинки.
+/// State of the band edit/create form.
 #[derive(Clone, Default)]
 pub struct BandForm {
     pub id: Option<String>,
@@ -92,14 +92,14 @@ pub fn BandCard(
     save: Callback<()>,
     cancel: Callback<()>,
 ) -> impl IntoView {
-    // раскрытая калибровка — локальное состояние карточки
+    // expanded calibration — local state of the card
     let (calib_open, set_calib_open) = signal(Option::<String>::None);
     let (stretch_in, set_stretch_in) = signal(String::new());
     let (tension_in, set_tension_in) = signal(String::new());
     let (error, set_error) = signal(String::new());
 
-    // Снапшоты полей: каждое замыкание захватывает свой клон, чтобы не было
-    // конфликтов borrow-checkera при частичном перемещении полей band.
+    // Field snapshots: each closure captures its own clone, to avoid
+    // borrow-checker conflicts on partial moves of the band fields.
     let band_id = band.id.clone();
     let name = band.name.clone();
     let archived = band.archived;
@@ -111,9 +111,9 @@ pub fn BandCard(
     );
     let color_style = band.color.as_ref().map(|c| format!("background:{c}"));
     let has_color = color_style.is_some();
-    // For внутри реактивного Show перестраивается при переключении, поэтому
-    // each-замыкание должно захватывать Copy-обработчик (сигнал), а не
-    // перемещаемую локальную переменную.
+    // For inside a reactive Show is rebuilt on toggle, so the each-closure
+    // must capture a Copy handler (a signal), not
+    // a movable local variable.
     let calibration_sig = RwSignal::new(band.calibration.clone());
     let calib_count = band.calibration.len();
     let has_calib = calib_count > 0;
@@ -122,8 +122,8 @@ pub fn BandCard(
     let is_open = move || calib_open.get().as_deref() == Some(band_id.as_str());
     let edit_band = band.clone();
     let archive_band = band.clone();
-    // Copy-обработчик id: обработчики внутри реактивных детей Show должны
-    // захватывать только Copy-значения (иначе children-замыкание станет FnOnce).
+    // Copy handler for the id: handlers inside reactive Show children must
+    // capture only Copy values (otherwise the children closure becomes FnOnce).
     let band_id_sig: RwSignal<String> = RwSignal::new(band.id.clone());
 
     // Scroll the inline edit form to the center of the viewport when it

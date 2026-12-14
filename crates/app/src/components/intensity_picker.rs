@@ -1,5 +1,5 @@
-//! Сегмент-контрол интенсивности сессии: L / M / H.
-//! Один тап, без модалок. Цвет + текст (дальтоники ок).
+//! Session intensity segment control: L / M / H.
+//! One tap, no modals. Color + text (color-blind friendly).
 
 use bandlog_core::domain::intensity::Intensity;
 use leptos::prelude::*;
@@ -28,7 +28,7 @@ fn intensity_class(i: Intensity) -> &'static str {
     }
 }
 
-/// Бейдж интенсивности (для списков и карточек).
+/// Intensity badge (for lists and cards).
 #[component]
 pub fn IntensityBadge(intensity: Option<Intensity>) -> impl IntoView {
     match intensity {

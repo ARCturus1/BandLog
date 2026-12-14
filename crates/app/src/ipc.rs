@@ -1,4 +1,4 @@
-//! Мост WASM ↔ Tauri: типизированный invoke через JS-shim из index.html.
+//! WASM <-> Tauri bridge: typed invoke through the JS shim from index.html.
 
 use js_sys::Promise;
 use serde::Serialize;
@@ -23,7 +23,7 @@ pub(crate) fn js_to_string(e: JsValue) -> String {
     format!("{e:?}")
 }
 
-/// Вызвать команду Tauri с аргументами `args` (сериализуются camelCase'ом).
+/// Call a Tauri command with `args` (serialized as camelCase).
 pub async fn call<A: Serialize, R: DeserializeOwned>(cmd: &str, args: &A) -> Result<R, String> {
     let args = serde_wasm_bindgen::to_value(args).map_err(|e| e.to_string())?;
     let value = JsFuture::from(invoke_raw(cmd, args))
@@ -32,7 +32,7 @@ pub async fn call<A: Serialize, R: DeserializeOwned>(cmd: &str, args: &A) -> Res
     serde_wasm_bindgen::from_value(value).map_err(|e| e.to_string())
 }
 
-/// Команда без аргументов.
+/// A command without arguments.
 pub async fn get<R: DeserializeOwned>(cmd: &str) -> Result<R, String> {
     call(cmd, &serde_json::Value::Null).await
 }

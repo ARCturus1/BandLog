@@ -8,7 +8,7 @@ pub enum Error {
     Invalid(String),
 }
 
-/// Ошибки, сериализуемые через IPC.
+/// Errors serializable over IPC.
 #[derive(thiserror::Error, Debug, Serialize, Deserialize)]
 pub enum IpcError {
     #[error("резинка не найдена: {0}")]

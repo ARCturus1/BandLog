@@ -1,4 +1,4 @@
-//! Инвентарь: список резинок, паспорт от–до, калибровка, архив.
+//! Inventory: the band list, min–max spec, calibration, archive.
 
 use bandlog_core::model::{BandDraft, BandView};
 use leptos::prelude::*;
@@ -87,7 +87,7 @@ pub fn InventoryView() -> impl IntoView {
     let cancel_form = Callback::new(move |_| set_form_open.set(false));
 
     // Archive ("delete") a band — confirmation modal first.
-    // Un-archiving («Вернуть») is non-destructive — no confirmation.
+    // Un-archiving ("Restore") is non-destructive — no confirmation.
     let (pending_band_del, set_pending_band_del) = signal(Option::<(String, String)>::None);
 
     let archive = move |b: BandView| {
@@ -144,8 +144,8 @@ pub fn InventoryView() -> impl IntoView {
 
             <For
                 each=move || bands.get()
-                // Ключ включает содержимое: правка резинки или добавление точки
-                // калибровки пересоздаёт карточку с актуальными данными.
+                // The key includes the content: editing a band or adding a
+                // calibration point rebuilds the card with up-to-date data.
                 key=|b: &BandView| format!(
                     "{}|{}|{}|{}|{}|{}|{}|{}",
                     b.id,

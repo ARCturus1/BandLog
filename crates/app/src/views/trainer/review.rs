@@ -1,5 +1,5 @@
-//! Логика драфт-подходов экрана «Итог упражнения»: загрузка из БД и запись
-//! в тренировку. Сам компонент — в `components::review`.
+//! Draft-set logic of the "Exercise summary" screen: loading from the DB and writing
+//! into the workout. The component itself lives in `components::review`.
 
 use leptos::prelude::*;
 use leptos::task::spawn_local;
@@ -9,8 +9,8 @@ use bandlog_core::model::{SetDraft, SetDraftView, SetView, StartWorkoutArgs, Wor
 
 use crate::ipc;
 
-/// Редактируемый драфт-подход на экране «Итог упражнения». Сигналы создаются
-/// один раз при загрузке драфтов и читаются при сохранении («Готово»).
+/// An editable draft set on the "Exercise summary" screen. Signals are created
+/// once when loading the drafts and read when saving ("Done").
 #[derive(Clone)]
 pub struct SetEdit {
     pub id: String,
@@ -22,7 +22,7 @@ pub struct SetEdit {
     pub picked: RwSignal<Vec<String>>,
 }
 
-/// Собрать редактируемые подходы из драфтов, полученных из БД.
+/// Build editable sets from the drafts received from the DB.
 pub fn load_drafts(list: Vec<SetDraftView>) -> Vec<SetEdit> {
     list.into_iter()
         .map(|d| SetEdit {
@@ -37,8 +37,8 @@ pub fn load_drafts(list: Vec<SetDraftView>) -> Vec<SetEdit> {
         .collect()
 }
 
-/// «Готово»: записать драфт-подходы в активную тренировку (либо создать новую)
-/// и очистить драфты упражнения.
+/// "Done": write the draft sets into the active workout (or create one)
+/// and clear the exercise's drafts.
 #[allow(clippy::too_many_arguments)]
 pub fn finish_review(
     exercise_id: String,
@@ -56,7 +56,7 @@ pub fn finish_review(
     }
     saving_set.set(true);
     spawn_local(async move {
-        // Активная тренировка, либо создаём новую.
+        // The active workout, or create a new one.
         let workout_id = match ipc::get::<Option<WorkoutView>>("get_active_workout").await {
             Ok(Some(w)) => Some(w.id),
             Ok(None) => None,

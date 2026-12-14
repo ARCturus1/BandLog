@@ -1,10 +1,10 @@
-//! Экран «Тренер»: камера + скелет позы + счётчик повторений + калибровка.
+//! Trainer screen: camera + pose skeleton + rep counter + calibration.
 //!
-//! Пайплайн: getUserMedia → <video> → захват кадра в JPEG (base64)
-//! → IPC pose_frame → нативный MoveNet (ONNX Runtime, Rust) → 17 ключевых
-//! точек → canvas-оверлей скелета → RepDetector (bandlog-core) считает
-//! повторения. Оркестрация (сигналы, колбэки, разметка) — здесь; камера/рендер,
-//! каталог упражнений, цикл детекции и экран итога вынесены в подмодули.
+//! Pipeline: getUserMedia → <video> → frame capture to JPEG (base64)
+//! → IPC pose_frame → native MoveNet (ONNX Runtime, Rust) → 17 keypoints
+//! → canvas skeleton overlay → RepDetector (bandlog-core) counts
+//! reps. Orchestration (signals, callbacks, markup) lives here; camera/rendering,
+//! the exercise catalog, the detection loop and the summary screen are sub-modules.
 
 mod camera;
 mod catalog;
@@ -41,31 +41,31 @@ pub fn TrainerView() -> impl IntoView {
     let phase = RwSignal::new(Phase::Top);
     let running = RwSignal::new(false);
     let sets_saved = RwSignal::new(0u32);
-    // Выбранное упражнение и его угловые пороги (загружаются из БД).
+    // The selected exercise and its angle thresholds (loaded from the DB).
     let exercise = RwSignal::new("ex-squat".to_string());
     let down_thr = RwSignal::new(100.0f32);
     let up_thr = RwSignal::new(160.0f32);
-    // Калибровка.
+    // Calibration.
     let calibrating = RwSignal::new(false);
     let calib_reps = RwSignal::new(0u32);
     let calib_range = RwSignal::new(Option::<(f32, f32)>::None);
-    // Отсчёт перед калибровкой: 5…1 секунд «приготовьтесь», потом сбор по повторениям.
+    // Countdown before calibration: 5…1 seconds of "get ready", then the rep-based collection.
     let calib_countdown = RwSignal::new(0u8);
-    // Живая задача (камера+цикл) и поток.
+    // The running task (camera+loop) and the stream.
     let task_alive = RwSignal::new(false);
     let stream_sig: RwSignal<Option<JsValue>> = RwSignal::new(None);
-    // Сброс счётчика повторений (инкремент при сохранении подхода).
+    // Rep counter reset (incremented when a set is saved).
     let reset_seq = RwSignal::new(0u32);
     let saving_set = RwSignal::new(false);
-    // Режим камеры: true — фронтальная, false — тыловая (сохраняется в БД).
+    // Camera mode: true — front, false — rear (persisted in the DB).
     let facing_front = RwSignal::new(false);
     let flip_seq = RwSignal::new(0u32);
 
-    // Экран «Итог упражнения»: редактируемый список драфт-подходов.
+    // "Exercise summary" screen: the editable list of draft sets.
     let reviewing = RwSignal::new(false);
     let edits_sig: RwSignal<Vec<SetEdit>> = RwSignal::new(Vec::new());
 
-    // Версия WebView — контекст для диагностики по скриншоту.
+    // WebView version — context for diagnosing screenshots.
     let webview_info = {
         let ua = web_sys::window()
             .and_then(|w| w.navigator().user_agent().ok())
@@ -82,7 +82,7 @@ pub fn TrainerView() -> impl IntoView {
         }
     };
 
-    // Загрузить пороги упражнения (из БД либо дефолт) при смене выбора.
+    // Load the exercise thresholds (from the DB, or defaults) when the selection changes.
     Effect::new(move |_| {
         let ex = exercise.get();
         spawn_local(async move {
@@ -105,7 +105,7 @@ pub fn TrainerView() -> impl IntoView {
         });
     });
 
-    // Загрузить сохранённый режим камеры при входе на экран.
+    // Load the saved camera mode when entering the screen.
     Effect::new(move |_| {
         spawn_local(async move {
             if let Ok(Some(v)) = ipc::call::<_, Option<String>>(
@@ -119,14 +119,14 @@ pub fn TrainerView() -> impl IntoView {
         });
     });
 
-    // Остановить камеру при уходе с экрана.
+    // Stop the camera when leaving the screen.
     Effect::new(move |_| {
         on_cleanup(move || {
             stop_camera(running, stream_sig, status, reps, fps, calibrating);
         });
     });
 
-    // Сохранить текущие пороги в БД (вызывается при отпускании ползунка).
+    // Save the current thresholds to the DB (called when the slider is released).
     let persist_thresholds = Callback::new(move |_: ()| {
         let ex = exercise.get_untracked();
         let down = down_thr.get_untracked();
@@ -149,7 +149,7 @@ pub fn TrainerView() -> impl IntoView {
         });
     });
 
-    // Завершить guided-калибровку: пороги из наблюдаемого диапазона → БД.
+    // Finish guided calibration: thresholds from the observed range → DB.
     let finish_calibration = Callback::new(move |_: ()| {
         if !calibrating.get_untracked() {
             return;
@@ -185,8 +185,8 @@ pub fn TrainerView() -> impl IntoView {
         });
     });
 
-    // Начать guided-калибровку: сначала отсчёт 5 секунд («приготовьтесь»),
-    // затем сбор диапазона по повторениям. Нужна включённая камера.
+    // Start guided calibration: a 5-second countdown first ("get ready"),
+    // then range collection by reps. The camera must be running.
     let start_calibration = move |_| {
         if running.get() && !calibrating.get() && calib_countdown.get() == 0 {
             calib_reps.set(0);
@@ -215,7 +215,7 @@ pub fn TrainerView() -> impl IntoView {
         }
     };
 
-    // «Закончить упражнение»: остановить камеру и показать список драфт-подходов.
+    // "Finish exercise": stop the camera and show the list of draft sets.
     let finish_exercise = Callback::new(move |_: ()| {
         calib_countdown.set(0);
         stop_camera(running, stream_sig, status, reps, fps, calibrating);
@@ -236,7 +236,7 @@ pub fn TrainerView() -> impl IntoView {
         });
     });
 
-    // «Готово»: записать драфт-подходы упражнения в тренировку и очистить их.
+    // "Done": write the exercise's draft sets into the workout and clear them.
     let finish_review = Callback::new(move |_: ()| {
         review::finish_review(
             exercise.get_untracked(),
@@ -251,7 +251,7 @@ pub fn TrainerView() -> impl IntoView {
         );
     });
 
-    // Переключить фронтальную/тыловую камеру и сохранить выбор в БД.
+    // Switch between front/rear camera and save the choice in the DB.
     let flip_camera = Callback::new(move |_: ()| {
         facing_front.update(|f| *f = !*f);
         flip_seq.update(|s| *s += 1);
@@ -277,14 +277,14 @@ pub fn TrainerView() -> impl IntoView {
             return;
         }
         if task_alive.get() {
-            return; // задача уже выполняется — не плодим параллельные
+            return; // the task is already running — do not spawn parallel ones
         }
         task_alive.set(true);
         status.set(Status::Loading);
         error_msg.set(String::new());
         info.set(String::new());
         sets_saved.set(0);
-        // Свежая сессия упражнения — убрать драфт-подходы от прошлых замеров.
+        // A fresh exercise session — drop the draft sets from previous measurements.
         {
             let ex_clear = exercise.get();
             spawn_local(async move {

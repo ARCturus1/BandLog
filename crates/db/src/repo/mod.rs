@@ -1,4 +1,4 @@
-//! Репозитории BandLog.
+//! BandLog repositories.
 
 pub mod analytics;
 pub mod bands;

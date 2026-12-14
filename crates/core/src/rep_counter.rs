@@ -1,10 +1,10 @@
-//! Счётчик повторений по углу сустава.
+//! Repetition counter by joint angle.
 //!
-//! Чистый Rust без браузерных зависимостей: на вход подаётся угол (градусы)
-//! и монотонное время; конечный автомат с гистерезисом считает повторения.
-//! Тестируется на десктопе синтетическими траекториями.
+//! Pure Rust with no browser dependencies: takes an angle (degrees)
+//! and monotonic time; a hysteresis state machine counts repetitions.
+//! Tested on desktop with synthetic trajectories.
 
-/// Угол (в градусах) между лучами b->a и b->c в точке b (2D-координаты).
+/// Angle (degrees) between rays b->a and b->c at point b (2D coordinates).
 pub fn angle_deg(a: (f32, f32), b: (f32, f32), c: (f32, f32)) -> f32 {
     let v1 = (a.0 - b.0, a.1 - b.1);
     let v2 = (c.0 - b.0, c.1 - b.1);
@@ -14,29 +14,29 @@ pub fn angle_deg(a: (f32, f32), b: (f32, f32), c: (f32, f32)) -> f32 {
     if n1 == 0.0 || n2 == 0.0 {
         return 0.0;
     }
-    // cos, зажатый в [-1, 1] против ошибок плавающей точки
+    // cos clamped to [-1, 1] against floating point errors
     let cos = (dot / (n1 * n2)).clamp(-1.0, 1.0);
     cos.acos().to_degrees()
 }
 
-/// Фаза повторения.
+/// Repetition phase.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Phase {
-    /// Исходное (вертикальное) положение.
+    /// Initial (vertical) position.
     Top,
-    /// Нижняя точка движения.
+    /// Bottom point of the movement.
     Down,
 }
 
-/// Настройка детектора.
+/// Detector settings.
 #[derive(Debug, Clone)]
 pub struct RepConfig {
-    /// Угол ниже которого считается «внизу» (например, 100° для приседа).
+    /// Angle below which the position counts as "down" (e.g. 100° for a squat).
     pub down_threshold: f32,
-    /// Угол выше которого считается «сверху» (гистерезис, например 160°).
+    /// Angle above which it counts as "up" (hysteresis, e.g. 160°).
     pub up_threshold: f32,
-    /// Если в нижней точке провести больше этого времени (мс) —
-    /// попытка сбрасывается (передёргивание/отдых).
+    /// If the bottom point is held longer than this (ms) —
+    /// the attempt is reset (twitching / resting).
     pub bottom_timeout_ms: u64,
 }
 
@@ -50,16 +50,16 @@ impl Default for RepConfig {
     }
 }
 
-/// Конечный автомат подсчёта повторений.
+/// State machine for counting repetitions.
 ///
-/// Использование: на каждый кадр позывать [`RepDetector::update`] с углом
-/// сустава и монотонным временем; `true` означает «повторение завершено».
+/// Usage: call [`RepDetector::update`] per pose frame with the joint
+/// angle and monotonic time; `true` means "one repetition completed".
 #[derive(Debug)]
 pub struct RepDetector {
     cfg: RepConfig,
     phase: Phase,
     reps: u32,
-    ///_when начали находиться в нижней точке (для таймаута).
+    /// When the bottom point was reached (used for the timeout).
     bottom_since: Option<u64>,
 }
 
@@ -73,24 +73,24 @@ impl RepDetector {
         }
     }
 
-    /// Общее число завершённых повторений.
+    /// Total number of completed repetitions.
     pub fn reps(&self) -> u32 {
         self.reps
     }
 
-    /// Текущая фаза (для UI-подсветки).
+    /// Current phase (for UI highlighting).
     pub fn phase(&self) -> Phase {
         self.phase
     }
 
-    /// Сбросить состояние (например, человек вышел из кадра).
+    /// Reset state (e.g. the person left the frame).
     pub fn reset(&mut self) {
         self.phase = Phase::Top;
         self.bottom_since = None;
     }
 
-    /// Обрабатать новый отсчёт угла. Возвращает `true`, если завершено
-    /// одно повторение (угол вернулся сверху после нижней точки).
+    /// Process a new angle sample. Returns `true` if one repetition
+    /// was completed (the angle came back up after the bottom point).
     pub fn update(&mut self, angle: f32, now_ms: u64) -> bool {
         match self.phase {
             Phase::Top => {
@@ -101,7 +101,7 @@ impl RepDetector {
                 false
             }
             Phase::Down => {
-                // Передёргивание: слишком долго внизу — сбрасываем попытку.
+                // Twitching: held at the bottom too long — reset the attempt.
                 if let Some(t0) = self.bottom_since
                     && now_ms.saturating_sub(t0) > self.cfg.bottom_timeout_ms
                 {
@@ -118,43 +118,43 @@ impl RepDetector {
         }
     }
 
-    /// Обновить пороги без сброса счётчика — живая подстройка ползунками.
+    /// Update thresholds without resetting the counter — live slider tuning.
     pub fn set_thresholds(&mut self, down: f32, up: f32) {
         self.cfg.down_threshold = down;
         self.cfg.up_threshold = up;
     }
 
-    /// Обнулить счётчик и фазу (новый подход / смена упражнения).
+    /// Zero the counter and phase (new set / exercise change).
     pub fn restart(&mut self) {
         self.reps = 0;
         self.reset();
     }
 }
 
-/// Отступы guided-калибровки: пороги ставятся внутри наблюдаемого
-/// диапазона угла с запасом, чтобы гистерезис был надёжным.
+/// Guided-calibration margins: thresholds are placed inside the observed
+/// angle range with a margin, so the hysteresis stays reliable.
 pub const CALIB_DOWN_MARGIN: f32 = 10.0;
 pub const CALIB_UP_MARGIN: f32 = 10.0;
 
-/// Пороги из наблюдаемого диапазона [min; max] угла (guided-калибровка).
-/// down = min + отступ, up = max − отступ; гарантируем down < up.
+/// Thresholds from the observed angle range [min; max] (guided calibration).
+/// down = min + margin, up = max − margin; guarantees down < up.
 pub fn thresholds_from_range(min: f32, max: f32) -> (f32, f32) {
     let down = min + CALIB_DOWN_MARGIN;
     let up = (max - CALIB_UP_MARGIN).max(down + 5.0);
     (down, up)
 }
 
-/// Счётчик циклов для guided-калибровки: считает повторения по локальным
-/// минимумам сглаженного угла (разворот «вниз → вверх»), без порогов заранее.
-/// Нужен, чтобы понять, что пользователь сделал нужное число повторений,
-/// пока мы накапливаем мин/макс диапазона для калибровки.
+/// Cycle counter for guided calibration: counts repetitions by local
+/// minima of the smoothed angle ("down -> up" turns), without preset thresholds.
+/// It tells us the user performed the required number of repetitions
+/// while we accumulate the min/max range for calibration.
 #[derive(Debug, Clone)]
 pub struct CycleCounter {
     reps: u32,
     init: bool,
-    /// локальный минимум текущего снижения (кандидат в «дно»)
+    /// Local minimum of the current descent (candidate for the "bottom")
     extremum: f32,
-    /// -1 = идём вниз, +1 = идём вверх
+    /// -1 = going down, +1 = going up
     direction: i8,
 }
 
@@ -182,22 +182,22 @@ impl CycleCounter {
         *self = Self::default();
     }
 
-    /// Вернуть true, когда завершён один цикл (подтверждён разворот от дна).
+    /// Return true when one cycle is complete (a turn from the bottom confirmed).
     pub fn update(&mut self, angle: f32) -> bool {
         if !self.init {
             self.init = true;
             self.extremum = angle;
             return false;
         }
-        const TURN: f32 = 4.0; // градусы — фильтр шума сглаженного сигнала
+        const TURN: f32 = 4.0; // degrees — noise filter for the smoothed signal
         let mut completed = false;
         if angle < self.extremum - TURN {
-            self.extremum = angle; // дно опускается
+            self.extremum = angle; // the bottom goes lower
             self.direction = -1;
         } else if angle > self.extremum + TURN {
             if self.direction == -1 {
                 self.reps += 1;
-                completed = true; // подтвердили разворот от дна
+                completed = true; // a turn from the bottom was confirmed
                 self.direction = 1;
             }
             self.extremum = angle;
@@ -206,22 +206,22 @@ impl CycleCounter {
     }
 }
 
-/// Сторона тела — для парных (односторонних) упражнений: жим/тяга/сгибание
-/// поочерёдно одной рукой, потом другой, а в подход пишется сумма.
+/// Body side — for paired (one-sided) exercises: press/row/curl performed
+/// with one arm, then the other; the set records the sum.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Side {
     Left,
     Right,
 }
 
-/// Активная сторона по движению: у какой стороны за кадр угол изменился
-/// сильнее. Возвращает `None`, если данных нет или обе стороны почти
-/// неподвижны (изменение меньше `min_motion` градусов) — в этом случае
-/// счётчик повторений не трогаем.
+/// Active side by motion: which side's angle changed more within the frame.
+/// Returns `None` when there is no data or both sides are nearly still
+/// (change smaller than `min_motion` degrees) — in that case
+/// the repetition counter is left alone.
 ///
-/// `left`/`right` — текущий угол стороны, `prev_left`/`prev_right` — угол
-/// на предыдущем кадре. Углы должны быть сглажены (EMA), чтобы шум детекции
-/// не создавал ложное «движение».
+/// `left`/`right` are the sides' current angles, `prev_left`/`prev_right` the
+/// angles from the previous frame. Angles must be smoothed (EMA) so that
+/// detection noise does not create a false "movement".
 pub fn active_side(
     left: Option<f32>,
     right: Option<f32>,
@@ -240,7 +240,7 @@ pub fn active_side(
     match (left.is_some(), right.is_some()) {
         (true, true) => {
             if l_move < min_motion && r_move < min_motion {
-                None // обе стороны стоят — не считаем
+                None // both sides standing still — do not count
             } else if l_move >= r_move {
                 Some(Side::Left)
             } else {
@@ -265,13 +265,13 @@ mod tests {
         }
     }
 
-    /// Синтетическая траектория: N полных циклов 170° -> 90° -> 170°.
+    /// Synthetic trajectory: N full cycles 170° -> 90° -> 170°.
     #[test]
     fn counts_full_cycles() {
         let mut d = RepDetector::new(cfg());
         let mut now = 0;
         let mut completed = 0;
-        // 3 повторения: вниз по 10°, вверх по 10°, шаг 50 мс
+        // 3 reps: down by 10°, up by 10°, 50 ms step
         for _ in 0..3 {
             for angle in (90..=170).step_by(10) {
                 if d.update(angle as f32, now) {
@@ -279,7 +279,7 @@ mod tests {
                 }
                 now += 50;
             }
-            // траектория симметрична: 170..90 — это фаза сверху->снизу
+            // the trajectory is symmetric: 170..90 is the top->bottom phase
             for angle in (90..=170).rev().step_by(10) {
                 if d.update(angle as f32, now) {
                     completed += 1;
@@ -294,7 +294,7 @@ mod tests {
     #[test]
     fn no_reps_without_full_cycle() {
         let mut d = RepDetector::new(cfg());
-        // колебание только сверху, не доходим до нижней точки
+        // oscillation only near the top, never reaching the bottom point
         for i in 0..20 {
             assert!(!d.update(150.0 + (i % 2) as f32 * 20.0, i * 50));
         }
@@ -304,26 +304,26 @@ mod tests {
     #[test]
     fn hysteresis_between_thresholds() {
         let mut d = RepDetector::new(cfg());
-        // угол между порогами сам по себе не завершает цикл
-        assert!(!d.update(130.0, 0)); // сверху, 130 > 100 — фаза Top
-        assert!(!d.update(95.0, 50)); // вниз
-        assert!(!d.update(130.0, 100)); // между порогами — не завершение
+        // an angle between the thresholds does not complete a cycle by itself
+        assert!(!d.update(130.0, 0)); // from the top, 130 > 100 — Top phase
+        assert!(!d.update(95.0, 50)); // downward
+        assert!(!d.update(130.0, 100)); // between the thresholds — not a completion
         assert_eq!(d.reps(), 0);
         assert_eq!(d.phase(), Phase::Down);
-        assert!(d.update(170.0, 150)); // возврат выше up_threshold
+        assert!(d.update(170.0, 150)); // return above up_threshold
         assert_eq!(d.reps(), 1);
     }
 
     #[test]
     fn bottom_timeout_resets_attempt() {
         let mut d = RepDetector::new(cfg());
-        assert!(!d.update(90.0, 0)); // вниз
+        assert!(!d.update(90.0, 0)); // downward
         assert_eq!(d.phase(), Phase::Down);
-        // висим внизу дольше таймаута — попытка сбрасывается
+        // hanging at the bottom longer than the timeout — the attempt is reset
         assert!(!d.update(90.0, 3_500));
         assert_eq!(d.phase(), Phase::Top);
-        // следующее полное прохождение считается заново
-        assert!(!d.update(170.0, 4_000)); // Top: 170 не вниз
+        // the next full pass counts from scratch
+        assert!(!d.update(170.0, 4_000)); // Top: 170 is not downward
         assert!(!d.update(90.0, 4_100));
         assert!(d.update(170.0, 4_200));
         assert_eq!(d.reps(), 1);
@@ -360,7 +360,7 @@ mod tests {
     #[test]
     fn cycle_counter_ignores_noise() {
         let mut c = CycleCounter::new();
-        // мелкий шум вокруг 150° (размах 2° < TURN) не считается повторением
+        // small noise around 150° (amplitude 2° < TURN) is not a repetition
         for i in 0..40 {
             let a = 150.0 + ((i % 2) as f32) * 2.0;
             assert!(!c.update(a));
@@ -395,12 +395,12 @@ mod tests {
 
     #[test]
     fn active_side_picks_more_moving() {
-        // левая движется strongly, правая стоит
+        // left moves strongly, right stands still
         assert_eq!(
             active_side(Some(100.0), Some(170.0), Some(80.0), Some(170.0), 3.0),
             Some(Side::Left)
         );
-        // правая движется, левая стоит
+        // right moves, left stands still
         assert_eq!(
             active_side(Some(100.0), Some(150.0), Some(100.0), Some(170.0), 3.0),
             Some(Side::Right)
@@ -409,18 +409,18 @@ mod tests {
 
     #[test]
     fn active_side_none_when_both_still() {
-        // обе стороны почти неподвижны (шум < min_motion)
+        // both sides nearly still (noise < min_motion)
         assert_eq!(
             active_side(Some(100.0), Some(170.0), Some(101.0), Some(171.0), 3.0),
             None
         );
-        // нет данных
+        // no data
         assert_eq!(active_side(None, None, None, None, 3.0), None);
     }
 
     #[test]
     fn active_side_single_visible() {
-        // видна только одна сторона
+        // only one side visible
         assert_eq!(
             active_side(Some(100.0), None, None, None, 3.0),
             Some(Side::Left)
@@ -431,7 +431,7 @@ mod tests {
         );
     }
 
-    /// Один полный повтор: 170° → 90° → 170° (вниз и обратно вверх).
+    /// One full rep: 170° → 90° → 170° (down and back up).
     fn feed_rep(det: &mut RepDetector) {
         for a in (90..=170).rev().step_by(10) {
             det.update(a as f32, 0);
@@ -443,16 +443,16 @@ mod tests {
 
     #[test]
     fn pair_reps_sum_across_two_arms() {
-        // Левая рука: 2 повторения, затем правая: 2 повторения.
-        // Один детектор; при смене стороны фаза сбрасывается, счётчик копится.
+        // Left arm: 2 reps, then right arm: 2 reps.
+        // One detector; on a side change the phase resets, the count accumulates.
         let mut det = RepDetector::new(cfg());
         feed_rep(&mut det);
         feed_rep(&mut det);
         assert_eq!(det.reps(), 2, "левая рука: 2");
-        // смена стороны: сброс фазы (счёт сохраняется)
+        // side change: phase reset (count kept)
         det.reset();
         assert_eq!(det.reps(), 2, "счёт копится между руками");
-        // правая рука: ещё 2 повторения
+        // right arm: two more reps
         feed_rep(&mut det);
         feed_rep(&mut det);
         assert_eq!(det.reps(), 4, "сумма за обе руки = 4");

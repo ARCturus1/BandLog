@@ -1,57 +1,57 @@
-// Переиспользуемые паттерны оформления.
+// Reusable styling patterns.
 //
-// В CSS нет нативных миксинов, поэтому дублирующиеся группы объявлений
-// (панель + рамка + радиус, тач-зона, flex-раскладка, табличные цифры)
-// собраны здесь и подключаются в style.scss через @use.
+// CSS has no native mixins, so duplicated declaration groups
+// (panel + border + radius, tap target, flex layout, tabular digits)
+// are collected here and pulled into style.scss via @use.
 //
-// Правило: миксин внедряет РОВНО те объявления, которые нужны вызывающему
-// месту. Параметры со значением по умолчанию там, где есть вариативность,
-// и `@if` там, где лишнее объявление сломало бы вёрстку (например, `gap`
-// или `border`, которых в исходной панели не было).
+// Rule: a mixin injects EXACTLY the declarations its caller needs.
+// Defaults where there is variation, and `@if` where an extra
+// declaration would break the layout (for example a `gap`
+// or a `border` the original panel did not have).
 
-/// Панель/карточка: фон, рамка, радиус.
+/// Panel/card: background, border, radius.
 ///
-/// $border: false — для плашек без рамки (`.stat`, `.badge-dim`),
-/// иначе миксин добавил бы рамку, которой в исходной вёрстке нет.
+/// $border: false — for plaques without a border (`.stat`, `.badge-dim`);
+/// otherwise the mixin would add a border the original markup lacks.
 @mixin panel($bg: var(--card-2), $radius: var(--radius-sm), $border: true) {
   background: $bg;
   @if $border {
     border: 1px solid var(--border);
   }
-  // $radius: null — не внедрять скругление вовсе: у `.badge-dim` радиус
-  // приходит от `.badge` (999px), и своё значение сломало бы форму плашки.
+  // $radius: null — inject no radius at all: `.badge-dim` gets its radius
+  // from `.badge` (999px), and its own value would break the plaque shape.
   @if $radius {
     border-radius: $radius;
   }
 }
 
-/// Интерактивный контрол поверх панели (кнопка, чип, поле ввода).
-/// Отличается от panel явным цветом текста — контролы его задают,
-/// панели наследуют от body.
+/// Interactive control on a panel (button, chip, input).
+/// Differs from panel by an explicit text color — controls set it,
+/// while panels inherit it from body.
 @mixin control($bg: var(--card-2), $radius: var(--radius-sm), $border: true) {
   @include panel($bg, $radius, $border);
   color: var(--text);
 }
 
-/// Минимальная зона нажатия для тач-устройства (настоящие кнопки и чипы).
+/// Minimum tap target for touch devices (real buttons and chips).
 ///
-/// Только cursor + высота: display/flex сюда не включать — кнопки и чипы
-/// в разметке инлайновые, принудительный flex изменил бы их раскладку.
+/// Only cursor + height: do not add display/flex here — buttons and chips
+/// are inline in the markup, and a forced flex would change their layout.
 @mixin tap($size: var(--tap)) {
   cursor: pointer;
   min-height: $size;
 }
 
-/// Только размер зоны нажатия, БЕЗ cursor.
+/// Tap-target size only, WITHOUT cursor.
 ///
-/// Нужен там, где курсор уже свой по умолчанию и принудительный pointer
-/// его бы перебил: текстовые поля (там должен быть I-beam), `<select>`,
-/// `<label>` перед чекбоксом и ссылки нижной навигации.
+/// Needed where the cursor is already its default and a forced pointer
+/// would override it: text fields (I-beam there), `<select>`,
+/// a `<label>` in front of a checkbox, and the bottom-nav links.
 @mixin tap-size($size: var(--tap)) {
   min-height: $size;
 }
 
-/// Flex-строка с выравниванием по центру.
+/// Flex row centered on the cross axis.
 @mixin flex-row($gap: var(--space-2), $align: center) {
   display: flex;
   align-items: $align;
@@ -60,7 +60,7 @@
   }
 }
 
-/// Flex-колонка. $gap: null — без зазора (`.shell`).
+/// Flex column. $gap: null — no gap (`.shell`).
 @mixin flex-col($gap: var(--space-2)) {
   display: flex;
   flex-direction: column;
@@ -69,12 +69,12 @@
   }
 }
 
-/// Табличные цифры: чтобы числа не «прыгали» при смене значения.
+/// Tabular digits: so numbers do not shift when the value changes.
 @mixin tabular {
   font-variant-numeric: tabular-nums;
 }
 
-/// Крупная метрика (тоннаж, e1RM, счётчик повторений).
+/// Large metric (tonnage, e1RM, rep counter).
 @mixin metric($size, $tabular: true) {
   font-size: $size;
   font-weight: 700;
@@ -83,26 +83,26 @@
   }
 }
 
-/// Бейдж-пилюля: скругление «до конца», без переноса строки.
+/// Pill badge: fully rounded, no line wrap.
 @mixin pill($pad-x: var(--space-3), $pad-y: var(--space-1)) {
   border-radius: var(--radius-pill);
   padding: $pad-y $pad-x;
   white-space: nowrap;
 }
 
-/// Тонкая линия-разделитель. $side: top | bottom.
+/// Thin separator line. $side: top | bottom.
 ///
-/// $color — потому что разделители не всегда одного цвета: у `.set-block`
-/// это var(--card-2), а не var(--border).
+/// $color — separators are not always the same color: `.set-block`
+/// uses var(--card-2), not var(--border).
 @mixin hairline($side: bottom, $color: var(--border)) {
   border-#{$side}: 1px solid $color;
 }
 
-/// Плашка поверх видео: полупрозрачный фон + размытие.
+/// Plaque over the video: translucent background + blur.
 ///
-/// pointer-events здесь сознательно НЕ включён: эту плашку используют
-/// и некликабельный оверлей статистики (.cam-stats), и кнопка
-/// переключения камеры (.cam-flip), которую нажимать нужно.
+/// pointer-events is deliberately NOT set: this plaque is used by
+/// both the non-clickable stats overlay (.cam-stats) and the
+/// camera toggle button (.cam-flip), which must be clickable.
 @mixin over-camera($bg, $color: rgba(255, 255, 255, 0.92)) {
   background: $bg;
   color: $color;

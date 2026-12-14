@@ -1,11 +1,11 @@
-//! Позная калибровка тренера: угловые пороги повторений на упражнение.
+//! Trainer pose calibration: angle thresholds for reps, per exercise.
 
 use bandlog_core::model::{PoseConfigArgs, PoseConfigView};
 use rusqlite::{Connection, OptionalExtension};
 
 use crate::{Result, now_rfc3339};
 
-/// Сохранённая калибровка для упражнения (None — ещё не калировали).
+/// Saved calibration for the exercise (None — not calibrated yet).
 pub fn get_pose_config(conn: &Connection, exercise_id: &str) -> Result<Option<PoseConfigView>> {
     let row = conn
         .query_row(
@@ -25,7 +25,7 @@ pub fn get_pose_config(conn: &Connection, exercise_id: &str) -> Result<Option<Po
     Ok(row)
 }
 
-/// Upsert калибровки; возвращает сохранённый вид.
+/// Upsert the calibration; returns the stored view.
 pub fn save_pose_config(conn: &Connection, args: &PoseConfigArgs) -> Result<PoseConfigView> {
     let now = now_rfc3339();
     conn.execute(
@@ -91,7 +91,7 @@ mod tests {
         assert!(saved.calibrated_at.is_some());
         let got = get_pose_config(db.conn(), &id).unwrap().unwrap();
         assert!((got.down_threshold - 95.0).abs() < 1e-3);
-        // upsert не плодит дубликат
+        // upsert does not create duplicates
         save_pose_config(
             db.conn(),
             &PoseConfigArgs {

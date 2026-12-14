@@ -1,23 +1,23 @@
-//! Классификация интенсивности сессии (лёгкая / средняя / тяжёлая).
+//! Session intensity classification (light / moderate / heavy).
 
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Intensity {
-    /// Лёгкая: техника, восстановительная, RIR 4+
+    /// Light: technique, recovery work, RIR 4+
     Light,
-    /// Средняя: рабочая, RIR 2–3
+    /// Moderate: working, RIR 2–3
     #[default]
     Moderate,
-    /// Тяжёлая: предельная, RIR 0–1
+    /// Heavy: to failure, RIR 0–1
     Heavy,
 }
 
 impl Intensity {
     pub const ALL: [Intensity; 3] = [Intensity::Light, Intensity::Moderate, Intensity::Heavy];
 
-    /// Вес уровня в «нагрузочной оценке» недели.
+    /// Weight of a level in the weekly "load score".
     pub fn load_factor(self) -> f64 {
         match self {
             Intensity::Heavy => 1.00,
@@ -27,20 +27,20 @@ impl Intensity {
     }
 }
 
-/// Откуда взята метка. Manual никогда не перезаписывается.
+/// Where the label came from. Manual is never overwritten.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum IntensitySource {
-    /// Пользователь выбрал сам
+    /// Chosen by the user
     Manual,
-    /// Вычислено из RIR / нагрузки
+    /// Computed from RIR / load
     Inferred,
-    /// Из шаблона или просто Moderate
+    /// From a template, or just Moderate
     #[default]
     Default,
 }
 
-/// Оценка по среднему RIR за сессию.
+/// Estimate from the session's average RIR.
 pub fn from_rir(avg_rir: Option<f64>) -> Option<Intensity> {
     let rir = avg_rir?;
     Some(if rir <= 1.0 {
@@ -52,7 +52,7 @@ pub fn from_rir(avg_rir: Option<f64>) -> Option<Intensity> {
     })
 }
 
-/// Оценка по относительной нагрузке: доля пиковой нагрузки от e1RM за 30 дней.
+/// Estimate by relative load: share of peak load over the 30-day e1RM.
 pub fn from_relative_load(peak_to_e1rm: Option<f64>) -> Option<Intensity> {
     let p = peak_to_e1rm?;
     Some(if p >= 0.90 {
@@ -64,7 +64,7 @@ pub fn from_relative_load(peak_to_e1rm: Option<f64>) -> Option<Intensity> {
     })
 }
 
-/// Комбинированная: сначала RIR, если нет — относительная нагрузка.
+/// Combined: RIR first, otherwise the relative load.
 pub fn infer(avg_rir: Option<f64>, rel_load: Option<f64>) -> Intensity {
     from_rir(avg_rir)
         .or_else(|| from_relative_load(rel_load))

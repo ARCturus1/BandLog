@@ -1,11 +1,11 @@
-//! Настройки приложения (key-value). Пока это режим камеры тренера
+//! Application settings (key-value). So far just the trainer camera mode
 //! («camera_facing» → «front»/«back»).
 
 use rusqlite::{Connection, OptionalExtension};
 
 use crate::Result;
 
-/// Прочитать настройку по ключу (None — не задана).
+/// Read a setting by key (None — not set).
 pub fn get_setting(conn: &Connection, key: &str) -> Result<Option<String>> {
     let row = conn
         .query_row("SELECT value FROM settings WHERE key = ?1", [key], |row| {
@@ -15,7 +15,7 @@ pub fn get_setting(conn: &Connection, key: &str) -> Result<Option<String>> {
     Ok(row)
 }
 
-/// Записать (upsert) настройку.
+/// Write (upsert) a setting.
 pub fn set_setting(conn: &Connection, key: &str, value: &str) -> Result<()> {
     conn.execute(
         "INSERT INTO settings (key, value) VALUES (?1, ?2) \
