@@ -24,7 +24,7 @@ use bandlog_core::rep_counter::{
     thresholds_from_range,
 };
 
-use camera::{ctx2d, el_by_id, run_countdown, sleep_ms, stop_camera};
+use camera::{ctx2d, el_by_id, run_countdown, scroll_camera_into_view, sleep_ms, stop_camera};
 use catalog::{EXERCISES, ExerciseDef, exercise_def};
 use components::{CalibIndicator, CamCountdown, ReviewScreen, StartModal};
 use detection::{CALIB_REPS_NEEDED, LoopSignals, run_detection_loop};
@@ -207,6 +207,8 @@ pub fn TrainerView() -> impl IntoView {
             calib_reps.set(0);
             calib_range.set(None);
             calib_countdown.set(5);
+            // Bring the camera back on screen: the calibration card sits below it.
+            scroll_camera_into_view();
             info.set("Приготовьтесь…".into());
             spawn_local(async move {
                 // Once the countdown ends, switch on the calibration collection.

@@ -158,6 +158,19 @@ pub fn el_by_id<T: wasm_bindgen::JsCast + Clone>(id: &str) -> Option<T> {
     el.dyn_ref::<T>().cloned()
 }
 
+/// Smoothly scroll the camera control into view.
+///
+/// Used when calibration starts: the calibration card sits below the camera,
+/// so the scroll brings the live view back on screen while the user gets ready.
+pub fn scroll_camera_into_view() {
+    if let Some(el) = el_by_id::<web_sys::Element>("trainer-cam") {
+        let opts = web_sys::ScrollIntoViewOptions::new();
+        opts.set_behavior(web_sys::ScrollBehavior::Smooth);
+        opts.set_block(web_sys::ScrollLogicalPosition::Start);
+        el.scroll_into_view_with_scroll_into_view_options(&opts);
+    }
+}
+
 pub fn js_now() -> f64 {
     web_sys::window()
         .and_then(|w| w.performance())

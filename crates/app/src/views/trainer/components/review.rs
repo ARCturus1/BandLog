@@ -3,7 +3,7 @@
 
 use leptos::prelude::*;
 
-use crate::components::set_fields::SetFields;
+use crate::components::set_fields::{RepStepper, SetFields};
 use crate::views::trainer::catalog::exercise_def;
 use crate::views::trainer::review::SetEdit;
 
@@ -54,19 +54,8 @@ pub fn ReviewScreen(
                                     "✕"
                                 </button>
                             </div>
-                            <label class="field">
-                                <span class="muted">"Повторения"</span>
-                                <input
-                                    type="number"
-                                    min="1"
-                                    prop:value=move || reps_sig.get().to_string()
-                                    on:input=move |ev| {
-                                        if let Ok(v) = event_target_value(&ev).parse::<u16>() {
-                                            reps_sig.set(v);
-                                        }
-                                    }
-                                />
-                            </label>
+                            // The same reps control as the set-creation form.
+                            <RepStepper reps=reps_sig />
                             <SetFields
                                 weight=e.weight
                                 rir=e.rir
