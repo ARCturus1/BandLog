@@ -323,7 +323,7 @@ mod tests {
         assert!(!d.update(90.0, 3_500));
         assert_eq!(d.phase(), Phase::Top);
         // следующее полное прохождение считается заново
-        assert!(d.update(170.0, 4_000) == false); // Top: 170 не вниз
+        assert!(!d.update(170.0, 4_000)); // Top: 170 не вниз
         assert!(!d.update(90.0, 4_100));
         assert!(d.update(170.0, 4_200));
         assert_eq!(d.reps(), 1);

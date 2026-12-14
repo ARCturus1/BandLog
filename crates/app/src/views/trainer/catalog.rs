@@ -170,7 +170,12 @@ pub fn exercise_def(id: &str) -> &'static ExerciseDef {
         .unwrap_or(&EXERCISES[0])
 }
 
-/// Углы и уверенность обеих сторон сустава: (левая, правая) = (score, angle).
+/// Одно измерение стороны сустава: (сумма уверенностей, угол в градусах).
+type SideReading = Option<(f32, f32)>;
+/// Пара измерений (левая сторона, правая сторона).
+type SidePair = (SideReading, SideReading);
+
+/// Углы и уверенность обеих сторон сустава: (левая, правая).
 fn side_angles(
     kps: &[KeyPoint],
     a: usize,
@@ -179,8 +184,8 @@ fn side_angles(
     a2: usize,
     b2: usize,
     c2: usize,
-) -> (Option<(f32, f32)>, Option<(f32, f32)>) {
-    let side = |p: usize, q: usize, r: usize| -> Option<(f32, f32)> {
+) -> SidePair {
+    let side = |p: usize, q: usize, r: usize| -> SideReading {
         let (x, y, z) = (kps.get(p)?, kps.get(q)?, kps.get(r)?);
         if x.score < MIN_SCORE || y.score < MIN_SCORE || z.score < MIN_SCORE {
             return None;
@@ -194,10 +199,7 @@ fn side_angles(
 }
 
 /// Углы целевого сустава для упражнения: (левая сторона, правая сторона).
-fn joint_side_angles(
-    def: &ExerciseDef,
-    kps: &[KeyPoint],
-) -> (Option<(f32, f32)>, Option<(f32, f32)>) {
+fn joint_side_angles(def: &ExerciseDef, kps: &[KeyPoint]) -> SidePair {
     match def.joint {
         Joint::Knee => side_angles(kps, L_HIP, L_KNEE, L_ANKLE, R_HIP, R_KNEE, R_ANKLE),
         Joint::Elbow => side_angles(
