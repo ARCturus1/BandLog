@@ -11,8 +11,18 @@ serde_json = "1"
 thiserror = "2"
 
 [profile.release]
-opt-level = "z"
+# opt-level 3, не "z": профиль общий для всех crate'ов, и "z" оптимизировал бы
+# по размеру нативный hot path — пиксельный цикл letterbox в bandlog-pose,
+# декод JPEG и base64.
+opt-level = 3
 lto = true
 codegen-units = 1
 strip = true
 panic = "abort"
+
+# WASM — исключение: там размер важнее скорости (мобильный APK, загрузка
+# страницы). Замерено: opt-level 3 даёт 1.86 МБ против 1.0 МБ, и wasm-opt -Oz
+# это почти не спасает (1.94 МБ → 1.86 МБ) — размер определяет именно уровень
+# cargo, а не постобработка. Уровень wasm-opt задаётся в index.html.
+[profile.release.package.bandlog-app]
+opt-level = "z"

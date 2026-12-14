@@ -39,6 +39,9 @@ BandLog/
 
 - Rust (stable, edition 2024)
 - [trunk](https://trunkrs.dev/) — WASM frontend builder
+- [wasm-opt](https://github.com/WebAssembly/binaryen) (Binaryen) in `PATH` — required
+  for release size optimization. Without it trunk silently falls back to `-O`
+  (speed) instead of `-Oz` (size), and the WASM bundle grows several-fold
 - cargo-tauri (`cargo install tauri-cli`)
 - For Android: Android SDK + NDK, targets `aarch64-linux-android`
   (and/or `armv7-linux-androideabi`), JDK

@@ -4,10 +4,17 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
     <title>BandLog</title>
+    <!--
+      data-wasm-opt задаёт уровень wasm-opt для --release. В trunk 0.22 уровень
+      берётся именно отсюда: секция [build.opt] в Trunk.toml не читается, поэтому
+      без этого атрибута trunk запускал wasm-opt с дефолтным -O (по скорости),
+      а не -Oz (по размеру).
+    -->
     <link
       data-trunk
       rel="rust"
       data-bin="bandlog-app"
+      data-wasm-opt="z"
       data-wasm-opt-params="--enable-bulk-memory --enable-nontrapping-float-to-int --enable-sign-ext --enable-reference-types --enable-mutable-globals"
     />
     <link data-trunk rel="css" href="src/style.css" />
