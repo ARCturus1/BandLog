@@ -131,16 +131,45 @@ impl RepDetector {
     }
 }
 
-/// Guided-calibration margins: thresholds are placed inside the observed
-/// angle range with a margin, so the hysteresis stays reliable.
-pub const CALIB_DOWN_MARGIN: f32 = 10.0;
-pub const CALIB_UP_MARGIN: f32 = 10.0;
+/// Default guided-calibration margin, degrees. Used when nothing is stored yet.
+///
+/// The margin pulls both thresholds inside the observed range: the user has to
+/// go a bit deeper than their minimum and a bit higher than their maximum for
+/// a repetition to count. A bigger margin = stricter counting, a smaller one =
+/// closer to the raw extremes.
+pub const CALIB_DEFAULT_MARGIN: f32 = 10.0;
+
+/// Bounds of the calibration-margin slider (degrees).
+pub const CALIB_MARGIN_MIN: f32 = 0.0;
+pub const CALIB_MARGIN_MAX: f32 = 20.0;
+
+/// Narrowest hysteresis band we will ever produce, degrees.
+/// A wide margin on a small observed range would otherwise push `up` below
+/// `down` and invert the state machine.
+const CALIB_MIN_BAND: f32 = 5.0;
+
+/// Clamp a calibration margin into the slider range.
+///
+/// Negative and NaN would silently break the thresholds, so they are folded
+/// back into the allowed range.
+pub fn clamp_calib_margin(margin: f32) -> f32 {
+    if margin.is_nan() {
+        return CALIB_DEFAULT_MARGIN;
+    }
+    margin.clamp(CALIB_MARGIN_MIN, CALIB_MARGIN_MAX)
+}
 
 /// Thresholds from the observed angle range [min; max] (guided calibration).
+///
 /// down = min + margin, up = max − margin; guarantees down < up.
-pub fn thresholds_from_range(min: f32, max: f32) -> (f32, f32) {
-    let down = min + CALIB_DOWN_MARGIN;
-    let up = (max - CALIB_UP_MARGIN).max(down + 5.0);
+///
+/// `margin` is the per-exercise calibration margin from `pose_config`
+/// (see `CALIB_DEFAULT_MARGIN`); pass `clamp_calib_margin`'s result.
+/// The margin never shrinks the band below `CALIB_MIN_BAND`.
+pub fn thresholds_from_range(min: f32, max: f32, margin: f32) -> (f32, f32) {
+    let margin = clamp_calib_margin(margin);
+    let down = min + margin;
+    let up = (max - margin).max(down + CALIB_MIN_BAND);
     (down, up)
 }
 
@@ -370,7 +399,7 @@ mod tests {
 
     #[test]
     fn thresholds_from_range_insets_and_orders() {
-        let (down, up) = thresholds_from_range(85.0, 170.0);
+        let (down, up) = thresholds_from_range(85.0, 170.0, CALIB_DEFAULT_MARGIN);
         assert!((down - 95.0).abs() < 1e-3);
         assert!((up - 160.0).abs() < 1e-3);
         assert!(down < up);
@@ -378,8 +407,41 @@ mod tests {
 
     #[test]
     fn thresholds_from_range_narrow_keeps_order() {
-        let (down, up) = thresholds_from_range(150.0, 160.0);
+        let (down, up) = thresholds_from_range(150.0, 160.0, CALIB_DEFAULT_MARGIN);
         assert!(down < up, "down={down} up={up}");
+    }
+
+    #[test]
+    fn thresholds_follow_the_margin() {
+        // A bigger margin sits deeper inside the observed range.
+        let (down_big, up_big) = thresholds_from_range(85.0, 170.0, 18.0);
+        let (down_small, up_small) = thresholds_from_range(85.0, 170.0, 2.0);
+        assert!(down_big > down_small, "down {down_big} vs {down_small}");
+        assert!(up_big < up_small, "up {up_big} vs {up_small}");
+        // zero margin = the raw extremes
+        let (down_zero, up_zero) = thresholds_from_range(85.0, 170.0, 0.0);
+        assert!((down_zero - 85.0).abs() < 1e-3);
+        assert!((up_zero - 170.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn wide_margin_on_small_range_keeps_order() {
+        // 12° range with a 20° margin would invert the band without the clamp.
+        let (down, up) = thresholds_from_range(150.0, 162.0, 20.0);
+        assert!(down < up, "down={down} up={up}");
+        assert!(
+            (up - down) >= CALIB_MIN_BAND - 1e-3,
+            "band too narrow: down={down} up={up}"
+        );
+    }
+
+    #[test]
+    fn margin_is_clamped() {
+        assert_eq!(clamp_calib_margin(-5.0), CALIB_MARGIN_MIN);
+        assert_eq!(clamp_calib_margin(99.0), CALIB_MARGIN_MAX);
+        assert_eq!(clamp_calib_margin(7.5), 7.5);
+        // NaN must not leak into the thresholds
+        assert_eq!(clamp_calib_margin(f32::NAN), CALIB_DEFAULT_MARGIN);
     }
 
     #[test]

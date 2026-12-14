@@ -111,6 +111,9 @@ pub struct PoseConfigView {
     pub down_threshold: f32,
     /// Angle above which a rep counts (hysteresis), degrees
     pub up_threshold: f32,
+    /// Guided-calibration margin, degrees: how far inside the observed
+    /// angle range the thresholds land (down = min + margin, up = max - margin).
+    pub calib_margin: f32,
     pub calibrated_at: Option<String>,
 }
 
@@ -120,6 +123,9 @@ pub struct PoseConfigArgs {
     pub exercise_id: String,
     pub down_threshold: f32,
     pub up_threshold: f32,
+    /// Calibration margin in degrees. Clamped by bandlog-core into the
+    /// slider range before the thresholds are computed.
+    pub calib_margin: f32,
 }
 
 /// Arguments of the `set_setting` command — an application key-value setting.

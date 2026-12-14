@@ -11,7 +11,8 @@ use web_sys::{HtmlCanvasElement, HtmlVideoElement, MediaStream};
 
 use bandlog_core::model::{PoseConfigArgs, PoseConfigView, SaveSetDraftArgs, SetDraftView};
 use bandlog_core::rep_counter::{
-    CycleCounter, Phase, RepConfig, RepDetector, Side, active_side, thresholds_from_range,
+    CycleCounter, Phase, RepConfig, RepDetector, Side, active_side, clamp_calib_margin,
+    thresholds_from_range,
 };
 
 use super::camera::{
@@ -52,6 +53,8 @@ pub struct LoopSignals {
     pub calib_countdown: RwSignal<u8>,
     pub down_thr: RwSignal<f32>,
     pub up_thr: RwSignal<f32>,
+    /// Per-exercise calibration margin (degrees), persisted in pose_config.
+    pub calib_margin: RwSignal<f32>,
     pub reset_seq: RwSignal<u32>,
     pub sets_saved: RwSignal<u32>,
     pub info: RwSignal<String>,
@@ -83,6 +86,7 @@ pub async fn run_detection_loop(
         calib_countdown,
         down_thr,
         up_thr,
+        calib_margin,
         reset_seq,
         sets_saved,
         info,
@@ -239,9 +243,12 @@ pub async fn run_detection_loop(
                             if cycle.update(smooth) {
                                 calib_reps.set(cycle.reps());
                                 if cycle.reps() >= CALIB_REPS_NEEDED {
-                                    let (down, up) = thresholds_from_range(calib_min, calib_max);
+                                    let margin = clamp_calib_margin(calib_margin.get_untracked());
+                                    let (down, up) =
+                                        thresholds_from_range(calib_min, calib_max, margin);
                                     down_thr.set(down);
                                     up_thr.set(up);
+                                    calib_margin.set(margin);
                                     let saved = ipc::call::<_, PoseConfigView>(
                                         "save_pose_config",
                                         &serde_json::json!({
@@ -249,6 +256,7 @@ pub async fn run_detection_loop(
                                                 exercise_id: exercise_id.clone(),
                                                 down_threshold: down,
                                                 up_threshold: up,
+                                                calib_margin: margin,
                                             }
                                         }),
                                     )

@@ -19,7 +19,10 @@ use wasm_bindgen::prelude::*;
 use web_sys::{HtmlCanvasElement, HtmlVideoElement};
 
 use bandlog_core::model::{PoseConfigArgs, PoseConfigView, SetDraftView, SettingArgs};
-use bandlog_core::rep_counter::{Phase, thresholds_from_range};
+use bandlog_core::rep_counter::{
+    CALIB_DEFAULT_MARGIN, CALIB_MARGIN_MAX, CALIB_MARGIN_MIN, Phase, clamp_calib_margin,
+    thresholds_from_range,
+};
 
 use camera::{ctx2d, el_by_id, sleep_ms, stop_camera};
 use catalog::{EXERCISES, ExerciseDef, exercise_def};
@@ -45,6 +48,9 @@ pub fn TrainerView() -> impl IntoView {
     let exercise = RwSignal::new("ex-squat".to_string());
     let down_thr = RwSignal::new(100.0f32);
     let up_thr = RwSignal::new(160.0f32);
+    // Calibration margin: how far inside the observed angle range the
+    // thresholds land after guided calibration (per exercise, stored in the DB).
+    let calib_margin = RwSignal::new(CALIB_DEFAULT_MARGIN);
     // Calibration.
     let calibrating = RwSignal::new(false);
     let calib_reps = RwSignal::new(0u32);
@@ -96,10 +102,12 @@ pub fn TrainerView() -> impl IntoView {
                 Ok(Some(cfg)) => {
                     down_thr.set(cfg.down_threshold);
                     up_thr.set(cfg.up_threshold);
+                    calib_margin.set(cfg.calib_margin);
                 }
                 _ => {
                     down_thr.set(def.default_down);
                     up_thr.set(def.default_up);
+                    calib_margin.set(CALIB_DEFAULT_MARGIN);
                 }
             }
         });
@@ -131,6 +139,7 @@ pub fn TrainerView() -> impl IntoView {
         let ex = exercise.get_untracked();
         let down = down_thr.get_untracked();
         let up = up_thr.get_untracked();
+        let margin = clamp_calib_margin(calib_margin.get_untracked());
         spawn_local(async move {
             if let Err(e) = ipc::call::<_, PoseConfigView>(
                 "save_pose_config",
@@ -139,6 +148,7 @@ pub fn TrainerView() -> impl IntoView {
                         exercise_id: ex,
                         down_threshold: down,
                         up_threshold: up,
+                        calib_margin: margin,
                     }
                 }),
             )
@@ -162,7 +172,8 @@ pub fn TrainerView() -> impl IntoView {
             info.set("Амплитуда слишком мала — калибровка не сохранена".into());
             return;
         }
-        let (down, up) = thresholds_from_range(min, max);
+        let margin = clamp_calib_margin(calib_margin.get_untracked());
+        let (down, up) = thresholds_from_range(min, max, margin);
         let ex = exercise.get_untracked();
         down_thr.set(down);
         up_thr.set(up);
@@ -174,6 +185,7 @@ pub fn TrainerView() -> impl IntoView {
                         exercise_id: ex,
                         down_threshold: down,
                         up_threshold: up,
+                        calib_margin: margin,
                     }
                 }),
             )
@@ -332,6 +344,7 @@ pub fn TrainerView() -> impl IntoView {
             calib_countdown,
             down_thr,
             up_thr,
+            calib_margin,
             reset_seq,
             sets_saved,
             info,
@@ -516,6 +529,31 @@ pub fn TrainerView() -> impl IntoView {
                         }
                         on:change=move |_| persist_thresholds.run(())
                     />
+                    // Calibration margin: it decides how far inside the observed
+                    // range the next guided calibration puts the two thresholds.
+                    // Larger = stricter counting, smaller = closer to the raw
+                    // extremes. Persisted per exercise, so it survives restarts.
+                    <div class="muted small">
+                        "Отступ калибровки: " {move || calib_margin.get() as i32} "°"
+                    </div>
+                    <input
+                        type="range"
+                        min={CALIB_MARGIN_MIN.to_string()}
+                        max={CALIB_MARGIN_MAX.to_string()}
+                        step="1"
+                        style="width:100%"
+                        prop:value=move || calib_margin.get()
+                        on:input=move |ev| {
+                            if let Ok(v) = event_target_value(&ev).parse::<f32>() {
+                                calib_margin.set(v);
+                            }
+                        }
+                        on:change=move |_| persist_thresholds.run(())
+                    />
+                    <div class="muted small">
+                        "Действует на следующую калибровку: пороги ставятся на \
+                         отступ ниже minima и выше maxima наблюдаемого диапазона."
+                    </div>
                 </div>
             </div>
 
