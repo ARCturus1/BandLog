@@ -1,20 +1,14 @@
-/* BandLog — dark mobile-first theme. Pure CSS, no Node. */
+// BandLog — тёмная mobile-first тема.
+//
+// Токены — в _tokens.scss, переиспользуемые паттерны — в _mixins.scss.
+// Выносом занято только оформление: разметка (view! в Rust) не меняется.
+//
+// Шкала отступов покрывает повторяющиеся значения (4/8/12/14). Там, где в
+// исходной вёрстке встречались 6px и 10px, они оставлены литералами:
+// вводить ради них токен означало бы сдвинуть реальные отступы.
 
-:root {
-  /* dark native widgets: <select> lists, scrollbars, spinners */
-  color-scheme: dark;
-  --bg: #18181b;
-  --card: #232329;
-  --card-2: #2a2a31;
-  --text: #e4e4e7;
-  --muted: #9ca3af;
-  --accent: #10b981;
-  --accent-2: #059669;
-  --danger: #f43f5e;
-  --amber: #f59e0b;
-  --border: #3f3f46;
-  --radius: 14px;
-}
+@use "tokens";
+@use "mixins" as *;
 
 * {
   box-sizing: border-box;
@@ -31,8 +25,7 @@ body {
 }
 
 .shell {
-  display: flex;
-  flex-direction: column;
+  @include flex-col(null);
   min-height: 100dvh;
   max-width: 560px;
   margin: 0 auto;
@@ -55,9 +48,7 @@ body {
 }
 
 .view {
-  display: flex;
-  flex-direction: column;
-  gap: 12px;
+  @include flex-col(var(--space-3));
 }
 
 /* ---------- navigation ---------- */
@@ -73,12 +64,11 @@ body {
   overflow-x: auto;
   overscroll-behavior-x: contain;
   -webkit-overflow-scrolling: touch;
-  scrollbar-width: none;
-  /* Firefox */
+  scrollbar-width: none; /* Firefox */
   margin: 0 auto;
   background: #1c1c21;
-  border-top: 1px solid var(--border);
-  padding: 8px 4px calc(8px + env(safe-area-inset-bottom));
+  @include hairline(top);
+  padding: var(--space-2) 4px calc(var(--space-2) + env(safe-area-inset-bottom));
   z-index: 10;
 }
 
@@ -87,19 +77,16 @@ body {
 }
 
 .bottomnav a {
-  position: relative;
-  /* anchor for the active indicator bar */
+  position: relative; /* anchor for the active indicator bar */
   flex: 0 0 auto;
   white-space: nowrap;
+  @include flex-row(null);
   color: var(--muted);
   text-decoration: none;
-  font-size: 20px;
-  /* same size as .logo */
-  padding: 8px 10px;
-  border-radius: 10px;
-  min-height: 44px;
-  display: flex;
-  align-items: center;
+  font-size: 20px; /* same size as .logo */
+  padding: var(--space-2) 10px;
+  border-radius: var(--radius-sm);
+  @include tap-size; /* у ссылки cursor уже pointer по умолчанию */
 }
 
 /* Center items via auto margins so they stay reachable when scrolling. */
@@ -115,7 +102,7 @@ body {
 .bottomnav a[aria-current="page"],
 .bottomnav a.active {
   color: var(--accent);
-  background: rgba(16, 185, 129, 0.15);
+  background: var(--accent-soft);
   font-weight: 700;
 }
 
@@ -124,8 +111,7 @@ body {
 .bottomnav a.active::before {
   content: "";
   position: absolute;
-  top: -8px;
-  /* sits on the nav's top edge (padding-top is 8px) */
+  top: -8px; /* sits on the nav's top edge (padding-top is 8px) */
   left: 50%;
   transform: translateX(-50%);
   width: 100%;
@@ -136,13 +122,9 @@ body {
 /* ---------- cards ---------- */
 
 .card {
-  background: var(--card);
-  border: 1px solid var(--border);
-  border-radius: var(--radius);
-  padding: 14px;
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
+  @include panel(var(--card), var(--radius-lg));
+  padding: var(--space-4);
+  @include flex-col(10px);
 }
 
 .card h2,
@@ -161,15 +143,13 @@ h3 {
 .start-card {
   align-items: center;
   text-align: center;
-  padding: 24px 14px;
+  padding: 24px var(--space-4);
 }
 
 /* ---------- rows/fields ---------- */
 
 .row {
-  display: flex;
-  gap: 8px;
-  align-items: center;
+  @include flex-row;
   flex-wrap: wrap;
 }
 
@@ -182,9 +162,7 @@ h3 {
 }
 
 .field {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
+  @include flex-col(var(--space-1));
 }
 
 /* explicit list-item background — fallback for WebKitGTK without color-scheme */
@@ -198,20 +176,17 @@ optgroup {
 .field select,
 .card input,
 .card select {
-  background: var(--card-2);
-  border: 1px solid var(--border);
-  color: var(--text);
-  border-radius: 10px;
-  padding: 10px 12px;
+  @include control;
+  padding: 10px var(--space-3);
   font-size: 16px;
-  min-height: 44px;
+  // tap-size, не tap: у текстового поля курсор должен оставаться I-beam.
+  @include tap-size;
 }
 
 .check {
-  display: flex;
-  gap: 8px;
-  align-items: center;
-  min-height: 44px;
+  @include flex-row;
+  // label перед чекбоксом: cursor pointer здесь был бы лишним.
+  @include tap-size;
 }
 
 .check input {
@@ -222,14 +197,10 @@ optgroup {
 /* ---------- buttons ---------- */
 
 .btn {
-  background: var(--card-2);
-  border: 1px solid var(--border);
-  color: var(--text);
-  border-radius: 10px;
+  @include control;
   padding: 10px 16px;
   font-size: 15px;
-  cursor: pointer;
-  min-height: 44px;
+  @include tap;
 }
 
 .btn-primary {
@@ -246,7 +217,7 @@ optgroup {
 .btn-big {
   padding: 14px 20px;
   font-size: 17px;
-  border-radius: 14px;
+  border-radius: var(--radius-lg);
 }
 
 .btn-ghost {
@@ -266,10 +237,9 @@ optgroup {
   position: fixed;
   inset: 0;
   background: rgba(0, 0, 0, 0.55);
-  display: flex;
-  align-items: center;
+  @include flex-row(null);
   justify-content: center;
-  padding: 16px;
+  padding: 16px; // не var(--space-3): здесь именно 16px, а не 12px
   z-index: 50;
 }
 
@@ -284,7 +254,7 @@ optgroup {
 
 .modal-actions {
   justify-content: flex-end;
-  margin-top: 4px;
+  margin-top: var(--space-1);
 }
 
 .btn-icon {
@@ -297,10 +267,9 @@ optgroup {
   border: none;
   color: var(--muted);
   font-size: 17px;
-  cursor: pointer;
-  min-width: 44px;
-  min-height: 44px;
-  border-radius: 10px;
+  @include tap;
+  min-width: var(--tap);
+  border-radius: var(--radius-sm);
 }
 
 .btn-icon:hover {
@@ -309,18 +278,14 @@ optgroup {
 }
 
 .chip {
-  background: var(--card-2);
-  border: 1px solid var(--border);
-  color: var(--text);
-  border-radius: 999px;
-  padding: 8px 14px;
+  @include control(var(--card-2), var(--radius-pill));
+  padding: var(--space-2) 14px;
   font-size: 14px;
-  cursor: pointer;
-  min-height: 40px;
+  @include tap(40px);
 }
 
 .chip.selected {
-  background: rgba(16, 185, 129, 0.18);
+  background: var(--accent-soft-strong);
   border-color: var(--accent);
   color: var(--accent);
 }
@@ -328,48 +293,36 @@ optgroup {
 /* ---------- set editor ---------- */
 
 .set-editor {
-  gap: 14px;
+  gap: var(--space-4);
 }
 
 .stepper {
-  display: flex;
-  gap: 6px;
-  align-items: center;
+  @include flex-row(6px);
 }
 
 .step-btn {
-  width: 44px;
-  height: 44px;
-  border-radius: 12px;
-  border: 1px solid var(--border);
-  background: var(--card-2);
-  color: var(--text);
+  width: var(--tap);
+  height: var(--tap);
+  @include control(var(--card-2), var(--radius-md));
   font-size: 22px;
   cursor: pointer;
 }
 
 .step-value {
-  font-size: 30px;
-  font-weight: 700;
+  @include metric(30px);
   min-width: 56px;
   text-align: center;
-  font-variant-numeric: tabular-nums;
 }
 
 .rir-group {
-  display: flex;
-  gap: 6px;
-  align-items: center;
+  @include flex-row(6px);
   margin-left: auto;
 }
 
 .rir-btn {
-  min-width: 44px;
-  height: 44px;
-  border-radius: 12px;
-  border: 1px solid var(--border);
-  background: var(--card-2);
-  color: var(--text);
+  min-width: var(--tap);
+  height: var(--tap);
+  @include control(var(--card-2), var(--radius-md));
   font-size: 16px;
   cursor: pointer;
 }
@@ -383,55 +336,47 @@ optgroup {
 
 .band-picker {
   display: flex;
-  gap: 8px;
+  gap: var(--space-2);
   flex-wrap: wrap;
 }
 
 .band-chip {
-  background: var(--card-2);
-  border: 1px solid var(--border);
-  color: var(--text);
-  border-radius: 12px;
-  padding: 10px 12px;
+  @include control(var(--card-2), var(--radius-md));
+  padding: 10px var(--space-3);
   font-size: 14px;
-  cursor: pointer;
-  min-height: 44px;
+  @include tap;
 }
 
 .band-chip.selected {
-  background: rgba(16, 185, 129, 0.18);
+  background: var(--accent-soft-strong);
   border-color: var(--accent);
 }
 
 .stretch {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
+  @include flex-col;
 }
 
 .stretch input[type="range"] {
   width: 100%;
-  height: 44px;
+  height: var(--tap);
   accent-color: var(--accent);
 }
 
 .preview {
-  font-size: 26px;
-  font-weight: 700;
-  font-variant-numeric: tabular-nums;
+  @include metric(26px);
 }
 
 /* Блок одного подхода на экране «Итог упражнения» (редактирование драфта). */
 .set-block {
-  margin-top: 12px;
-  padding-top: 12px;
-  border-top: 1px solid var(--card-2);
+  @include hairline(top, var(--card-2));
+  margin-top: var(--space-3);
+  padding-top: var(--space-3);
 }
 
 .set-block:first-of-type {
   border-top: none;
   padding-top: 0;
-  margin-top: 4px;
+  margin-top: var(--space-1);
 }
 
 .error {
@@ -442,52 +387,45 @@ optgroup {
 /* ---------- badges/rows ---------- */
 
 .badge {
-  border-radius: 999px;
-  padding: 4px 10px;
+  @include pill(10px);
   font-size: 12px;
   font-weight: 600;
-  white-space: nowrap;
 }
 
 .badge-dim {
-  background: var(--card-2);
+  // радиус не задаём: форму даёт .badge (999px), своё значение исказило бы плашку
+  @include panel(var(--card-2), null, false);
   color: var(--muted);
 }
 
 .int-light {
-  background: #065f46;
-  color: #a7f3d0;
+  background: var(--int-light-bg);
+  color: var(--int-light-fg);
 }
 
 .int-moderate {
-  background: #92400e;
-  color: #fde68a;
+  background: var(--int-moderate-bg);
+  color: var(--int-moderate-fg);
 }
 
 .int-heavy {
-  background: #9f1239;
-  color: #fecdd3;
+  background: var(--int-heavy-bg);
+  color: var(--int-heavy-fg);
 }
 
 .set-row {
-  display: flex;
-  gap: 10px;
-  align-items: center;
-  padding: 8px 0;
-  border-bottom: 1px solid var(--border);
+  @include flex-row(10px);
+  padding: var(--space-2) 0;
+  @include hairline(bottom);
   cursor: pointer;
 }
 
 /* Read-only set detail card (opened by clicking a set row in history). */
 .set-readonly {
-  margin: 4px 0 10px 36px;
-  padding: 10px 12px;
-  background: var(--card-2);
-  border: 1px solid var(--border);
-  border-radius: 12px;
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
+  @include panel(var(--card-2), var(--radius-md));
+  @include flex-col;
+  margin: var(--space-1) 0 10px 36px;
+  padding: 10px var(--space-3);
 }
 
 .set-readonly .band-chip {
@@ -506,11 +444,11 @@ optgroup {
   width: 26px;
   height: 26px;
   border-radius: 50%;
+  // без panel: миксин внедряет свой border-radius и затёр бы круг
   background: var(--card-2);
   color: var(--muted);
   font-size: 13px;
-  display: flex;
-  align-items: center;
+  @include flex-row(null);
   justify-content: center;
   flex-shrink: 0;
 }
@@ -520,22 +458,20 @@ optgroup {
 }
 
 .load-badge {
-  background: rgba(16, 185, 129, 0.15);
+  background: var(--accent-soft);
   color: var(--accent);
   border-radius: 8px;
-  padding: 4px 8px;
+  padding: var(--space-1) var(--space-2);
   font-size: 13px;
   font-weight: 600;
   white-space: nowrap;
 }
 
 .ex-row {
-  display: flex;
+  @include flex-row;
   justify-content: space-between;
-  align-items: center;
-  gap: 8px;
-  padding: 8px 0;
-  border-bottom: 1px solid var(--border);
+  padding: var(--space-2) 0;
+  @include hairline(bottom);
 }
 
 .ex-row .row {
@@ -559,8 +495,9 @@ optgroup {
 
 .segmented {
   display: inline-flex;
-  border-radius: 12px;
+  border-radius: var(--radius-md);
   overflow: hidden;
+  // полная рамка, не hairline(): миксин ставит только одну сторону
   border: 1px solid var(--border);
 }
 
@@ -571,8 +508,7 @@ optgroup {
   border: none;
   background: var(--card-2);
   color: var(--muted);
-  cursor: pointer;
-  min-height: 44px;
+  @include tap;
 }
 
 .seg-btn.selected {
@@ -580,18 +516,18 @@ optgroup {
 }
 
 .seg-btn.int-light.selected {
-  background: #065f46;
-  color: #a7f3d0;
+  background: var(--int-light-bg);
+  color: var(--int-light-fg);
 }
 
 .seg-btn.int-moderate.selected {
-  background: #92400e;
-  color: #fde68a;
+  background: var(--int-moderate-bg);
+  color: var(--int-moderate-fg);
 }
 
 .seg-btn.int-heavy.selected {
-  background: #9f1239;
-  color: #fecdd3;
+  background: var(--int-heavy-bg);
+  color: var(--int-heavy-fg);
 }
 
 /* ---------- history ---------- */
@@ -618,8 +554,8 @@ optgroup {
 }
 
 .detail {
+  @include hairline(top);
   margin-top: 10px;
-  border-top: 1px solid var(--border);
   padding-top: 6px;
 }
 
@@ -637,7 +573,7 @@ optgroup {
 /* Inline edit form inside a band card */
 .band-form-card {
   background: var(--card-2);
-  padding: 12px;
+  padding: var(--space-3);
 }
 
 .color-dot {
@@ -649,20 +585,15 @@ optgroup {
 }
 
 .calib {
-  border-top: 1px solid var(--border);
+  @include hairline(top);
   padding-top: 10px;
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
+  @include flex-col;
 }
 
 .calib input {
-  background: var(--card-2);
-  border: 1px solid var(--border);
-  color: var(--text);
-  border-radius: 10px;
-  padding: 10px 12px;
-  min-height: 44px;
+  @include control;
+  padding: 10px var(--space-3);
+  @include tap-size;
 }
 
 /* ---------- analytics ---------- */
@@ -674,22 +605,17 @@ optgroup {
 }
 
 .stat {
-  background: var(--card-2);
-  border-radius: 12px;
-  padding: 12px;
+  @include panel(var(--card-2), var(--radius-md), false);
+  padding: var(--space-3);
   text-align: center;
 }
 
 .stat-value {
-  font-size: 26px;
-  font-weight: 700;
-  font-variant-numeric: tabular-nums;
+  @include metric(26px);
 }
 
 .week-row {
-  display: flex;
-  align-items: center;
-  gap: 10px;
+  @include flex-row(10px);
   padding: 6px 0;
 }
 
@@ -714,15 +640,15 @@ optgroup {
 }
 
 .week-seg.int-heavy {
-  background: #e11d48;
+  background: var(--week-heavy);
 }
 
 .week-seg.int-moderate {
-  background: #d97706;
+  background: var(--week-moderate);
 }
 
 .week-seg.int-light {
-  background: #059669;
+  background: var(--week-light);
 }
 
 /* ---------- Экран «Тренер» (камера + скелет) ---------- */
@@ -749,30 +675,27 @@ optgroup {
 }
 
 .stat-big {
-  font-size: 28px;
-  font-weight: 700;
+  @include metric(28px, false);
   line-height: 1.1;
 }
 
-/* Полупрозрачная статистика поверх камеры ( мельче, чем .stat-big ) */
+/* Полупрозрачная статистика поверх камеры (мельче, чем .stat-big) */
 .cam-stats {
+  @include over-camera(rgba(0, 0, 0, 0.35), rgba(255, 255, 255, 0.65));
   position: absolute;
-  top: 12px;
-  left: 12px;
-  right: 12px;
+  top: var(--space-3);
+  left: var(--space-3);
+  right: var(--space-3);
   display: flex;
   flex-wrap: wrap;
-  gap: 4px 14px;
+  gap: var(--space-1) 14px;
   align-items: baseline;
-  padding: 8px 12px;
+  padding: var(--space-2) var(--space-3);
   font-size: 11px;
-  color: rgba(255, 255, 255, 0.65);
-  background: rgba(0, 0, 0, 0.35);
-  border-radius: 10px;
+  border-radius: var(--radius-sm);
   text-shadow: 0 1px 3px rgba(0, 0, 0, 0.7);
   pointer-events: none;
   z-index: 2;
-  backdrop-filter: blur(2px);
 }
 
 .cam-stats .cs {
@@ -791,19 +714,17 @@ optgroup {
 
 /* Кнопка переключения фронтальной/тыловой камеры (слева снизу поверх видео). */
 .cam-flip {
+  @include over-camera(rgba(0, 0, 0, 0.45));
   position: absolute;
-  left: 12px;
-  bottom: 12px;
+  left: var(--space-3);
+  bottom: var(--space-3);
   z-index: 2;
-  padding: 6px 12px;
+  padding: 6px var(--space-3);
   font-size: 12px;
   font-weight: 600;
-  color: rgba(255, 255, 255, 0.92);
-  background: rgba(0, 0, 0, 0.45);
   border: 1px solid rgba(255, 255, 255, 0.25);
-  border-radius: 10px;
+  border-radius: var(--radius-sm);
   cursor: pointer;
-  backdrop-filter: blur(2px);
 }
 
 .cam-flip:active {
