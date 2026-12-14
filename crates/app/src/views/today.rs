@@ -172,7 +172,7 @@ pub fn TodayView() -> impl IntoView {
     });
 
     // Node ref + scroll effect: when the set-editor panel opens via
-    // "+ Добавить подход", scroll it so its top border lands at the top of
+    // "+ Add set", scroll it so its top border lands at the top of
     // the visible area. setTimeout(0) defers the scroll until after the DOM
     // flush that inserts the panel.
     let editor_ref: NodeRef<leptos::html::Div> = NodeRef::default();

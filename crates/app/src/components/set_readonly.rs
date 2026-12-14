@@ -14,7 +14,7 @@ pub fn SetReadOnly(set: SetView) -> impl IntoView {
     let bands_ctx: BandsCtx = use_context().expect("BandsCtx");
 
     // Resolve band names + passport ranges once (the set is immutable here,
-    // no reactivity needed): «name · от–до кг · растяжение %».
+    // no reactivity needed): "name · min–max kg · stretch %".
     let band_labels: Vec<String> = set
         .bands
         .iter()

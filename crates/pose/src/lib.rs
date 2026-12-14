@@ -73,7 +73,10 @@ impl PoseDetector {
         if w == 0 || h == 0 {
             return Err(PoseError::Infer("empty frame".to_string()));
         }
-        let rgb = img.to_rgb8();
+        // JPEG decodes straight into RGB8, so `into_rgb8()` reclaims the buffer
+        // the decoder already filled. `to_rgb8()` would allocate a second
+        // full-frame copy on every camera frame.
+        let rgb = img.into_rgb8();
         let (scale, pad_h, pad_w) = letterbox_into(&rgb, &mut self.tensor);
 
         // Borrowed view of the reused tensor — no per-frame allocation or copy.
@@ -87,14 +90,7 @@ impl PoseDetector {
             .try_extract_array::<f32>()
             .map_err(|e| PoseError::Infer(e.to_string()))?;
 
-        Ok(decode(&out, scale, pad_h, pad_w)
-            .into_iter()
-            .map(|(x, y, score)| KeyPoint {
-                x: x / (w as f32),
-                y: y / (h as f32),
-                score,
-            })
-            .collect())
+        Ok(decode(&out, scale, pad_h, pad_w, w as f32, h as f32))
     }
 }
 
@@ -146,25 +142,34 @@ fn letterbox_into(img: &image::RgbImage, tensor: &mut ndarray::Array4<i32>) -> (
     (scale, pad_h as f32, pad_w as f32)
 }
 
-/// Decode the [1, 1, 17, 3] model output into (x, y, score) in source pixels.
+/// Decode the [1, 1, 17, 3] model output into normalized keypoints.
 ///
 /// Each keypoint stores normalized y, x, score; coordinates are mapped back
-/// through the inverse letterbox transform.
+/// through the inverse letterbox transform and divided by the source frame
+/// size in the same pass — one buffer, one loop instead of an intermediate
+/// tuple vector that then gets rebuilt as `KeyPoint`s.
 fn decode(
     out: &ndarray::ArrayViewD<'_, f32>,
     scale: f32,
     pad_h: f32,
     pad_w: f32,
-) -> Vec<(f32, f32, f32)> {
+    frame_w: f32,
+    frame_h: f32,
+) -> Vec<KeyPoint> {
     let inv = 1.0 / scale;
-    (0..out.shape()[2])
-        .map(|k| {
-            let ny = out[[0, 0, k, 0]];
-            let nx = out[[0, 0, k, 1]];
-            let score = out[[0, 0, k, 2]];
-            let x = (nx * INPUT_SIZE as f32 - pad_w) * inv;
-            let y = (ny * INPUT_SIZE as f32 - pad_h) * inv;
-            (x, y, score)
-        })
-        .collect()
+    let n = out.shape()[2];
+    let mut points = Vec::with_capacity(n);
+    for k in 0..n {
+        let ny = out[[0, 0, k, 0]];
+        let nx = out[[0, 0, k, 1]];
+        let score = out[[0, 0, k, 2]];
+        let x = (nx * INPUT_SIZE as f32 - pad_w) * inv;
+        let y = (ny * INPUT_SIZE as f32 - pad_h) * inv;
+        points.push(KeyPoint {
+            x: x / frame_w,
+            y: y / frame_h,
+            score,
+        });
+    }
+    points
 }

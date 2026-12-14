@@ -1,4 +1,4 @@
-//! Корневой компонент: навигация + роутер.
+//! Root component: navigation + router.
 
 use leptos::prelude::*;
 use leptos_router::components::{A, Route, Router, Routes};
@@ -31,7 +31,7 @@ pub fn App() -> impl IntoView {
                     </Routes>
                 </main>
                 <nav class="bottomnav">
-                    // A сам ставит aria-current="page" на активной ссылке
+                    // A sets aria-current="page" itself on the active link
                     <A href="/" exact=true>"Сегодня"</A>
                     <A href="/inventory" exact=true>"Резинки"</A>
                     <A href="/exercises" exact=true>"Упражнения"</A>

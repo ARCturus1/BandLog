@@ -1,18 +1,37 @@
-//! Репозиторий резинок: CRUD + калибровка.
+//! Band repository: CRUD + calibration.
 
 use bandlog_core::model::{BandDraft, BandView, CalibrationArgs};
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension, Row};
 
 use crate::{Result, new_id};
 
+/// `band` row -> `BandView` (columns in the order of the SELECT below).
+fn row_to_band_view(row: &Row) -> rusqlite::Result<BandView> {
+    let calibration_json: String = row.get(9)?;
+    Ok(BandView {
+        id: row.get(0)?,
+        name: row.get(1)?,
+        color: row.get(2)?,
+        length_mm: row.get(3)?,
+        min_kg: row.get(4)?,
+        max_kg: row.get(5)?,
+        max_stretch: row.get(6)?,
+        archived: row.get::<_, i64>(7)? != 0,
+        notes: row.get(8)?,
+        calibration: serde_json::from_str(&calibration_json).unwrap_or_default(),
+    })
+}
+
+/// `band` columns + aggregated calibration points.
+const BAND_COLUMNS: &str = "b.id, b.name, b.color, b.length_mm, b.min_kg, b.max_kg, \
+     b.max_stretch, b.archived, b.notes, \
+     (SELECT json_group_array(json_object( \
+         'stretchPct', c.stretch_pct, 'tensionKg', c.tension_kg)) \
+      FROM band_calibration c WHERE c.band_id = b.id)";
+
 pub fn list_bands(conn: &Connection, include_archived: bool) -> Result<Vec<BandView>> {
     let sql = format!(
-        "SELECT b.id, b.name, b.color, b.length_mm, b.min_kg, b.max_kg, b.max_stretch, \
-         b.archived, b.notes, \
-         (SELECT json_group_array(json_object( \
-             'stretchPct', c.stretch_pct, 'tensionKg', c.tension_kg)) \
-          FROM band_calibration c WHERE c.band_id = b.id) \
-         FROM band b {} ORDER BY b.min_kg, b.name",
+        "SELECT {BAND_COLUMNS} FROM band b {} ORDER BY b.min_kg, b.name",
         if include_archived {
             ""
         } else {
@@ -21,21 +40,34 @@ pub fn list_bands(conn: &Connection, include_archived: bool) -> Result<Vec<BandV
     );
     let mut stmt = conn.prepare(&sql)?;
     let rows = stmt
-        .query_map([], |row| {
-            let calibration_json: String = row.get(9)?;
-            Ok(BandView {
-                id: row.get(0)?,
-                name: row.get(1)?,
-                color: row.get(2)?,
-                length_mm: row.get(3)?,
-                min_kg: row.get(4)?,
-                max_kg: row.get(5)?,
-                max_stretch: row.get(6)?,
-                archived: row.get::<_, i64>(7)? != 0,
-                notes: row.get(8)?,
-                calibration: serde_json::from_str(&calibration_json).unwrap_or_default(),
-            })
-        })?
+        .query_map([], row_to_band_view)?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
+/// One band by id — without scanning and sorting the whole inventory.
+pub fn band_detail(conn: &Connection, band_id: &str) -> Result<Option<BandView>> {
+    let sql = format!("SELECT {BAND_COLUMNS} FROM band b WHERE b.id = ?1");
+    Ok(conn
+        .query_row(&sql, [band_id], row_to_band_view)
+        .optional()?)
+}
+
+/// Bands by a list of ids (archived included) — only what the computation
+/// of a specific set actually needs, instead of all bands at once.
+/// An empty list yields no rows: `IN ()` is invalid in SQLite.
+pub fn bands_by_ids(conn: &Connection, ids: &[&str]) -> Result<Vec<BandView>> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let placeholders: Vec<String> = (0..ids.len()).map(|i| format!("?{}", i + 1)).collect();
+    let sql = format!(
+        "SELECT {BAND_COLUMNS} FROM band b WHERE b.id IN ({})",
+        placeholders.join(",")
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt
+        .query_map(rusqlite::params_from_iter(ids), row_to_band_view)?
         .collect::<std::result::Result<Vec<_>, _>>()?;
     Ok(rows)
 }
@@ -64,13 +96,13 @@ pub fn save_band(conn: &Connection, draft: &BandDraft) -> Result<BandView> {
             &draft.notes,
         ),
     )?;
-    Ok(list_bands(conn, true)?
-        .into_iter()
-        .find(|b| b.id == id)
-        .ok_or(bandlog_core::Error::Invalid(format!(
+    // This used to be a full list_bands scan with a json calibration aggregate
+    // per row, to find exactly one stored row.
+    band_detail(conn, &id)?.ok_or_else(|| {
+        crate::DbError::from(bandlog_core::Error::Invalid(format!(
             "band {id} пропала после save"
-        )))?
-        .clone())
+        )))
+    })
 }
 
 pub fn archive_band(conn: &Connection, band_id: &str, archived: bool) -> Result<()> {
@@ -81,10 +113,10 @@ pub fn archive_band(conn: &Connection, band_id: &str, archived: bool) -> Result<
     Ok(())
 }
 
-/// Удалить резинку. Если она используется в истории подходов — ошибка:
-/// иначе пересчёт старого сета упадёт с BandNotFound. Мягкий путь — архивация.
+/// Delete a band. If it is referenced in the set history — an error:
+/// otherwise recomputing an old set would fail with BandNotFound. The soft path is archiving.
 pub fn delete_band(conn: &Connection, band_id: &str) -> Result<()> {
-    // bands_json хранится camelCase'ом (BandSel => bandId)
+    // bands_json is stored camelCase (BandSel => bandId)
     let used: bool = conn
         .query_row(
             "SELECT EXISTS(
@@ -93,7 +125,7 @@ pub fn delete_band(conn: &Connection, band_id: &str) -> Result<()> {
             [band_id],
             |row| row.get(0),
         )
-        // SQLite без JSON1 или битый JSON в истории — не удаляем вслепую
+        // SQLite without JSON1, or broken JSON in history — do not delete blindly
         .map_err(|e| {
             bandlog_core::Error::Invalid(format!(
                 "не удалось проверить использования резинки {band_id}: {e}"
@@ -109,7 +141,7 @@ pub fn delete_band(conn: &Connection, band_id: &str) -> Result<()> {
     Ok(())
 }
 
-/// Upsert точек калибровки; возвращает весь список точек резинки.
+/// Upsert calibration points; returns the band's full point list.
 pub fn add_calibration(
     conn: &Connection,
     args: &CalibrationArgs,
@@ -207,10 +239,10 @@ mod tests {
             ],
         };
         let points = add_calibration(db.conn(), &args).unwrap();
-        // отсортированы по stretch_pct
+        // sorted by stretch_pct
         assert_eq!(points[0].stretch_pct, 30.0);
         assert_eq!(points[1].stretch_pct, 60.0);
-        // upert: то же stretch_pct — замена, не дубль
+        // upsert: the same stretch_pct replaces, not duplicates
         let args2 = CalibrationArgs {
             band_id: b.id.clone(),
             points: vec![bandlog_core::domain::band::CalibPoint {
@@ -223,7 +255,7 @@ mod tests {
         assert_eq!(points[0].tension_kg, 7.0);
     }
 
-    // BandView → BandDraft для тестов
+    // BandView → BandDraft for tests
     trait IntoDraft {
         fn into_draft(self) -> BandDraft;
     }
@@ -254,7 +286,7 @@ mod tests {
     fn delete_band_used_in_history_is_blocked() {
         let db = crate::Database::open_in_memory().unwrap();
         let b = save_band(db.conn(), &draft("L3", 8.0, 20.0)).unwrap();
-        // тренировка с подходом на этой резинке
+        // a workout with a set using this band
         let ex = crate::repo::exercises::save_exercise(
             db.conn(),
             &bandlog_core::model::ExerciseDraft {
@@ -295,7 +327,7 @@ mod tests {
             e,
             crate::DbError::Core(bandlog_core::Error::Invalid(_))
         ));
-        // резинка на месте, архивация — мягкий путь
+        // the band is still there, archiving is the soft path
         assert_eq!(list_bands(db.conn(), true).unwrap().len(), 1);
         archive_band(db.conn(), &b.id, true).unwrap();
         assert!(list_bands(db.conn(), false).unwrap().is_empty());

@@ -2,8 +2,10 @@
 target = "index.html"
 dist = "dist"
 
-[build.opt]
-opt-level = "z"
-
 [serve]
 port = 1420
+
+# Уровень оптимизации WASM задаётся атрибутом data-wasm-opt="z" в index.html,
+# а не здесь: в trunk 0.22 секция [build.opt] не читается и молча игнорируется —
+# из-за этого wasm-opt раньше запускался с дефолтным -O (по скорости).
+# Требуется установленный wasm-opt в PATH (binaryen).

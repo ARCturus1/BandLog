@@ -11,8 +11,39 @@ use tauri::Manager;
 /// Application state: a single SQLite database under a mutex.
 pub struct AppState {
     pub db: Mutex<Database>,
-    /// Pose detector (MoveNet); `None` if ONNX Runtime failed to initialize.
-    pub pose: Mutex<Option<bandlog_pose::PoseDetector>>,
+    /// Pose detector (MoveNet). Created lazily on the first `pose_frame` —
+    /// loading the ONNX model costs real time on a phone and the trainer tab
+    /// is not always used.
+    pub pose: Mutex<PoseSlot>,
+}
+
+/// Lazy pose slot: `None` at startup, built on demand, failure remembered so we
+/// do not retry ONNX initialization on every camera frame.
+pub enum PoseSlot {
+    Uninit,
+    Failed(String),
+    Ready(bandlog_pose::PoseDetector),
+}
+
+impl PoseSlot {
+    /// Get the detector, building it on first use. The error string reaches the
+    /// trainer UI, which reports detection as unavailable.
+    pub fn detector(&mut self) -> Result<&mut bandlog_pose::PoseDetector, String> {
+        if matches!(self, Self::Uninit) {
+            match bandlog_pose::PoseDetector::new() {
+                Ok(d) => *self = Self::Ready(d),
+                Err(e) => {
+                    eprintln!("pose: init failed: {e}");
+                    *self = Self::Failed(e.to_string());
+                }
+            }
+        }
+        match self {
+            Self::Ready(d) => Ok(d),
+            Self::Failed(e) => Err(format!("pose detector unavailable: {e}")),
+            Self::Uninit => Err("pose detector unavailable".to_string()),
+        }
+    }
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -24,18 +55,9 @@ pub fn run() {
             let dir = app.path().app_data_dir()?;
             std::fs::create_dir_all(&dir)?;
             let db = Database::open(&dir.join("bandlog.sqlite3"))?;
-            // Pose inference is optional: if ONNX Runtime fails to initialize
-            // the app still runs and the trainer reports detection unavailable.
-            let pose = match bandlog_pose::PoseDetector::new() {
-                Ok(p) => Some(p),
-                Err(e) => {
-                    eprintln!("pose: init failed: {e}");
-                    None
-                }
-            };
             app.manage(AppState {
                 db: Mutex::new(db),
-                pose: Mutex::new(pose),
+                pose: Mutex::new(PoseSlot::Uninit),
             });
             Ok(())
         })

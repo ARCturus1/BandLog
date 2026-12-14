@@ -1,4 +1,4 @@
-//! Enum'ы экрана «Тренер».
+//! Enums of the "Trainer" screen.
 
 pub mod joint;
 pub mod status;

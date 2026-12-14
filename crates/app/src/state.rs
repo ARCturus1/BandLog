@@ -1,4 +1,4 @@
-//! Контексты приложения: кэш инвентаря резинок.
+//! Application contexts: the band inventory cache.
 
 use bandlog_core::model::BandView;
 use leptos::prelude::*;
@@ -6,11 +6,11 @@ use leptos::task::spawn_local;
 
 use crate::ipc;
 
-/// Кэш резинок, общий для всех экранов.
+/// Band inventory cache, shared by all screens.
 pub type BandsCtx = RwSignal<Vec<BandView>>;
 
-/// Счётчик «перезагрузить инвентарь»: инкрементится после мутаций.
-/// Copy — чтобы захватываться в обработчиках внутри реактивных детей (Show/For).
+/// "Reload the inventory" counter: incremented after mutations.
+/// Copy — so it can be captured by handlers inside reactive children (Show/For).
 #[derive(Clone, Copy)]
 pub struct CtxReloadBands(pub RwSignal<u32>);
 
@@ -20,16 +20,16 @@ impl CtxReloadBands {
     }
 }
 
-/// Загрузить инвентарь при старте и перезагружать при bump().
+/// Load the inventory at startup and reload it on bump().
 pub fn provide_bands() -> BandsCtx {
     let bands: BandsCtx = RwSignal::new(Vec::new());
     let reload = RwSignal::new(0u32);
     provide_context(bands);
     provide_context(CtxReloadBands(reload));
 
-    // первичная загрузка + перезагрузка по счётчику
+    // initial load + reload driven by the counter
     Effect::new(move |_| {
-        // читаем счётчик, чтобы эффект пере-запускался
+        // read the counter so the effect re-runs
         let _ = reload.get();
         let bands = bands;
         spawn_local(async move {

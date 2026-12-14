@@ -1,17 +1,19 @@
-//! Цикл детекции: захват кадра → IPC `pose_frame` → скелет + счётчик
-//! повторений + guided-калибровка + автосохранение драфт-подходов.
+//! Detection loop: frame capture → IPC `pose_frame` → skeleton + rep counter
+//! + guided calibration + auto-save of draft sets.
 //!
-//! Вынесен из `TrainerView` в хелпер: компонент только собирает сигналы и
-//! запускает задачу, а вся циклическая логика живёт здесь.
+//! Extracted from `TrainerView` into a helper: the component only wires up signals and
+//! spawns the task, while all the loop logic lives here.
 
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 use wasm_bindgen::prelude::*;
 use web_sys::{HtmlCanvasElement, HtmlVideoElement, MediaStream};
 
+use bandlog_core::filters::{DEFAULT_CONFIRM_FRAMES, Ema};
 use bandlog_core::model::{PoseConfigArgs, PoseConfigView, SaveSetDraftArgs, SetDraftView};
 use bandlog_core::rep_counter::{
-    CycleCounter, Phase, RepConfig, RepDetector, Side, active_side, thresholds_from_range,
+    CycleCounter, Phase, RepConfig, RepDetector, Side, active_side, clamp_calib_margin,
+    thresholds_from_range,
 };
 
 use super::camera::{
@@ -22,13 +24,22 @@ use super::catalog::{MIN_MOTION, exercise_def, joint_angle, joint_angles_both};
 use super::enums::Status;
 use crate::ipc;
 
-/// Сколько повторений просим для guided-калибровки.
+/// How many repetitions we ask for during guided calibration.
 pub const CALIB_REPS_NEEDED: u32 = 3;
 
-/// Через сколько миллисекунд без новых повторений подход автосохраняется (драфт).
+/// Minimum interval between two inferences, ms (~28 FPS at most).
+///
+/// The camera produces frames faster than the pipeline can process them (capture →
+/// encode → IPC → decode → inference → draw). Running every frame is pointless:
+/// a rep always lasts 500 ms+, and extra frames cost
+/// CPU and battery. Inference used to run on every frame, and the displayed FPS
+/// was the loop iteration rate, not the real detection rate.
+const MIN_INFER_INTERVAL_MS: f64 = 36.0;
+
+/// After how many ms without new reps a set is auto-saved (as a draft).
 const AUTO_SAVE_MS: f64 = 5000.0;
 
-/// Сигналы, которые читает и пишет цикл детекции.
+/// Signals read and written by the detection loop.
 pub struct LoopSignals {
     pub running: RwSignal<bool>,
     pub stream_sig: RwSignal<Option<JsValue>>,
@@ -43,6 +54,8 @@ pub struct LoopSignals {
     pub calib_countdown: RwSignal<u8>,
     pub down_thr: RwSignal<f32>,
     pub up_thr: RwSignal<f32>,
+    /// Per-exercise calibration margin (degrees), persisted in pose_config.
+    pub calib_margin: RwSignal<f32>,
     pub reset_seq: RwSignal<u32>,
     pub sets_saved: RwSignal<u32>,
     pub info: RwSignal<String>,
@@ -50,7 +63,7 @@ pub struct LoopSignals {
     pub flip_seq: RwSignal<u32>,
 }
 
-/// Запустить камеру и крутить цикл детекции, пока камера не остановлена.
+/// Start the camera and run the detection loop until it is stopped.
 #[allow(clippy::too_many_arguments)]
 pub async fn run_detection_loop(
     sig: LoopSignals,
@@ -74,6 +87,7 @@ pub async fn run_detection_loop(
         calib_countdown,
         down_thr,
         up_thr,
+        calib_margin,
         reset_seq,
         sets_saved,
         info,
@@ -81,7 +95,7 @@ pub async fn run_detection_loop(
         flip_seq,
     } = sig;
 
-    // 1. Камера (фронтальная или основная — по сигналу).
+    // 1. Camera (front or rear, per the signal).
     let stream = match open_camera(facing_front.get()).await {
         Ok(s) => s,
         Err(e) => {
@@ -92,7 +106,7 @@ pub async fn run_detection_loop(
         }
     };
 
-    // 2. Видео — сразу (превью независимо от детекции).
+    // 2. Video right away (preview is independent of detection).
     video.set_src_object(Some(&stream));
     if let Err(e) = video.play() {
         status.set(Status::Error);
@@ -101,7 +115,7 @@ pub async fn run_detection_loop(
         return;
     }
     stream_sig.set(Some(stream.unchecked_ref::<JsValue>().clone()));
-    running.set(true); // кнопка → «Закончить упражнение», остановка возможна уже сейчас
+    running.set(true); // the button becomes "Finish exercise" — stopping is possible from now on
 
     if !wait_video_ready(&video, running).await {
         task_alive.set(false);
@@ -109,11 +123,13 @@ pub async fn run_detection_loop(
     }
     status.set(Status::Running);
 
-    // 3. Цикл: захват кадра → IPC pose_frame → скелет + счётчик.
+    // 3. Loop: frame capture → IPC pose_frame → skeleton + counter.
     let mut detector = RepDetector::new(RepConfig {
         down_threshold: down_thr.get_untracked(),
         up_threshold: up_thr.get_untracked(),
         bottom_timeout_ms: 3_000,
+        // Single-frame detector jitter must not flip the phase (see filters).
+        confirm_frames: DEFAULT_CONFIRM_FRAMES,
     });
     let mut cycle = CycleCounter::new();
     let mut calib_min = f32::MAX;
@@ -121,29 +137,34 @@ pub async fn run_detection_loop(
     let mut was_calibrating = calibrating.get();
     let mut last_reset = reset_seq.get();
     let mut last_video_time = -1.0f64;
-    let mut last_angle: Option<f32> = None;
-    // Автосохранение подхода: последний счёт повторений и время его роста.
+    // Angle smoothing lives in `filters::Ema`; one instance for the joint angle
+    // of the exercise (calibration and non-paired counting share it).
+    let mut angle_ema = Ema::new_default();
+    // Set auto-save: the last rep count and the time it grew.
     let mut last_rep_count: u32 = 0;
     let mut last_rep_time = js_now();
-    // Парные упражнения: сглаженные углы сторон + активная сторона.
-    let mut prev_l_sm: Option<f32> = None;
-    let mut prev_r_sm: Option<f32> = None;
+    // Paired exercises: per-side smoothing + the active side.
+    let mut left_ema = Ema::new_default();
+    let mut right_ema = Ema::new_default();
     let mut last_side: Option<Side> = None;
     let def = exercise_def(&exercise_id);
-    let mut frames = 0u32;
+    // Inference count (not loop iterations) — that is what actually reflects
+    // detection speed. Plus the last inference time for the throttle.
+    let mut inferences = 0u32;
     let mut fps_ts = js_now();
+    let mut last_infer_ts = fps_ts;
     let mut err_count = 0u32;
     let mut last_flip = flip_seq.get();
 
     loop {
-        if !running.get() {
+        if !running.get_untracked() {
             break;
         }
         next_frame().await;
 
-        // Переключение камеры: пересобрать поток при смене facing.
-        if flip_seq.get() != last_flip {
-            last_flip = flip_seq.get();
+        // Camera switch: rebuild the stream when facing changes.
+        if flip_seq.get_untracked() != last_flip {
+            last_flip = flip_seq.get_untracked();
             if let Some(v) = stream_sig.get()
                 && let Ok(old) = v.dyn_into::<MediaStream>()
             {
@@ -169,15 +190,25 @@ pub async fn run_detection_loop(
             stream_sig.set(Some(new_stream.unchecked_ref::<JsValue>().clone()));
             wait_video_ready(&video, running).await;
             last_video_time = -1.0;
-            last_angle = None;
+            angle_ema.reset();
+            left_ema.reset();
+            right_ema.reset();
             continue;
         }
 
         let ct = video.current_time();
         if ct == last_video_time {
-            continue; // нового кадра нет
+            continue; // no new frame
         }
         last_video_time = ct;
+
+        // Throttle: capturing and encoding a frame costs more than the interval to
+        // the next inference, so we skip the frame instead of processing it.
+        let now = js_now();
+        if now - last_infer_ts < MIN_INFER_INTERVAL_MS {
+            continue;
+        }
+        last_infer_ts = now;
 
         let Some(b64) = capture_jpeg_b64(&video, &capture) else {
             continue;
@@ -189,15 +220,15 @@ pub async fn run_detection_loop(
                 err_count = 0;
                 if kps.is_empty() {
                     detector.reset();
-                    last_angle = None;
+                    angle_ema.reset();
                     if let Some(ctx) = ctx2d(&canvas) {
                         ctx.clear_rect(0.0, 0.0, canvas.width() as f64, canvas.height() as f64);
                     }
                 } else {
                     draw_skeleton(&canvas, &video, &kps);
 
-                    // Transition калибровки: при старте сбросить счётчик.
-                    let cal = calibrating.get();
+                    // Calibration transition: reset the counter when it starts.
+                    let cal = calibrating.get_untracked();
                     if cal != was_calibrating {
                         if cal {
                             cycle.reset();
@@ -208,20 +239,22 @@ pub async fn run_detection_loop(
                         was_calibrating = cal;
                     }
 
-                    if calibrating.get() {
-                        // Guided-калибровка: угол выбранной стороны, копим диапазон.
+                    if calibrating.get_untracked() {
+                        // Guided calibration: angle of the chosen side, accumulate the range.
                         if let Some(angle) = joint_angle(def, &kps) {
-                            let smooth = last_angle.map(|p| 0.5 * angle + 0.5 * p).unwrap_or(angle);
-                            last_angle = Some(smooth);
+                            let smooth = angle_ema.update(angle);
                             calib_min = calib_min.min(smooth);
                             calib_max = calib_max.max(smooth);
                             calib_range.set(Some((calib_min, calib_max)));
                             if cycle.update(smooth) {
                                 calib_reps.set(cycle.reps());
                                 if cycle.reps() >= CALIB_REPS_NEEDED {
-                                    let (down, up) = thresholds_from_range(calib_min, calib_max);
+                                    let margin = clamp_calib_margin(calib_margin.get_untracked());
+                                    let (down, up) =
+                                        thresholds_from_range(calib_min, calib_max, margin);
                                     down_thr.set(down);
                                     up_thr.set(up);
+                                    calib_margin.set(margin);
                                     let saved = ipc::call::<_, PoseConfigView>(
                                         "save_pose_config",
                                         &serde_json::json!({
@@ -229,6 +262,7 @@ pub async fn run_detection_loop(
                                                 exercise_id: exercise_id.clone(),
                                                 down_threshold: down,
                                                 up_threshold: up,
+                                                calib_margin: margin,
                                             }
                                         }),
                                     )
@@ -249,19 +283,23 @@ pub async fn run_detection_loop(
                                 }
                             }
                         }
-                    } else if calib_countdown.get() > 0 {
-                        // Отсчёт перед калибровкой: пользователь готовится, счёт не ведём.
+                    } else if calib_countdown.get_untracked() > 0 {
+                        // Countdown before calibration: the user is getting ready, no counting.
                     } else if def.pair {
-                        // Парное: активная сторона по движению, счёт копится.
+                        // Paired: the active side by motion, the count accumulates.
                         let (l_raw, r_raw) = joint_angles_both(def, &kps);
-                        let l_sm = l_raw.map(|a| prev_l_sm.map(|p| 0.5 * a + 0.5 * p).unwrap_or(a));
-                        let r_sm = r_raw.map(|a| prev_r_sm.map(|p| 0.5 * a + 0.5 * p).unwrap_or(a));
-                        let active = active_side(l_sm, r_sm, prev_l_sm, prev_r_sm, MIN_MOTION);
-                        prev_l_sm = l_sm;
-                        prev_r_sm = r_sm;
+                        // Previous smoothed values feed the motion comparison, so
+                        // read them before the filters advance.
+                        let prev_l = left_ema.value();
+                        let prev_r = right_ema.value();
+                        // A side with no keypoints stays None — the filter only
+                        // advances when there is data.
+                        let l_sm = l_raw.map(|a| left_ema.update(a));
+                        let r_sm = r_raw.map(|a| right_ema.update(a));
+                        let active = active_side(l_sm, r_sm, prev_l, prev_r, MIN_MOTION);
                         if let Some(side) = active {
                             if Some(side) != last_side {
-                                detector.reset(); // новая рука: сброс фазы, счёт копится
+                                detector.reset(); // other arm: reset the phase, the count keeps accumulating
                                 last_side = Some(side);
                             }
                             let angle = if side == Side::Left {
@@ -269,27 +307,30 @@ pub async fn run_detection_loop(
                             } else {
                                 r_sm.unwrap_or(0.0)
                             };
-                            let rs = reset_seq.get();
+                            // Per-frame signal reads are untracked only: no subscription is
+                            // needed here (the loop polls them anyway),
+                            // and get() pays for the reactive machinery on every frame.
+                            let rs = reset_seq.get_untracked();
                             if rs != last_reset {
                                 detector.restart();
                                 last_reset = rs;
                             }
-                            detector.set_thresholds(down_thr.get(), up_thr.get());
+                            detector
+                                .set_thresholds(down_thr.get_untracked(), up_thr.get_untracked());
                             let now = js_now();
                             detector.update(angle, now as u64);
                             reps.set(detector.reps());
                             phase.set(detector.phase());
                         }
                     } else if let Some(angle) = joint_angle(def, &kps) {
-                        // Непарное: угол выбранной стороны.
-                        let smooth = last_angle.map(|p| 0.5 * angle + 0.5 * p).unwrap_or(angle);
-                        last_angle = Some(smooth);
-                        let rs = reset_seq.get();
+                        // Non-paired: angle of the chosen side.
+                        let smooth = angle_ema.update(angle);
+                        let rs = reset_seq.get_untracked();
                         if rs != last_reset {
                             detector.restart();
                             last_reset = rs;
                         }
-                        detector.set_thresholds(down_thr.get(), up_thr.get());
+                        detector.set_thresholds(down_thr.get_untracked(), up_thr.get_untracked());
                         let now = js_now();
                         detector.update(smooth, now as u64);
                         reps.set(detector.reps());
@@ -300,7 +341,7 @@ pub async fn run_detection_loop(
             Err(e) => {
                 err_count += 1;
                 web_sys::console::error_1(&JsValue::from_str(&format!("pose_frame: {e}")));
-                // терпим короткими сбоями, но падаем при устойчивой ошибке
+                // short failures are tolerated, but we give up on a persistent error
                 if err_count >= 20 {
                     status.set(Status::Error);
                     error_msg.set(e);
@@ -309,9 +350,9 @@ pub async fn run_detection_loop(
             }
         }
 
-        // Автосохранение подхода: 5 секунд без новых повторений →
-        // драфт-подход в БД и старт нового сета (счёт обнуляется).
-        if !calibrating.get() && calib_countdown.get() == 0 {
+        // Set auto-save: 5 seconds without new reps →
+        // a draft set in the DB and a new set starts (the count resets).
+        if !calibrating.get_untracked() && calib_countdown.get_untracked() == 0 {
             let cur = detector.reps();
             let t = js_now();
             if cur > last_rep_count {
@@ -343,16 +384,16 @@ pub async fn run_detection_loop(
             }
         }
 
-        frames += 1;
+        inferences += 1;
         let now = js_now();
         if now - fps_ts >= 1000.0 {
-            fps.set(frames);
-            frames = 0;
+            fps.set(inferences);
+            inferences = 0;
             fps_ts = now;
         }
     }
 
-    // Не перезаписывать ошибку: пользователь должен её увидеть.
+    // Do not overwrite the error: the user must see it.
     if status.get() != Status::Error {
         status.set(Status::Idle);
     }

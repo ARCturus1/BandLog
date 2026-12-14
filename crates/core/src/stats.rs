@@ -1,11 +1,11 @@
-//! Простая статистика: e1RM, тоннаж.
+//! Simple statistics: e1RM, tonnage.
 
-/// Epley e1RM: вес × (1 + повторения / 30).
+/// Epley e1RM: weight × (1 + reps / 30).
 pub fn e1rm(weight_kg: f64, reps: u16) -> f64 {
     weight_kg * (1.0 + reps as f64 / 30.0)
 }
 
-/// Тоннаж подхода: нагрузка (кг) × повторения.
+/// Set tonnage: load (kg) × reps.
 pub fn volume_kg(load_kg: f64, reps: u16) -> f64 {
     load_kg * reps as f64
 }

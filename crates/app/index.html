@@ -4,17 +4,23 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
     <title>BandLog</title>
+    <!--
+      data-wasm-opt sets the wasm-opt level for --release. In trunk 0.22 the level
+      comes from here: the [build.opt] section in Trunk.toml is not read, so without
+      this attribute trunk ran wasm-opt with the default -O (speed) instead of -Oz (size).
+    -->
     <link
       data-trunk
       rel="rust"
       data-bin="bandlog-app"
+      data-wasm-opt="z"
       data-wasm-opt-params="--enable-bulk-memory --enable-nontrapping-float-to-int --enable-sign-ext --enable-reference-types --enable-mutable-globals"
     />
-    <link data-trunk rel="css" href="src/style.css" />
+    <link data-trunk rel="scss" href="src/style.scss" />
   </head>
   <body>
     <script>
-      // JS-мост WASM ↔ Tauri: тонкий shim поверх global Tauri API.
+      // WASM <-> Tauri bridge: thin shim over the global Tauri API.
       window.__ipc__ = {
         invoke: (cmd, args) => {
           if (!window.__TAURI__ || !window.__TAURI__.core) {

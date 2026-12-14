@@ -1,0 +1,110 @@
+// Reusable styling patterns.
+//
+// CSS has no native mixins, so duplicated declaration groups
+// (panel + border + radius, tap target, flex layout, tabular digits)
+// are collected here and pulled into style.scss via @use.
+//
+// Rule: a mixin injects EXACTLY the declarations its caller needs.
+// Defaults where there is variation, and `@if` where an extra
+// declaration would break the layout (for example a `gap`
+// or a `border` the original panel did not have).
+
+/// Panel/card: background, border, radius.
+///
+/// $border: false — for plaques without a border (`.stat`, `.badge-dim`);
+/// otherwise the mixin would add a border the original markup lacks.
+@mixin panel($bg: var(--card-2), $radius: var(--radius-sm), $border: true) {
+  background: $bg;
+  @if $border {
+    border: 1px solid var(--border);
+  }
+  // $radius: null — inject no radius at all: `.badge-dim` gets its radius
+  // from `.badge` (999px), and its own value would break the plaque shape.
+  @if $radius {
+    border-radius: $radius;
+  }
+}
+
+/// Interactive control on a panel (button, chip, input).
+/// Differs from panel by an explicit text color — controls set it,
+/// while panels inherit it from body.
+@mixin control($bg: var(--card-2), $radius: var(--radius-sm), $border: true) {
+  @include panel($bg, $radius, $border);
+  color: var(--text);
+}
+
+/// Minimum tap target for touch devices (real buttons and chips).
+///
+/// Only cursor + height: do not add display/flex here — buttons and chips
+/// are inline in the markup, and a forced flex would change their layout.
+@mixin tap($size: var(--tap)) {
+  cursor: pointer;
+  min-height: $size;
+}
+
+/// Tap-target size only, WITHOUT cursor.
+///
+/// Needed where the cursor is already its default and a forced pointer
+/// would override it: text fields (I-beam there), `<select>`,
+/// a `<label>` in front of a checkbox, and the bottom-nav links.
+@mixin tap-size($size: var(--tap)) {
+  min-height: $size;
+}
+
+/// Flex row centered on the cross axis.
+@mixin flex-row($gap: var(--space-2), $align: center) {
+  display: flex;
+  align-items: $align;
+  @if $gap {
+    gap: $gap;
+  }
+}
+
+/// Flex column. $gap: null — no gap (`.shell`).
+@mixin flex-col($gap: var(--space-2)) {
+  display: flex;
+  flex-direction: column;
+  @if $gap {
+    gap: $gap;
+  }
+}
+
+/// Tabular digits: so numbers do not shift when the value changes.
+@mixin tabular {
+  font-variant-numeric: tabular-nums;
+}
+
+/// Large metric (tonnage, e1RM, rep counter).
+@mixin metric($size, $tabular: true) {
+  font-size: $size;
+  font-weight: 700;
+  @if $tabular {
+    @include tabular;
+  }
+}
+
+/// Pill badge: fully rounded, no line wrap.
+@mixin pill($pad-x: var(--space-3), $pad-y: var(--space-1)) {
+  border-radius: var(--radius-pill);
+  padding: $pad-y $pad-x;
+  white-space: nowrap;
+}
+
+/// Thin separator line. $side: top | bottom.
+///
+/// $color — separators are not always the same color: `.set-block`
+/// uses var(--card-2), not var(--border).
+@mixin hairline($side: bottom, $color: var(--border)) {
+  border-#{$side}: 1px solid $color;
+}
+
+/// Plaque over the video: translucent background + blur.
+///
+/// pointer-events is deliberately NOT set: this plaque is used by
+/// both the non-clickable stats overlay (.cam-stats) and the
+/// camera toggle button (.cam-flip), which must be clickable.
+@mixin over-camera($bg, $color: rgba(255, 255, 255, 0.92)) {
+  background: $bg;
+  color: $color;
+  backdrop-filter: blur(2px);
+}

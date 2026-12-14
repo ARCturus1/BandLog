@@ -1,9 +1,9 @@
-//! Поля подхода: вес + RIR + резинка + растяжение + живое превью нагрузки.
+//! Set fields: weight + RIR + band + stretch + live load preview.
 //!
-//! Переиспользуется редактором на «Сегодня» (SetEditor) и экраном «Тренер»
-//! (камера). Повторения здесь НЕ вводятся — они приходят извне: в трене их
-//! считает поза. Расчёт превью — локальный `compute()` из core (тот же код,
-//! что и на бэкенде), поэтому цифра в превью = цифра в БД.
+//! Reused by the "Today" editor (SetEditor) and the "Trainer" screen
+//! (camera). Reps are NOT entered here — they come from outside: the trainer
+//! computes them from pose. The preview calculation is a local `compute()` from core
+//! (the same code as the backend), so the preview number equals the DB number.
 
 use bandlog_core::domain::load::{BandSel, Inventory, LoadInput, compute};
 use bandlog_core::model::BandView;
@@ -13,8 +13,8 @@ use crate::state::BandsCtx;
 
 const STRETCH_PRESETS: [f64; 4] = [30.0, 50.0, 70.0, 90.0];
 
-/// Поля нагрузки подхода. Владелец (родитель) создаёт сигналы и читает их
-/// при сохранении; компонент только редактирует и показывает превью.
+/// Load fields of a set. The owner (parent) creates the signals and reads them
+/// on save; the component only edits and shows the preview.
 #[component]
 pub fn SetFields(
     weight: RwSignal<f64>,
@@ -25,7 +25,7 @@ pub fn SetFields(
 ) -> impl IntoView {
     let bands_ctx: BandsCtx = use_context().expect("BandsCtx");
 
-    // Живой расчёт: чистый домен, ноль IPC на движение ползунка.
+    // Live computation: pure domain, zero IPC on slider movement.
     let preview = Memo::new(move |_| -> String {
         let w = weight.get();
         if !use_band.get() || picked.get().is_empty() {
@@ -90,7 +90,7 @@ pub fn SetFields(
     };
 
     view! {
-        // ВЕС
+        // WEIGHT
         <label class="field">
             <span class="muted">"Вес, кг"</span>
             <input
@@ -122,7 +122,7 @@ pub fn SetFields(
                 .collect_view()}
         </div>
 
-        // РЕЗИНКА
+        // BAND
         <label class="check">
             <input
                 type="checkbox"
@@ -184,7 +184,7 @@ pub fn SetFields(
             </div>
         </Show>
 
-        // ПРЕВЬЮ НАГРУЗКИ
+        // LOAD PREVIEW
         <div class="preview">
             {move || preview.get()}
             <span class="muted">" расчётно"</span>

@@ -1,4 +1,4 @@
-//! Подкомпоненты экрана «Тренер».
+//! Sub-components of the "Trainer" screen.
 
 pub mod review;
 

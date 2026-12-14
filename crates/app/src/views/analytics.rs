@@ -1,4 +1,4 @@
-//! Аналитика v1: тоннаж, недельный баланс интенсивностей, лучшие e1RM.
+//! Analytics v1: tonnage, weekly intensity balance, best e1RM.
 
 use bandlog_core::model::DashboardView;
 use leptos::prelude::*;

@@ -1,4 +1,4 @@
-//! Расчёт нагрузки: веса + резинки → рабочая точка в кг.
+//! Load computation: weights + bands → the working point in kg.
 
 use std::collections::HashMap;
 
@@ -7,43 +7,43 @@ use serde::{Deserialize, Serialize};
 use super::band::BandSpec;
 use crate::error::Error;
 
-/// Выбор резинки в подходе: какая и с каким растяжением.
+/// Band selection in a set: which one and at what stretch.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BandSel {
     pub band_id: String,
-    /// проценты растяжения в пиковой точке (0..=120)
+    /// percent stretch at the peak point (0..=120)
     pub stretch_pct: f64,
 }
 
-/// Вход расчёта нагрузки одного подхода.
+/// Input for computing the load of one set.
 #[derive(Clone, Debug)]
 pub struct LoadInput {
-    /// Постоянная нагрузка (вес), кг. None — чистые резинки.
+    /// Constant load (weight), kg. None — bands only.
     pub weight_kg: Option<f64>,
-    /// Резинки (могут повторяться — несколько одинаковых).
+    /// Bands (may repeat — several identical ones).
     pub bands: Vec<BandSel>,
-    /// Растяжение в нижней точке амплитуды, % (обычно 0).
+    /// Stretch at the bottom of the range of motion, % (usually 0).
     pub stretch_at_bottom_pct: f64,
 }
 
-/// Результат расчёта.
+/// Computation result.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LoadResult {
-    /// Только резинки, пиковая точка, кг
+    /// Bands only, peak point, kg
     pub working_load_kg: f64,
-    /// Вес + резинки в пике, кг
+    /// Weight + bands at the peak, kg
     pub peak_load_kg: f64,
-    /// Вес + резинки в нижней точке, кг
+    /// Weight + bands at the bottom point, kg
     pub bottom_load_kg: f64,
-    /// Сумма паспортов «от», кг
+    /// Sum of the passport "from" values, kg
     pub band_total_min_kg: f64,
-    /// Сумма паспортов «до», кг
+    /// Sum of the passport "to" values, kg
     pub band_total_max_kg: f64,
 }
 
-/// Инвентарь резинок, доступный при расчёте.
+/// Band inventory available for computation.
 #[derive(Clone, Debug, Default)]
 pub struct Inventory {
     bands: HashMap<String, BandSpec>,
@@ -69,7 +69,7 @@ impl Inventory {
     }
 }
 
-/// Расчёт нагрузки. Ошибка, если резинка не найдена в инвентаре.
+/// Load computation. Errors if a band is not found in the inventory.
 pub fn compute(input: &LoadInput, inventory: &Inventory) -> Result<LoadResult, Error> {
     let w = input.weight_kg.unwrap_or(0.0).max(0.0);
 
@@ -186,7 +186,7 @@ mod tests {
 
     #[test]
     fn hybrid_peak_and_bottom() {
-        // штанга 70 + L4 (12–28): пик 12 + 16*0.7 = 23.2 => 93.2; низ 12 + 16*0.2 = 15.2 => 85.2
+        // barbell 70 + L4 (12–28): peak 12 + 16*0.7 = 23.2 => 93.2; bottom 12 + 16*0.2 = 15.2 => 85.2
         let r = compute(
             &LoadInput {
                 weight_kg: Some(70.0),
@@ -200,7 +200,7 @@ mod tests {
         )
         .unwrap();
         assert!((r.peak_load_kg - 93.2).abs() < 1e-9);
-        // низ: 12 + (28-12)*0.2 = 15.2
+        // bottom: 12 + (28-12)*0.2 = 15.2
         assert!((r.bottom_load_kg - (70.0 + 15.2)).abs() < 1e-9);
     }
 

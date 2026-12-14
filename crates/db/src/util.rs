@@ -1,13 +1,29 @@
-//! Вспомогательные функции репозиториев.
+//! Helper functions for the repositories.
 
 use bandlog_core::model::{BandView, SetView};
 use rusqlite::{Connection, Result as SqlResult, Row};
 
 use crate::Result;
 
-/// Инвентарь из всех резинок (включая архивные — история может ссылаться).
-pub fn build_inventory(conn: &Connection) -> Result<bandlog_core::domain::load::Inventory> {
-    let views = crate::repo::bands::list_bands(conn, true)?;
+/// Inventory built only from the bands mentioned in the set.
+///
+/// Computing one set used to load the whole inventory with a table scan and
+/// a json calibration aggregate per band, although only 1-3 rows are needed.
+/// A missing id does not end up in the inventory, so `compute` still
+/// returns `BandNotFound` — the error semantics do not change.
+pub fn build_inventory_for(
+    conn: &Connection,
+    bands: &[bandlog_core::domain::load::BandSel],
+) -> Result<bandlog_core::domain::load::Inventory> {
+    // Unique ids, order does not matter (HashMap inside Inventory).
+    let mut ids: Vec<String> = Vec::new();
+    for sel in bands {
+        if !ids.contains(&sel.band_id) {
+            ids.push(sel.band_id.clone());
+        }
+    }
+    let refs: Vec<&str> = ids.iter().map(String::as_str).collect();
+    let views = crate::repo::bands::bands_by_ids(conn, &refs)?;
     Ok(bandlog_core::domain::load::Inventory::new(
         views.iter().map(BandView::to_spec).collect(),
     ))
@@ -25,7 +41,7 @@ pub fn row_opt_str(row: &Row, idx: usize) -> SqlResult<Option<String>> {
     row.get::<_, Option<String>>(idx)
 }
 
-/// SetView из строки set_entry (с joined exercise.name),cols:
+/// SetView from a set_entry row (with the joined exercise.name), cols:
 /// id, workout_id, exercise_id, exercise_name, idx, weight_kg,
 /// bands_json, stretch_at_bottom_pct, reps, rir, tempo_ecc, rest_sec,
 /// working_load_kg, peak_load_kg, bottom_load_kg, note
@@ -57,7 +73,7 @@ pub const SET_COLUMNS: &str = "set_entry.id, set_entry.workout_id, set_entry.exe
      set_entry.rest_sec, set_entry.working_load_kg, set_entry.peak_load_kg, \
      set_entry.bottom_load_kg, set_entry.note";
 
-/// SELECT set_entry ... JOIN exercise, по workout_id, отсортировано.
+/// SELECT set_entry ... JOIN exercise, by workout_id, sorted.
 pub fn sets_for_workout(conn: &Connection, workout_id: &str) -> Result<Vec<SetView>> {
     let sql = format!(
         "SELECT {SET_COLUMNS} FROM set_entry \

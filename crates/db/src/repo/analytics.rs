@@ -1,4 +1,4 @@
-//! Агрегаты для дашборда и прогрессии упражнений.
+//! Aggregates for the dashboard and the exercise progression.
 
 use bandlog_core::model::{DashboardView, ExerciseBest, HistoryPoint, WeeklyBalance};
 use rusqlite::Connection;
@@ -7,31 +7,31 @@ use crate::Result;
 use crate::repo::workouts::intensity_to_str;
 use bandlog_core::domain::intensity::Intensity;
 
-/// Дашборд за последние `range_days` дней.
+/// Dashboard for the last `range_days` days.
 ///
-/// Даты сравниваются через `datetime(...)`: SQLite приводит строки с offset
-/// к UTC, поэтому локальный `started_at` (+03:00 и т.п.) не соврёт на границах.
+/// Dates are compared via `datetime(...)`: SQLite converts offset strings
+/// to UTC, so a local `started_at` (+03:00 etc.) does not drift at the boundaries.
 pub fn dashboard(conn: &Connection, range_days: i64) -> Result<DashboardView> {
     let since = format!("-{range_days} days");
 
+    // Scalar aggregates in one pass: this used to be four independent
+    // subqueries (COUNT(workout), COUNT(set_entry), SUM, AVG), each with its own
+    // scan of workout/set_entry.
+    //
+    // workouts_count still counts every workout, while tonnage and avg_rir
+    // are counted only via set_entry (see finished_at in review item C1).
     let (workouts_count, sets_count, total_volume_kg, avg_rir): (i64, i64, f64, Option<f64>) = conn
         .query_row(
             "SELECT \
            (SELECT COUNT(*) FROM workout WHERE datetime(started_at) >= datetime('now', ?1)), \
-           (SELECT COUNT(*) FROM set_entry s \
-              JOIN workout w ON w.id = s.workout_id \
-              WHERE datetime(w.started_at) >= datetime('now', ?1)), \
-           (SELECT COALESCE(SUM(s.peak_load_kg * s.reps), 0) FROM set_entry s \
-              JOIN workout w ON w.id = s.workout_id \
-              WHERE datetime(w.started_at) >= datetime('now', ?1)), \
-           (SELECT AVG(s.rir) FROM set_entry s \
-              JOIN workout w ON w.id = s.workout_id \
-              WHERE datetime(w.started_at) >= datetime('now', ?1))",
+           COUNT(s.id), COALESCE(SUM(s.peak_load_kg * s.reps), 0), AVG(s.rir) \
+           FROM set_entry s JOIN workout w ON w.id = s.workout_id \
+           WHERE datetime(w.started_at) >= datetime('now', ?1)",
             [&since],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         )?;
 
-    // Лучшие e1RM по упражнениям за период
+    // Best e1RM per exercise over the period
     let mut stmt = conn.prepare(
         "SELECT s.exercise_id, e.name, MAX(s.peak_load_kg * (1.0 + s.reps / 30.0)) \
          FROM set_entry s JOIN exercise e ON e.id = s.exercise_id \
@@ -49,8 +49,8 @@ pub fn dashboard(conn: &Connection, range_days: i64) -> Result<DashboardView> {
         })?
         .collect::<std::result::Result<Vec<_>, _>>()?;
 
-    // Недельный баланс интенсивностей. %G-W%V — ISO-неделя (год по ISO,
-    // неделя с понедельника), как обещает WeeklyBalance.week.
+    // Weekly intensity balance. %G-W%V is the ISO week (ISO year,
+    // week starting Monday), as promised by WeeklyBalance.week.
     let mut stmt = conn.prepare(
         "SELECT strftime('%G-W%V', started_at) AS week, \
          SUM(CASE WHEN intensity = 'heavy' THEN 1 ELSE 0 END), \
@@ -88,7 +88,7 @@ pub fn dashboard(conn: &Connection, range_days: i64) -> Result<DashboardView> {
     })
 }
 
-/// История подхода упражнения: пиковая нагрузка + растяжение, свежие сверху.
+/// Exercise set history: peak load + stretch, newest first.
 pub fn exercise_history(
     conn: &Connection,
     exercise_id: &str,
@@ -119,7 +119,7 @@ pub fn exercise_history(
     Ok(rows)
 }
 
-/// Сессии с заданной интенсивностью — для фильтра в истории.
+/// Sessions with the given intensity — for the history filter.
 pub fn workouts_by_intensity(conn: &Connection, intensity: Intensity) -> Result<Vec<String>> {
     let mut stmt =
         conn.prepare("SELECT id FROM workout WHERE intensity = ?1 ORDER BY started_at DESC")?;
@@ -131,9 +131,44 @@ pub fn workouts_by_intensity(conn: &Connection, intensity: Intensity) -> Result<
 
 #[cfg(test)]
 mod tests {
+
     use super::*;
     use crate::repo::workouts::*;
     use bandlog_core::model::*;
+
+    /// Dashboard aggregates come from one JOIN: a workout without sets still
+    /// counts toward workouts_count, but contributes no tonnage and no avg_rir.
+    #[test]
+    fn dashboard_separates_workout_count_from_set_aggregates() {
+        let db = crate::Database::open_in_memory().unwrap();
+        let w1 = start_workout(db.conn(), &StartWorkoutArgs::default()).unwrap();
+        for _ in 0..3 {
+            add_set(
+                db.conn(),
+                &SetDraft {
+                    workout_id: Some(w1.id.clone()),
+                    exercise_id: "ex-bench".into(),
+                    weight_kg: Some(100.0),
+                    bands: vec![],
+                    stretch_at_bottom_pct: 0.0,
+                    reps: 5,
+                    rir: Some(1),
+                    tempo_ecc: None,
+                    rest_sec: None,
+                    note: None,
+                },
+            )
+            .unwrap();
+        }
+        // second workout without sets
+        start_workout(db.conn(), &StartWorkoutArgs::default()).unwrap();
+
+        let d = dashboard(db.conn(), 30).unwrap();
+        assert_eq!(d.workouts_count, 2, "две тренировки, одна без подходов");
+        assert_eq!(d.sets_count, 3, "три подхода");
+        assert!((d.total_volume_kg - 1500.0).abs() < 1e-9);
+        assert_eq!(d.avg_rir, Some(1.0));
+    }
 
     #[test]
     fn dashboard_counts_volume_and_weekly() {
@@ -189,12 +224,12 @@ mod tests {
         assert!((d.e1rm_top[0].best_e1rm_kg - 116.667).abs() < 0.01);
     }
 
-    /// ISO-неделя (%G-W%V) + нормализация offset: SQLite сам приводит
-    /// строки с timezone к UTC перед strftime.
+    /// ISO week (%G-W%V) + offset normalization: SQLite converts
+    /// timezone strings to UTC before strftime.
     #[test]
     fn weekly_uses_iso_week_and_normalizes_offset() {
         let db = crate::Database::open_in_memory().unwrap();
-        // 2026-02-16 — понедельник ISO-недели 2026-W08
+        // 2026-02-16 is a Monday of ISO week 2026-W08
         db.conn()
             .execute(
                 "INSERT INTO workout (id, started_at, finished_at, intensity) \
@@ -202,7 +237,7 @@ mod tests {
                 [],
             )
             .unwrap();
-        // 2026-02-16T02:00+03:00 = 2026-02-15T23:00Z — воскресенье, неделя 2026-W07
+        // 2026-02-16T02:00+03:00 = 2026-02-15T23:00Z — a Sunday, week 2026-W07
         db.conn()
             .execute(
                 "INSERT INTO workout (id, started_at, finished_at, intensity) \
@@ -220,7 +255,7 @@ mod tests {
     #[test]
     fn exercise_history_returns_points() {
         let db = crate::Database::open_in_memory().unwrap();
-        // резинка b1 должна существовать — add_set считает нагрузку на сервере
+        // band b1 must exist — add_set computes the load server-side
         crate::repo::bands::save_band(
             db.conn(),
             &bandlog_core::model::BandDraft {

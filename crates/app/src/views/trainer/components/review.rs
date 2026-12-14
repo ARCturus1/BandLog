@@ -1,5 +1,5 @@
-//! Карточка «Итог упражнения»: список драфт-подходов и кнопка «Готово».
-//! Логика загрузки драфтов и финализации — в `crate::views::trainer::review`.
+//! "Exercise summary" card: the list of draft sets and the "Done" button.
+//! Draft loading and finalization logic lives in `crate::views::trainer::review`.
 
 use leptos::prelude::*;
 
@@ -7,7 +7,7 @@ use crate::components::set_fields::SetFields;
 use crate::views::trainer::catalog::exercise_def;
 use crate::views::trainer::review::SetEdit;
 
-/// Карточка «Итог упражнения»: подходы + кнопка «Готово».
+/// "Exercise summary" card: sets + the "Done" button.
 #[component]
 pub fn ReviewScreen(
     exercise: RwSignal<String>,
