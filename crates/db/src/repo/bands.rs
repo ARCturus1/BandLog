@@ -1,18 +1,37 @@
 //! Репозиторий резинок: CRUD + калибровка.
 
 use bandlog_core::model::{BandDraft, BandView, CalibrationArgs};
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension, Row};
 
 use crate::{Result, new_id};
 
+/// Строка `band` -> `BandView` (колонки в порядке SELECT ниже).
+fn row_to_band_view(row: &Row) -> rusqlite::Result<BandView> {
+    let calibration_json: String = row.get(9)?;
+    Ok(BandView {
+        id: row.get(0)?,
+        name: row.get(1)?,
+        color: row.get(2)?,
+        length_mm: row.get(3)?,
+        min_kg: row.get(4)?,
+        max_kg: row.get(5)?,
+        max_stretch: row.get(6)?,
+        archived: row.get::<_, i64>(7)? != 0,
+        notes: row.get(8)?,
+        calibration: serde_json::from_str(&calibration_json).unwrap_or_default(),
+    })
+}
+
+/// Колонки `band` + агрегированные точки калибровки.
+const BAND_COLUMNS: &str = "b.id, b.name, b.color, b.length_mm, b.min_kg, b.max_kg, \
+     b.max_stretch, b.archived, b.notes, \
+     (SELECT json_group_array(json_object( \
+         'stretchPct', c.stretch_pct, 'tensionKg', c.tension_kg)) \
+      FROM band_calibration c WHERE c.band_id = b.id)";
+
 pub fn list_bands(conn: &Connection, include_archived: bool) -> Result<Vec<BandView>> {
     let sql = format!(
-        "SELECT b.id, b.name, b.color, b.length_mm, b.min_kg, b.max_kg, b.max_stretch, \
-         b.archived, b.notes, \
-         (SELECT json_group_array(json_object( \
-             'stretchPct', c.stretch_pct, 'tensionKg', c.tension_kg)) \
-          FROM band_calibration c WHERE c.band_id = b.id) \
-         FROM band b {} ORDER BY b.min_kg, b.name",
+        "SELECT {BAND_COLUMNS} FROM band b {} ORDER BY b.min_kg, b.name",
         if include_archived {
             ""
         } else {
@@ -21,21 +40,34 @@ pub fn list_bands(conn: &Connection, include_archived: bool) -> Result<Vec<BandV
     );
     let mut stmt = conn.prepare(&sql)?;
     let rows = stmt
-        .query_map([], |row| {
-            let calibration_json: String = row.get(9)?;
-            Ok(BandView {
-                id: row.get(0)?,
-                name: row.get(1)?,
-                color: row.get(2)?,
-                length_mm: row.get(3)?,
-                min_kg: row.get(4)?,
-                max_kg: row.get(5)?,
-                max_stretch: row.get(6)?,
-                archived: row.get::<_, i64>(7)? != 0,
-                notes: row.get(8)?,
-                calibration: serde_json::from_str(&calibration_json).unwrap_or_default(),
-            })
-        })?
+        .query_map([], row_to_band_view)?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
+/// Одна резинка по id — без скана и сортировки всего инвентаря.
+pub fn band_detail(conn: &Connection, band_id: &str) -> Result<Option<BandView>> {
+    let sql = format!("SELECT {BAND_COLUMNS} FROM band b WHERE b.id = ?1");
+    Ok(conn
+        .query_row(&sql, [band_id], row_to_band_view)
+        .optional()?)
+}
+
+/// Резинки по списку id (включая архивные) — только то, что реально нужно
+/// расчёту конкретного подхода, вместо всех резинок сразу.
+/// Пустой список даёт пустые строки: `IN ()` в SQLite невалиден.
+pub fn bands_by_ids(conn: &Connection, ids: &[&str]) -> Result<Vec<BandView>> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let placeholders: Vec<String> = (0..ids.len()).map(|i| format!("?{}", i + 1)).collect();
+    let sql = format!(
+        "SELECT {BAND_COLUMNS} FROM band b WHERE b.id IN ({})",
+        placeholders.join(",")
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt
+        .query_map(rusqlite::params_from_iter(ids), row_to_band_view)?
         .collect::<std::result::Result<Vec<_>, _>>()?;
     Ok(rows)
 }
@@ -64,13 +96,13 @@ pub fn save_band(conn: &Connection, draft: &BandDraft) -> Result<BandView> {
             &draft.notes,
         ),
     )?;
-    Ok(list_bands(conn, true)?
-        .into_iter()
-        .find(|b| b.id == id)
-        .ok_or(bandlog_core::Error::Invalid(format!(
+    // Раньше здесь был полный скан list_bands с json-агрегацией калибровки на
+    // каждой строке, чтобы найти ровно одну сохранённую запись.
+    band_detail(conn, &id)?.ok_or_else(|| {
+        crate::DbError::from(bandlog_core::Error::Invalid(format!(
             "band {id} пропала после save"
-        )))?
-        .clone())
+        )))
+    })
 }
 
 pub fn archive_band(conn: &Connection, band_id: &str, archived: bool) -> Result<()> {

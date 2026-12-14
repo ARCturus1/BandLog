@@ -14,19 +14,20 @@ use bandlog_core::domain::intensity::Intensity;
 pub fn dashboard(conn: &Connection, range_days: i64) -> Result<DashboardView> {
     let since = format!("-{range_days} days");
 
+    // Скалярные агрегаты одним проходом: раньше их было четыре независимых
+    // подзапроса (COUNT(workout), COUNT(set_entry), SUM, AVG), каждый со своим
+    // сканом workout/set_entry.
+    //
+    // COUNT(*) FILTER (WHERE ...) сохраняет прежнюю семантику незавершённых
+    // тренировок (см. замечание про finished_at в C1 ревью): workouts_count
+    // считает все тренировки, а тоннаж и avg_rir — только через set_entry.
     let (workouts_count, sets_count, total_volume_kg, avg_rir): (i64, i64, f64, Option<f64>) = conn
         .query_row(
             "SELECT \
            (SELECT COUNT(*) FROM workout WHERE datetime(started_at) >= datetime('now', ?1)), \
-           (SELECT COUNT(*) FROM set_entry s \
-              JOIN workout w ON w.id = s.workout_id \
-              WHERE datetime(w.started_at) >= datetime('now', ?1)), \
-           (SELECT COALESCE(SUM(s.peak_load_kg * s.reps), 0) FROM set_entry s \
-              JOIN workout w ON w.id = s.workout_id \
-              WHERE datetime(w.started_at) >= datetime('now', ?1)), \
-           (SELECT AVG(s.rir) FROM set_entry s \
-              JOIN workout w ON w.id = s.workout_id \
-              WHERE datetime(w.started_at) >= datetime('now', ?1))",
+           COUNT(s.id), COALESCE(SUM(s.peak_load_kg * s.reps), 0), AVG(s.rir) \
+           FROM set_entry s JOIN workout w ON w.id = s.workout_id \
+           WHERE datetime(w.started_at) >= datetime('now', ?1)",
             [&since],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         )?;
@@ -131,9 +132,44 @@ pub fn workouts_by_intensity(conn: &Connection, intensity: Intensity) -> Result<
 
 #[cfg(test)]
 mod tests {
+
     use super::*;
     use crate::repo::workouts::*;
     use bandlog_core::model::*;
+
+    /// Агрегаты дашборда идут одним JOIN: тренировка без подходов всё равно
+    /// попадает в workouts_count, но не даёт тоннажа и не участвует в avg_rir.
+    #[test]
+    fn dashboard_separates_workout_count_from_set_aggregates() {
+        let db = crate::Database::open_in_memory().unwrap();
+        let w1 = start_workout(db.conn(), &StartWorkoutArgs::default()).unwrap();
+        for _ in 0..3 {
+            add_set(
+                db.conn(),
+                &SetDraft {
+                    workout_id: Some(w1.id.clone()),
+                    exercise_id: "ex-bench".into(),
+                    weight_kg: Some(100.0),
+                    bands: vec![],
+                    stretch_at_bottom_pct: 0.0,
+                    reps: 5,
+                    rir: Some(1),
+                    tempo_ecc: None,
+                    rest_sec: None,
+                    note: None,
+                },
+            )
+            .unwrap();
+        }
+        // вторая тренировка без подходов
+        start_workout(db.conn(), &StartWorkoutArgs::default()).unwrap();
+
+        let d = dashboard(db.conn(), 30).unwrap();
+        assert_eq!(d.workouts_count, 2, "две тренировки, одна без подходов");
+        assert_eq!(d.sets_count, 3, "три подхода");
+        assert!((d.total_volume_kg - 1500.0).abs() < 1e-9);
+        assert_eq!(d.avg_rir, Some(1.0));
+    }
 
     #[test]
     fn dashboard_counts_volume_and_weekly() {

@@ -1,9 +1,22 @@
 //! Exercise repository: catalog + custom.
 
-use bandlog_core::model::{ExerciseDraft, ExerciseView};
-use rusqlite::Connection;
-
 use crate::{Result, new_id};
+use bandlog_core::model::{ExerciseDraft, ExerciseView};
+use rusqlite::{Connection, OptionalExtension, Row};
+
+/// Строка `exercise` -> `ExerciseView`. `equipment` хранится как serde-имя
+/// варианта, поэтому перечитывается через обёртку в JSON-строку.
+fn row_to_exercise_view(row: &Row) -> rusqlite::Result<ExerciseView> {
+    let equipment: String = row.get(3)?;
+    Ok(ExerciseView {
+        id: row.get(0)?,
+        name: row.get(1)?,
+        muscle_group: row.get(2)?,
+        equipment: serde_json::from_str(&format!("\"{equipment}\"")).unwrap_or_default(),
+        is_custom: row.get::<_, i64>(4)? != 0,
+        archived: row.get::<_, i64>(5)? != 0,
+    })
+}
 
 pub fn list_exercises(conn: &Connection, include_archived: bool) -> Result<Vec<ExerciseView>> {
     let sql = format!(
@@ -17,17 +30,7 @@ pub fn list_exercises(conn: &Connection, include_archived: bool) -> Result<Vec<E
     );
     let mut stmt = conn.prepare(&sql)?;
     let rows = stmt
-        .query_map([], |row| {
-            let equipment: String = row.get(3)?;
-            Ok(ExerciseView {
-                id: row.get(0)?,
-                name: row.get(1)?,
-                muscle_group: row.get(2)?,
-                equipment: serde_json::from_str(&format!("\"{equipment}\"")).unwrap_or_default(),
-                is_custom: row.get::<_, i64>(4)? != 0,
-                archived: row.get::<_, i64>(5)? != 0,
-            })
-        })?
+        .query_map([], row_to_exercise_view)?
         .collect::<std::result::Result<Vec<_>, _>>()?;
     Ok(rows)
 }
@@ -50,13 +53,25 @@ pub fn save_exercise(conn: &Connection, draft: &ExerciseDraft) -> Result<Exercis
            equipment = excluded.equipment",
         (&id, &draft.name, &draft.muscle_group, &equipment, is_custom),
     )?;
-    Ok(list_exercises(conn, true)?
-        .into_iter()
-        .find(|e| e.id == id)
-        .ok_or(bandlog_core::Error::Invalid(format!(
+    // Раньше здесь был полный скан list_exercises, чтобы найти ровно одну
+    // сохранённую запись.
+    exercise_detail(conn, &id)?.ok_or_else(|| {
+        crate::DbError::from(bandlog_core::Error::Invalid(format!(
             "exercise {id} пропало"
-        )))?
-        .clone())
+        )))
+    })
+}
+
+/// Одно упражнение по id — без скана и сортировки всего каталога.
+pub fn exercise_detail(conn: &Connection, exercise_id: &str) -> Result<Option<ExerciseView>> {
+    Ok(conn
+        .query_row(
+            "SELECT id, name, muscle_group, equipment, is_custom, archived \
+             FROM exercise WHERE id = ?1",
+            [exercise_id],
+            row_to_exercise_view,
+        )
+        .optional()?)
 }
 
 pub fn archive_exercise(conn: &Connection, exercise_id: &str, archived: bool) -> Result<()> {

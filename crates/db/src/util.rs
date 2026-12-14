@@ -5,9 +5,25 @@ use rusqlite::{Connection, Result as SqlResult, Row};
 
 use crate::Result;
 
-/// Инвентарь из всех резинок (включая архивные — история может ссылаться).
-pub fn build_inventory(conn: &Connection) -> Result<bandlog_core::domain::load::Inventory> {
-    let views = crate::repo::bands::list_bands(conn, true)?;
+/// Инвентарь только из тех резинок, что упомянуты в подходе.
+///
+/// Раньше расчёт одного сета поднимал весь инвентарь со сканом таблицы и
+/// json-агрегацией калибровки на каждой резинке, хотя нужны были 1-3 записи.
+/// Отсутствующий id не попадает в инвентарь, поэтому `compute` по-прежнему
+/// вернёт `BandNotFound` — семантика ошибки не меняется.
+pub fn build_inventory_for(
+    conn: &Connection,
+    bands: &[bandlog_core::domain::load::BandSel],
+) -> Result<bandlog_core::domain::load::Inventory> {
+    // Уникальные id, порядок не важен (HashMap внутри Inventory).
+    let mut ids: Vec<String> = Vec::new();
+    for sel in bands {
+        if !ids.contains(&sel.band_id) {
+            ids.push(sel.band_id.clone());
+        }
+    }
+    let refs: Vec<&str> = ids.iter().map(String::as_str).collect();
+    let views = crate::repo::bands::bands_by_ids(conn, &refs)?;
     Ok(bandlog_core::domain::load::Inventory::new(
         views.iter().map(BandView::to_spec).collect(),
     ))

@@ -33,7 +33,7 @@ impl Database {
     /// Открыть (или создать) БД и прогнать миграции.
     pub fn open(path: &Path) -> Result<Self> {
         let mut conn = Connection::open(path)?;
-        enable_fk(&conn)?;
+        configure_pragmas(&conn)?;
         migrate(&mut conn)?;
         Ok(Self { conn })
     }
@@ -41,7 +41,7 @@ impl Database {
     /// БД в памяти — для тестов.
     pub fn open_in_memory() -> Result<Self> {
         let mut conn = Connection::open_in_memory()?;
-        enable_fk(&conn)?;
+        configure_pragmas(&conn)?;
         migrate(&mut conn)?;
         Ok(Self { conn })
     }
@@ -53,8 +53,21 @@ impl Database {
 
 /// rusqlite по умолчанию выключает FK — без этого ON DELETE CASCADE
 /// в схеме не работает (сеты-сироты после discard_workout).
-fn enable_fk(conn: &Connection) -> Result<()> {
-    conn.execute_batch("PRAGMA foreign_keys = ON;")?;
+///
+/// Здесь же настройки, которые влияют на надёжность и пропускную способность
+/// записей (актуально для Android, где процесс убивается без предупреждения):
+/// - `journal_mode = WAL` — читатели не блокируют писателя. На БД в памяти
+///   SQLite вернёт `memory` и молча проигнорирует, что нам и нужно.
+/// - `synchronous = NORMAL` — при WAL это безопасно (данные не теряются при
+///   падении процесса, только при потере питания) и заметно быстрее записи.
+/// - `busy_timeout` — ждать блокировку вместо немедленного SQLITE_BUSY.
+fn configure_pragmas(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "PRAGMA foreign_keys = ON;\
+         PRAGMA journal_mode = WAL;\
+         PRAGMA synchronous = NORMAL;\
+         PRAGMA busy_timeout = 5000;",
+    )?;
     Ok(())
 }
 

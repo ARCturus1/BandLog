@@ -60,7 +60,9 @@ pub fn get_active_workout(conn: &Connection) -> Result<Option<WorkoutView>> {
 
 /// Расчёт нагрузки домена для сета (authoritative — серверный).
 fn compute_set(conn: &Connection, draft: &SetDraft) -> Result<SetComputed> {
-    let inventory = crate::util::build_inventory(conn)?;
+    // Только резинки этого подхода, а не весь инвентарь: неизвестный id
+    // не попадёт в инвентарь, так что compute вернёт BandNotFound.
+    let inventory = crate::util::build_inventory_for(conn, &draft.bands)?;
     let input = LoadInput {
         weight_kg: draft.weight_kg,
         bands: draft.bands.clone(),
@@ -287,17 +289,21 @@ pub fn set_detail(conn: &Connection, set_id: &str) -> Result<SetView> {
 pub fn list_workouts(conn: &Connection, filter: &WorkoutFilter) -> Result<Vec<WorkoutSummary>> {
     let limit = filter.limit.unwrap_or(50).min(500);
     let offset = filter.offset.unwrap_or(0);
+    // Агрегаты подходов одним LEFT JOIN + GROUP BY. Раньше это были три
+    // коррелированных подзапроса (COUNT / SUM / AVG по set_entry), то есть
+    // отдельный скан set_entry на каждую строку выдачи.
+    //
+    // COALESCE(SUM(...), 0) и AVG(s.rir) сохраняют прежнюю семантику: у
+    // тренировки без подходов тоннаж 0, а avg_rir — NULL.
     let mut sql = String::from(
         "SELECT w.id, w.started_at, w.finished_at, w.note, w.intensity, w.intensity_source, \
-         (SELECT COUNT(*) FROM set_entry s WHERE s.workout_id = w.id), \
-         (SELECT COALESCE(SUM(s.peak_load_kg * s.reps), 0) FROM set_entry s WHERE s.workout_id = w.id), \
-         (SELECT AVG(s.rir) FROM set_entry s WHERE s.workout_id = w.id) \
-         FROM workout w",
+         COUNT(s.id), COALESCE(SUM(s.peak_load_kg * s.reps), 0), AVG(s.rir) \
+         FROM workout w LEFT JOIN set_entry s ON s.workout_id = w.id",
     );
     if filter.intensity.is_some() {
         sql.push_str(" WHERE w.intensity = ?1");
     }
-    sql.push_str(" ORDER BY w.started_at DESC LIMIT ? OFFSET ?");
+    sql.push_str(" GROUP BY w.id ORDER BY w.started_at DESC LIMIT ? OFFSET ?");
 
     let intensity_str = filter.intensity.map(|i| intensity_to_str(i).to_string());
 
