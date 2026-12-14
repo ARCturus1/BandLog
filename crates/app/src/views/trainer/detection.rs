@@ -393,6 +393,28 @@ pub async fn run_detection_loop(
         }
     }
 
+    // Persist the set that was still in progress: reps counted since the last
+    // auto-save would otherwise be lost when the session ends (the user can
+    // press "Закончить упражнение" right after the last rep, before the
+    // 5-second auto-save fires).
+    let pending = detector.reps();
+    if pending > 0 && !calibrating.get_untracked() && calib_countdown.get_untracked() == 0 {
+        let ex = exercise_id.clone();
+        if let Err(e) = ipc::call::<_, SetDraftView>(
+            "save_set_draft",
+            &serde_json::json!({
+                "args": SaveSetDraftArgs {
+                    exercise_id: ex,
+                    reps: pending as u16,
+                },
+            }),
+        )
+        .await
+        {
+            web_sys::console::error_1(&format!("save_set_draft (final): {e}").into());
+        }
+    }
+
     // Do not overwrite the error: the user must see it.
     if status.get() != Status::Error {
         status.set(Status::Idle);

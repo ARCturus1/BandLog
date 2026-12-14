@@ -24,9 +24,9 @@ use bandlog_core::rep_counter::{
     thresholds_from_range,
 };
 
-use camera::{ctx2d, el_by_id, sleep_ms, stop_camera};
+use camera::{ctx2d, el_by_id, run_countdown, sleep_ms, stop_camera};
 use catalog::{EXERCISES, ExerciseDef, exercise_def};
-use components::ReviewScreen;
+use components::{CalibIndicator, CamCountdown, ReviewScreen, StartModal};
 use detection::{CALIB_REPS_NEEDED, LoopSignals, run_detection_loop};
 use enums::Status;
 use review::{SetEdit, load_drafts};
@@ -55,8 +55,11 @@ pub fn TrainerView() -> impl IntoView {
     let calibrating = RwSignal::new(false);
     let calib_reps = RwSignal::new(0u32);
     let calib_range = RwSignal::new(Option::<(f32, f32)>::None);
-    // Countdown before calibration: 5…1 seconds of "get ready", then the rep-based collection.
+    // Countdown before calibration/start: 5…1 seconds of "get ready", shown as a
+    // large translucent overlay over the camera; counting is paused while it ticks.
     let calib_countdown = RwSignal::new(0u8);
+    // Confirmation modal before the session: recording starts 5 seconds after «ОК».
+    let confirm_start = RwSignal::new(false);
     // The running task (camera+loop) and the stream.
     let task_alive = RwSignal::new(false);
     let stream_sig: RwSignal<Option<JsValue>> = RwSignal::new(None);
@@ -206,17 +209,8 @@ pub fn TrainerView() -> impl IntoView {
             calib_countdown.set(5);
             info.set("Приготовьтесь…".into());
             spawn_local(async move {
-                for i in (1..=5u8).rev() {
-                    if !running.get() {
-                        calib_countdown.set(0);
-                        info.set(String::new());
-                        return;
-                    }
-                    calib_countdown.set(i);
-                    sleep_ms(1000).await;
-                }
-                calib_countdown.set(0);
-                if running.get() {
+                // Once the countdown ends, switch on the calibration collection.
+                if run_countdown(running, status, calib_countdown).await && running.get() {
                     calibrating.set(true);
                     info.set(format!(
                         "Сделайте {} медленных повторений…",
@@ -233,6 +227,15 @@ pub fn TrainerView() -> impl IntoView {
         stop_camera(running, stream_sig, status, reps, fps, calibrating);
         let ex = exercise.get_untracked();
         spawn_local(async move {
+            // Wait for the detection loop to finish: its tail persists the set
+            // that was still in progress (reps since the last auto-save), so
+            // the draft list must be read only after that.
+            for _ in 0..100 {
+                if !task_alive.get() {
+                    break;
+                }
+                sleep_ms(50).await;
+            }
             match ipc::call::<_, Vec<SetDraftView>>(
                 "list_set_drafts",
                 &serde_json::json!({ "exerciseId": ex }),
@@ -282,6 +285,8 @@ pub fn TrainerView() -> impl IntoView {
         });
     });
 
+    // "Начать": show the confirmation modal instead of starting immediately —
+    // the recording begins 5 seconds after the «ОК» press.
     let start = move |_| {
         if running.get() {
             calib_countdown.set(0);
@@ -291,6 +296,13 @@ pub fn TrainerView() -> impl IntoView {
         if task_alive.get() {
             return; // the task is already running — do not spawn parallel ones
         }
+        confirm_start.set(true);
+    };
+
+    // Start the session: camera + detection loop, plus the 5-second countdown —
+    // rep counting is paused while the countdown ticks, so the recording of the
+    // exercise begins only after it ends.
+    let begin_session = move || {
         task_alive.set(true);
         status.set(Status::Loading);
         error_msg.set(String::new());
@@ -354,7 +366,21 @@ pub fn TrainerView() -> impl IntoView {
         spawn_local(async move {
             run_detection_loop(sig, video, canvas, capture, exercise_id, task_alive).await;
         });
+        // "Get ready" countdown over the camera: recording starts when it ends.
+        calib_countdown.set(5);
+        info.set("Приготовьтесь…".into());
+        spawn_local(async move {
+            if run_countdown(running, status, calib_countdown).await {
+                info.set(String::new());
+            }
+        });
     };
+
+    // Modal «ОК»: close the modal and start the session with the countdown.
+    let confirm_start_cb = Callback::new(move |_: ()| {
+        confirm_start.set(false);
+        begin_session();
+    });
 
     view! {
         <div class="view">
@@ -433,6 +459,11 @@ pub fn TrainerView() -> impl IntoView {
                 <video id="trainer-video" playsinline=true muted=true autoplay=true></video>
                 <canvas id="trainer-canvas"></canvas>
                 <canvas id="trainer-capture" style="display:none"></canvas>
+                // Large translucent countdown over the camera (before the exercise
+                // and before calibration); the counter disappears when it ends.
+                <CamCountdown countdown=calib_countdown />
+                // Blinking "К" while the guided calibration is running.
+                <CalibIndicator active=calibrating />
                 <Show when=move || running.get()>
                     <button class="cam-flip" on:click=move |_| flip_camera.run(())>
                         {move || if facing_front.get() { "Фронтальная" } else { "Задняя" }}
@@ -476,11 +507,6 @@ pub fn TrainerView() -> impl IntoView {
                     >
                         "🎯 Калибровать (3 повторения)"
                     </button>
-                </Show>
-                <Show when=move || !calibrating.get() && (calib_countdown.get() > 0)>
-                    <div class="muted small" style="margin-top:8px">
-                        "Приготовьтесь… " {move || calib_countdown.get()} " с"
-                    </div>
                 </Show>
                 <Show when=move || calibrating.get()>
                     <div class="muted small" style="margin-top:8px">
@@ -571,6 +597,11 @@ pub fn TrainerView() -> impl IntoView {
                     saving=saving_set
                     on_done=finish_review
                 />
+            </Show>
+
+            // Pre-start confirmation: recording begins 5 seconds after «ОК».
+            <Show when=move || confirm_start.get()>
+                <StartModal on_ok=confirm_start_cb />
             </Show>
         </div>
     }
