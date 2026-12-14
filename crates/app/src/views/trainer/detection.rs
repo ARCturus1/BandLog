@@ -9,6 +9,7 @@ use leptos::task::spawn_local;
 use wasm_bindgen::prelude::*;
 use web_sys::{HtmlCanvasElement, HtmlVideoElement, MediaStream};
 
+use bandlog_core::filters::{DEFAULT_CONFIRM_FRAMES, Ema};
 use bandlog_core::model::{PoseConfigArgs, PoseConfigView, SaveSetDraftArgs, SetDraftView};
 use bandlog_core::rep_counter::{
     CycleCounter, Phase, RepConfig, RepDetector, Side, active_side, clamp_calib_margin,
@@ -127,6 +128,8 @@ pub async fn run_detection_loop(
         down_threshold: down_thr.get_untracked(),
         up_threshold: up_thr.get_untracked(),
         bottom_timeout_ms: 3_000,
+        // Single-frame detector jitter must not flip the phase (see filters).
+        confirm_frames: DEFAULT_CONFIRM_FRAMES,
     });
     let mut cycle = CycleCounter::new();
     let mut calib_min = f32::MAX;
@@ -134,13 +137,15 @@ pub async fn run_detection_loop(
     let mut was_calibrating = calibrating.get();
     let mut last_reset = reset_seq.get();
     let mut last_video_time = -1.0f64;
-    let mut last_angle: Option<f32> = None;
+    // Angle smoothing lives in `filters::Ema`; one instance for the joint angle
+    // of the exercise (calibration and non-paired counting share it).
+    let mut angle_ema = Ema::new_default();
     // Set auto-save: the last rep count and the time it grew.
     let mut last_rep_count: u32 = 0;
     let mut last_rep_time = js_now();
-    // Paired exercises: smoothed per-side angles + the active side.
-    let mut prev_l_sm: Option<f32> = None;
-    let mut prev_r_sm: Option<f32> = None;
+    // Paired exercises: per-side smoothing + the active side.
+    let mut left_ema = Ema::new_default();
+    let mut right_ema = Ema::new_default();
     let mut last_side: Option<Side> = None;
     let def = exercise_def(&exercise_id);
     // Inference count (not loop iterations) — that is what actually reflects
@@ -185,7 +190,9 @@ pub async fn run_detection_loop(
             stream_sig.set(Some(new_stream.unchecked_ref::<JsValue>().clone()));
             wait_video_ready(&video, running).await;
             last_video_time = -1.0;
-            last_angle = None;
+            angle_ema.reset();
+            left_ema.reset();
+            right_ema.reset();
             continue;
         }
 
@@ -213,7 +220,7 @@ pub async fn run_detection_loop(
                 err_count = 0;
                 if kps.is_empty() {
                     detector.reset();
-                    last_angle = None;
+                    angle_ema.reset();
                     if let Some(ctx) = ctx2d(&canvas) {
                         ctx.clear_rect(0.0, 0.0, canvas.width() as f64, canvas.height() as f64);
                     }
@@ -235,8 +242,7 @@ pub async fn run_detection_loop(
                     if calibrating.get_untracked() {
                         // Guided calibration: angle of the chosen side, accumulate the range.
                         if let Some(angle) = joint_angle(def, &kps) {
-                            let smooth = last_angle.map(|p| 0.5 * angle + 0.5 * p).unwrap_or(angle);
-                            last_angle = Some(smooth);
+                            let smooth = angle_ema.update(angle);
                             calib_min = calib_min.min(smooth);
                             calib_max = calib_max.max(smooth);
                             calib_range.set(Some((calib_min, calib_max)));
@@ -282,11 +288,15 @@ pub async fn run_detection_loop(
                     } else if def.pair {
                         // Paired: the active side by motion, the count accumulates.
                         let (l_raw, r_raw) = joint_angles_both(def, &kps);
-                        let l_sm = l_raw.map(|a| prev_l_sm.map(|p| 0.5 * a + 0.5 * p).unwrap_or(a));
-                        let r_sm = r_raw.map(|a| prev_r_sm.map(|p| 0.5 * a + 0.5 * p).unwrap_or(a));
-                        let active = active_side(l_sm, r_sm, prev_l_sm, prev_r_sm, MIN_MOTION);
-                        prev_l_sm = l_sm;
-                        prev_r_sm = r_sm;
+                        // Previous smoothed values feed the motion comparison, so
+                        // read them before the filters advance.
+                        let prev_l = left_ema.value();
+                        let prev_r = right_ema.value();
+                        // A side with no keypoints stays None — the filter only
+                        // advances when there is data.
+                        let l_sm = l_raw.map(|a| left_ema.update(a));
+                        let r_sm = r_raw.map(|a| right_ema.update(a));
+                        let active = active_side(l_sm, r_sm, prev_l, prev_r, MIN_MOTION);
                         if let Some(side) = active {
                             if Some(side) != last_side {
                                 detector.reset(); // other arm: reset the phase, the count keeps accumulating
@@ -314,8 +324,7 @@ pub async fn run_detection_loop(
                         }
                     } else if let Some(angle) = joint_angle(def, &kps) {
                         // Non-paired: angle of the chosen side.
-                        let smooth = last_angle.map(|p| 0.5 * angle + 0.5 * p).unwrap_or(angle);
-                        last_angle = Some(smooth);
+                        let smooth = angle_ema.update(angle);
                         let rs = reset_seq.get_untracked();
                         if rs != last_reset {
                             detector.restart();

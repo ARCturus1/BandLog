@@ -3,6 +3,7 @@
 
 pub mod domain;
 pub mod error;
+pub mod filters;
 pub mod model;
 pub mod rep_counter;
 pub mod stats;

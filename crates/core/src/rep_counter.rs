@@ -4,6 +4,8 @@
 //! and monotonic time; a hysteresis state machine counts repetitions.
 //! Tested on desktop with synthetic trajectories.
 
+use crate::filters::{ConfirmFilter, DEFAULT_CONFIRM_FRAMES};
+
 /// Angle (degrees) between rays b->a and b->c at point b (2D coordinates).
 pub fn angle_deg(a: (f32, f32), b: (f32, f32), c: (f32, f32)) -> f32 {
     let v1 = (a.0 - b.0, a.1 - b.1);
@@ -38,6 +40,9 @@ pub struct RepConfig {
     /// If the bottom point is held longer than this (ms) —
     /// the attempt is reset (twitching / resting).
     pub bottom_timeout_ms: u64,
+    /// Consecutive frames past a threshold before the phase changes or a rep
+    /// counts. Guards against single-frame detector jitter (see `filters`).
+    pub confirm_frames: usize,
 }
 
 impl Default for RepConfig {
@@ -46,6 +51,7 @@ impl Default for RepConfig {
             down_threshold: 100.0,
             up_threshold: 160.0,
             bottom_timeout_ms: 3_000,
+            confirm_frames: DEFAULT_CONFIRM_FRAMES,
         }
     }
 }
@@ -61,15 +67,24 @@ pub struct RepDetector {
     reps: u32,
     /// When the bottom point was reached (used for the timeout).
     bottom_since: Option<u64>,
+    /// Angle must stay below `down_threshold` for `confirm_frames` frames
+    /// before the phase goes Down.
+    below: ConfirmFilter,
+    /// Angle must stay above `up_threshold` for `confirm_frames` frames
+    /// before a repetition counts.
+    above: ConfirmFilter,
 }
 
 impl RepDetector {
     pub fn new(cfg: RepConfig) -> Self {
+        let confirm = cfg.confirm_frames;
         Self {
             cfg,
             phase: Phase::Top,
             reps: 0,
             bottom_since: None,
+            below: ConfirmFilter::new(confirm),
+            above: ConfirmFilter::new(confirm),
         }
     }
 
@@ -87,6 +102,8 @@ impl RepDetector {
     pub fn reset(&mut self) {
         self.phase = Phase::Top;
         self.bottom_since = None;
+        self.below.reset();
+        self.above.reset();
     }
 
     /// Process a new angle sample. Returns `true` if one repetition
@@ -94,7 +111,9 @@ impl RepDetector {
     pub fn update(&mut self, angle: f32, now_ms: u64) -> bool {
         match self.phase {
             Phase::Top => {
-                if angle < self.cfg.down_threshold {
+                // Confirmed depth only: a single frame below the threshold is
+                // detector jitter, not the bottom of the movement.
+                if self.below.update(angle < self.cfg.down_threshold) {
                     self.phase = Phase::Down;
                     self.bottom_since = Some(now_ms);
                 }
@@ -108,7 +127,7 @@ impl RepDetector {
                     self.reset();
                     return false;
                 }
-                if angle > self.cfg.up_threshold {
+                if self.above.update(angle > self.cfg.up_threshold) {
                     self.reps += 1;
                     self.reset();
                     return true;
@@ -291,6 +310,19 @@ mod tests {
             down_threshold: 100.0,
             up_threshold: 160.0,
             bottom_timeout_ms: 3_000,
+            // Confirmation off: these tests drive the state machine frame by
+            // frame and assert single-frame transitions. The confirmation
+            // behaviour has its own tests below (and `RepConfig::default`
+            // keeps it on).
+            confirm_frames: 1,
+        }
+    }
+
+    /// Same thresholds, but with the confirmation filter enabled.
+    fn cfg_confirming() -> RepConfig {
+        RepConfig {
+            confirm_frames: DEFAULT_CONFIRM_FRAMES,
+            ..cfg()
         }
     }
 
@@ -452,6 +484,78 @@ mod tests {
         assert_eq!(d.reps(), 1);
         d.restart();
         assert_eq!(d.reps(), 0);
+        assert_eq!(d.phase(), Phase::Top);
+    }
+
+    /// A full rep with the confirmation filter on: the angle has to stay past
+    /// each threshold for `DEFAULT_CONFIRM_FRAMES` frames on both ends.
+    /// The 3rd consecutive frame past a threshold is the one that acts.
+    #[test]
+    fn confirming_config_counts_a_full_rep() {
+        let mut d = RepDetector::new(cfg_confirming());
+        let mut now = 0;
+
+        // top → bottom: frames 1-2 are not enough, frame 3 switches the phase
+        d.update(95.0, now); // streak 1
+        now += 50;
+        d.update(92.0, now); // streak 2
+        assert_eq!(d.phase(), Phase::Top, "two frames are not confirmed");
+        now += 50;
+        d.update(92.0, now); // streak 3 → confirmed, phase becomes Down
+        assert_eq!(d.phase(), Phase::Down);
+
+        // hold the bottom, then come up: frames 1-2 are not enough
+        now += 50;
+        d.update(165.0, now); // streak 1
+        now += 50;
+        assert!(!d.update(165.0, now)); // streak 2 — not yet a rep
+        assert_eq!(d.reps(), 0);
+        now += 50;
+        assert!(
+            d.update(165.0, now),
+            "the 3rd frame past up_threshold counts"
+        );
+        assert_eq!(d.reps(), 1);
+    }
+
+    #[test]
+    fn single_frame_dip_does_not_count() {
+        // The gap this closes: one frame below down_threshold used to switch
+        // the phase, so a detector dip could later be completed into a rep.
+        let mut d = RepDetector::new(cfg_confirming());
+        assert!(!d.update(90.0, 0)); // single frame past the threshold
+        assert_eq!(d.phase(), Phase::Top, "the dip must not enter Down");
+        assert!(!d.update(90.0, 50)); // streak 2
+        assert!(!d.update(170.0, 100)); // back up — streak broken
+        assert_eq!(d.reps(), 0, "the dip must not become a rep");
+        assert_eq!(d.phase(), Phase::Top);
+    }
+
+    #[test]
+    fn single_frame_spike_does_not_complete_a_rep() {
+        let mut d = RepDetector::new(cfg_confirming());
+        for f in [92.0, 92.0, 92.0] {
+            d.update(f, 0);
+        }
+        assert_eq!(d.phase(), Phase::Down);
+        // one frame above up_threshold is jitter, not the top of the rep
+        assert!(!d.update(170.0, 100)); // streak 1
+        assert_eq!(d.reps(), 0);
+        assert_eq!(d.phase(), Phase::Down, "still in the bottom phase");
+        assert!(!d.update(170.0, 150)); // streak 2
+        assert_eq!(d.reps(), 0);
+        assert!(d.update(170.0, 200)); // streak 3 — confirmed
+        assert_eq!(d.reps(), 1);
+    }
+
+    #[test]
+    fn reset_clears_the_confirmation_streaks() {
+        let mut d = RepDetector::new(cfg_confirming());
+        d.update(90.0, 0);
+        d.update(90.0, 50); // streak 2, not confirmed
+        d.reset(); // person left the frame
+        // after the reset the streak starts from scratch
+        assert!(!d.update(90.0, 100));
         assert_eq!(d.phase(), Phase::Top);
     }
 
