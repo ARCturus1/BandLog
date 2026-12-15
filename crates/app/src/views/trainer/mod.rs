@@ -26,7 +26,7 @@ use bandlog_core::rep_counter::{
 
 use camera::{ctx2d, el_by_id, run_countdown, scroll_camera_into_view, sleep_ms, stop_camera};
 use catalog::{EXERCISES, ExerciseDef, exercise_def};
-use components::{CalibIndicator, CamCountdown, ReviewScreen, StartModal};
+use components::{CalibIndicator, CamCountdown, RepFlash, ReviewScreen, StartModal};
 use detection::{CALIB_REPS_NEEDED, LoopSignals, run_detection_loop};
 use enums::Status;
 use review::{SetEdit, load_drafts};
@@ -65,6 +65,11 @@ pub fn TrainerView() -> impl IntoView {
     let stream_sig: RwSignal<Option<JsValue>> = RwSignal::new(None);
     // Rep counter reset (incremented when a set is saved).
     let reset_seq = RwSignal::new(0u32);
+    // Incremented on every counted rep — drives the green-check camera overlay.
+    let rep_pulse = RwSignal::new(0u32);
+    // Set by the modal's «Калибровать»: calibration starts right after the
+    // 5-second countdown instead of plain recording.
+    let start_with_calib = RwSignal::new(false);
     let saving_set = RwSignal::new(false);
     // Camera mode: true — front, false — rear (persisted in the DB).
     let facing_front = RwSignal::new(false);
@@ -304,7 +309,7 @@ pub fn TrainerView() -> impl IntoView {
     // Start the session: camera + detection loop, plus the 5-second countdown —
     // rep counting is paused while the countdown ticks, so the recording of the
     // exercise begins only after it ends.
-    let begin_session = move || {
+    let begin_session = Callback::new(move |_: ()| {
         task_alive.set(true);
         status.set(Status::Loading);
         error_msg.set(String::new());
@@ -361,6 +366,7 @@ pub fn TrainerView() -> impl IntoView {
             calib_margin,
             reset_seq,
             sets_saved,
+            rep_pulse,
             info,
             facing_front,
             flip_seq,
@@ -368,20 +374,40 @@ pub fn TrainerView() -> impl IntoView {
         spawn_local(async move {
             run_detection_loop(sig, video, canvas, capture, exercise_id, task_alive).await;
         });
-        // "Get ready" countdown over the camera: recording starts when it ends.
+        // "Get ready" countdown over the camera: recording starts when it ends;
+        // if the modal's «Калибровать» was pressed, calibration starts instead.
         calib_countdown.set(5);
         info.set("Приготовьтесь…".into());
         spawn_local(async move {
             if run_countdown(running, status, calib_countdown).await {
-                info.set(String::new());
+                if start_with_calib.get() {
+                    start_with_calib.set(false);
+                    calib_reps.set(0);
+                    calib_range.set(None);
+                    calibrating.set(true);
+                    info.set(format!(
+                        "Сделайте {} медленных повторений…",
+                        CALIB_REPS_NEEDED
+                    ));
+                } else {
+                    info.set(String::new());
+                }
             }
         });
-    };
+    });
 
     // Modal «ОК»: close the modal and start the session with the countdown.
     let confirm_start_cb = Callback::new(move |_: ()| {
         confirm_start.set(false);
-        begin_session();
+        begin_session.run(());
+    });
+
+    // Modal «Калибровать»: same start, but calibration begins right after the
+    // 5-second countdown.
+    let confirm_calibrate_cb = Callback::new(move |_: ()| {
+        confirm_start.set(false);
+        start_with_calib.set(true);
+        begin_session.run(());
     });
 
     view! {
@@ -466,6 +492,8 @@ pub fn TrainerView() -> impl IntoView {
                 <CamCountdown countdown=calib_countdown />
                 // Blinking "К" while the guided calibration is running.
                 <CalibIndicator active=calibrating />
+                // Green check flashed over the camera on every counted rep.
+                <RepFlash pulse=rep_pulse />
                 <Show when=move || running.get()>
                     <button class="cam-flip" on:click=move |_| flip_camera.run(())>
                         {move || if facing_front.get() { "Фронтальная" } else { "Задняя" }}
@@ -603,7 +631,7 @@ pub fn TrainerView() -> impl IntoView {
 
             // Pre-start confirmation: recording begins 5 seconds after «ОК».
             <Show when=move || confirm_start.get()>
-                <StartModal on_ok=confirm_start_cb />
+                <StartModal on_ok=confirm_start_cb on_calibrate=confirm_calibrate_cb />
             </Show>
         </div>
     }

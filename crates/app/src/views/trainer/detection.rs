@@ -58,6 +58,8 @@ pub struct LoopSignals {
     pub calib_margin: RwSignal<f32>,
     pub reset_seq: RwSignal<u32>,
     pub sets_saved: RwSignal<u32>,
+    /// Incremented every time a rep is counted — drives the green-check overlay.
+    pub rep_pulse: RwSignal<u32>,
     pub info: RwSignal<String>,
     pub facing_front: RwSignal<bool>,
     pub flip_seq: RwSignal<u32>,
@@ -90,6 +92,7 @@ pub async fn run_detection_loop(
         calib_margin,
         reset_seq,
         sets_saved,
+        rep_pulse,
         info,
         facing_front,
         flip_seq,
@@ -318,8 +321,13 @@ pub async fn run_detection_loop(
                             detector
                                 .set_thresholds(down_thr.get_untracked(), up_thr.get_untracked());
                             let now = js_now();
+                            let before = detector.reps();
                             detector.update(angle, now as u64);
-                            reps.set(detector.reps());
+                            let after = detector.reps();
+                            if after > before {
+                                rep_pulse.update(|c| *c += 1);
+                            }
+                            reps.set(after);
                             phase.set(detector.phase());
                         }
                     } else if let Some(angle) = joint_angle(def, &kps) {
@@ -332,8 +340,13 @@ pub async fn run_detection_loop(
                         }
                         detector.set_thresholds(down_thr.get_untracked(), up_thr.get_untracked());
                         let now = js_now();
+                        let before = detector.reps();
                         detector.update(smooth, now as u64);
-                        reps.set(detector.reps());
+                        let after = detector.reps();
+                        if after > before {
+                            rep_pulse.update(|c| *c += 1);
+                        }
+                        reps.set(after);
                         phase.set(detector.phase());
                     }
                 }

@@ -761,6 +761,28 @@ optgroup {
   animation: cam-blink 1s step-end infinite;
 }
 
+/* Green check flashed over the camera on every counted rep: 80% visibility
+   (rgba alpha 0.8), fades in and out over ~0.7 s; RepFlash re-shows the node
+   on each new pulse, restarting the animation. */
+.cam-overlay.rep-flash {
+  font-size: min(110vw, 95vh);
+  color: rgba(74, 222, 128, 0.8);
+  text-shadow: none;
+  animation: cam-rep-flash 0.7s ease-out forwards;
+}
+
+@keyframes cam-rep-flash {
+  0% {
+    opacity: 0;
+  }
+  20% {
+    opacity: 1;
+  }
+  100% {
+    opacity: 0;
+  }
+}
+
 @keyframes cam-blink {
   0%,
   100% {
