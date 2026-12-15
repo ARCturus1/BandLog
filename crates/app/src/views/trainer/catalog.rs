@@ -68,6 +68,14 @@ pub const EXERCISES: &[ExerciseDef] = &[
         default_down: 100.0,
         default_up: 160.0,
     },
+    ExerciseDef {
+        id: "ex-rdl",
+        name: "Румынская тяга",
+        joint: Joint::Knee,
+        pair: false,
+        default_down: 100.0,
+        default_up: 160.0,
+    },
     // Arms (elbow angle)
     ExerciseDef {
         id: "ex-pushup",
@@ -125,26 +133,35 @@ pub const EXERCISES: &[ExerciseDef] = &[
         default_down: 95.0,
         default_up: 160.0,
     },
+    // Arms, two-handed (elbow angle)
+    ExerciseDef {
+        id: "ex-curl-both",
+        name: "Подъём на бицепс",
+        joint: Joint::Elbow,
+        pair: false,
+        default_down: 60.0,
+        default_up: 150.0,
+    },
     // Paired (one-sided, elbow angle)
     ExerciseDef {
         id: "ex-curl",
-        name: "Подъём на бицепс",
+        name: "Подъём на бицепс одной рукой",
         joint: Joint::Elbow,
         pair: true,
         default_down: 60.0,
         default_up: 150.0,
     },
     ExerciseDef {
-        id: "ex-kb-press",
-        name: "Жим гири одной рукой",
+        id: "ex-press",
+        name: "Жим одной рукой",
         joint: Joint::Elbow,
         pair: true,
         default_down: 95.0,
         default_up: 160.0,
     },
     ExerciseDef {
-        id: "ex-band-press",
-        name: "Жим резинки одной рукой",
+        id: "ex-ohp-one",
+        name: "Жим стоя одной рукой",
         joint: Joint::Elbow,
         pair: true,
         default_down: 95.0,
