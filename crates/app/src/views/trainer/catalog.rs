@@ -3,7 +3,7 @@
 
 use super::camera::{KeyPoint, MIN_SCORE};
 use super::enums::Joint;
-use bandlog_core::rep_counter::angle_deg;
+use bandlog_core::rep_counter::{CountAt, Side, angle_deg};
 
 // Knee angle (hip/knee/ankle).
 const L_HIP: usize = 11;
@@ -31,6 +31,10 @@ pub struct ExerciseDef {
     /// paired (one-sided): one arm, then the other;
     /// counting follows the active arm, the set records the sum.
     pub pair: bool,
+    /// Which phase completes a repetition: the pull (flexion-loaded
+    /// exercises — rows, curls) or the push / stand-up (extension-loaded —
+    /// presses, squats). See `bandlog_core::rep_counter::CountAt`.
+    pub count_at: CountAt,
     pub default_down: f32,
     pub default_up: f32,
 }
@@ -52,6 +56,7 @@ pub const EXERCISES: &[ExerciseDef] = &[
         hint: "Станьте целиком в кадр, лучше боком к камере; камера на уровне бёдер, стопы на ширине плеч.",
         joint: Joint::Knee,
         pair: false,
+        count_at: CountAt::Up,
         default_down: 100.0,
         default_up: 160.0,
     },
@@ -61,6 +66,7 @@ pub const EXERCISES: &[ExerciseDef] = &[
         hint: "Боком к камере; отойдите на 2–3 метра, чтобы бедро, колено и голень рабочей ноги были в кадре.",
         joint: Joint::Knee,
         pair: false,
+        count_at: CountAt::Up,
         default_down: 100.0,
         default_up: 160.0,
     },
@@ -70,6 +76,7 @@ pub const EXERCISES: &[ExerciseDef] = &[
         hint: "Целиком в кадр, боком; резинка под стопами, отойдите так, чтобы колени не выходили за нижний край.",
         joint: Joint::Knee,
         pair: false,
+        count_at: CountAt::Up,
         default_down: 100.0,
         default_up: 160.0,
     },
@@ -79,6 +86,7 @@ pub const EXERCISES: &[ExerciseDef] = &[
         hint: "Боком к камере, спину держите прямо; отойдите, чтобы таз и колени были полностью в кадре.",
         joint: Joint::Knee,
         pair: false,
+        count_at: CountAt::Up,
         default_down: 100.0,
         default_up: 160.0,
     },
@@ -89,6 +97,7 @@ pub const EXERCISES: &[ExerciseDef] = &[
         hint: "Боком к камере, тело целиком в кадре; не подходите слишком близко — плечо, локоть и запястье должны быть видны.",
         joint: Joint::Elbow,
         pair: false,
+        count_at: CountAt::Up,
         default_down: 95.0,
         default_up: 160.0,
     },
@@ -98,6 +107,7 @@ pub const EXERCISES: &[ExerciseDef] = &[
         hint: "Камера сбоку; лежите так, чтобы локоть, плечо и запястье были в кадре.",
         joint: Joint::Elbow,
         pair: false,
+        count_at: CountAt::Up,
         default_down: 95.0,
         default_up: 160.0,
     },
@@ -107,6 +117,7 @@ pub const EXERCISES: &[ExerciseDef] = &[
         hint: "Целиком в кадр, фронтально или боком; отойдите на 2–3 метра, чтобы руки полностью разгибались в кадре.",
         joint: Joint::Elbow,
         pair: false,
+        count_at: CountAt::Up,
         default_down: 95.0,
         default_up: 160.0,
     },
@@ -116,6 +127,7 @@ pub const EXERCISES: &[ExerciseDef] = &[
         hint: "Боком к камере в наклоне; таз, плечо и локоть должны быть в кадре.",
         joint: Joint::Elbow,
         pair: false,
+        count_at: CountAt::Down,
         default_down: 90.0,
         default_up: 160.0,
     },
@@ -125,6 +137,7 @@ pub const EXERCISES: &[ExerciseDef] = &[
         hint: "Боком или фронтально, резинка закреплена спереди; локоть и плечо тянущей руки — в кадре.",
         joint: Joint::Elbow,
         pair: false,
+        count_at: CountAt::Down,
         default_down: 90.0,
         default_up: 160.0,
     },
@@ -134,6 +147,7 @@ pub const EXERCISES: &[ExerciseDef] = &[
         hint: "Боком или фронтально, резинка закреплена спереди на уровне груди; тяните руки к корпусу — локоть и плечо рабочей руки должны быть в кадре.",
         joint: Joint::Elbow,
         pair: false,
+        count_at: CountAt::Down,
         default_down: 90.0,
         default_up: 160.0,
     },
@@ -143,6 +157,7 @@ pub const EXERCISES: &[ExerciseDef] = &[
         hint: "Боком или фронтально, резинка закреплена спереди на уровне груди; работайте одной рукой — локоть и плечо рабочей руки должны быть в кадре.",
         joint: Joint::Elbow,
         pair: true,
+        count_at: CountAt::Down,
         default_down: 90.0,
         default_up: 160.0,
     },
@@ -152,6 +167,7 @@ pub const EXERCISES: &[ExerciseDef] = &[
         hint: "Фронтально к камере, локти на уровне плеч; отойдите, чтобы локти не выходили за края кадра.",
         joint: Joint::Elbow,
         pair: false,
+        count_at: CountAt::Down,
         default_down: 90.0,
         default_up: 160.0,
     },
@@ -161,6 +177,7 @@ pub const EXERCISES: &[ExerciseDef] = &[
         hint: "Камера сбоку; лежите так, чтобы локоть, плечо и запястье были видны.",
         joint: Joint::Elbow,
         pair: false,
+        count_at: CountAt::Up,
         default_down: 95.0,
         default_up: 160.0,
     },
@@ -171,6 +188,7 @@ pub const EXERCISES: &[ExerciseDef] = &[
         hint: "Фронтально, корпус неподвижно; отойдите на 2–3 метра, чтобы локти не выходили за кадр.",
         joint: Joint::Elbow,
         pair: false,
+        count_at: CountAt::Down,
         default_down: 60.0,
         default_up: 150.0,
     },
@@ -181,6 +199,7 @@ pub const EXERCISES: &[ExerciseDef] = &[
         hint: "Фронтально; корпус неподвижен, работайте одной рукой — она должна быть целиком в кадре.",
         joint: Joint::Elbow,
         pair: true,
+        count_at: CountAt::Down,
         default_down: 60.0,
         default_up: 150.0,
     },
@@ -190,6 +209,7 @@ pub const EXERCISES: &[ExerciseDef] = &[
         hint: "Фронтально или боком; отойдите так, чтобы поднятая рука не выходила за верхний край кадра.",
         joint: Joint::Elbow,
         pair: true,
+        count_at: CountAt::Up,
         default_down: 95.0,
         default_up: 160.0,
     },
@@ -199,6 +219,7 @@ pub const EXERCISES: &[ExerciseDef] = &[
         hint: "Фронтально; отойдите на 2–3 метра — поднятая рука должна полностью помещаться в кадр.",
         joint: Joint::Elbow,
         pair: true,
+        count_at: CountAt::Up,
         default_down: 95.0,
         default_up: 160.0,
     },
@@ -208,6 +229,7 @@ pub const EXERCISES: &[ExerciseDef] = &[
         hint: "Боком к камере, наклонитесь; плечо, локоть и запястье рабочей руки — в кадре.",
         joint: Joint::Elbow,
         pair: true,
+        count_at: CountAt::Down,
         default_down: 90.0,
         default_up: 160.0,
     },
@@ -261,14 +283,39 @@ fn joint_side_angles(def: &ExerciseDef, kps: &[KeyPoint]) -> SidePair {
     }
 }
 
-/// Angle of the side with the higher confidence sum (for non-paired exercises).
-pub fn joint_angle(def: &ExerciseDef, kps: &[KeyPoint]) -> Option<f32> {
+/// Side-locked joint angle for non-paired exercises: once a side is chosen,
+/// keep it while its keypoints stay visible. Picking the higher-confidence
+/// side per frame lets the angle jump between the two sides whenever the
+/// confidence flips — the EMA sees a jump as movement and the counter can
+/// double-count one rep or swallow it entirely. Returns (angle, side).
+pub fn joint_angle_locked(
+    def: &ExerciseDef,
+    kps: &[KeyPoint],
+    prev: Option<Side>,
+) -> (Option<f32>, Option<Side>) {
     let (left, right) = joint_side_angles(def, kps);
+    // Stay on the locked side while it is still visible.
+    match prev {
+        Some(Side::Left) if left.is_some() => {
+            return (left.map(|(_, a)| a), Some(Side::Left));
+        }
+        Some(Side::Right) if right.is_some() => {
+            return (right.map(|(_, a)| a), Some(Side::Right));
+        }
+        _ => {}
+    }
+    // No lock (or the locked side disappeared): pick the more confident one.
     match (left, right) {
-        (Some((sl, al)), Some((sr, ar))) => Some(if sl >= sr { al } else { ar }),
-        (Some((_, al)), None) => Some(al),
-        (None, Some((_, ar))) => Some(ar),
-        (None, None) => None,
+        (Some((sl, al)), Some((sr, ar))) => {
+            if sl >= sr {
+                (Some(al), Some(Side::Left))
+            } else {
+                (Some(ar), Some(Side::Right))
+            }
+        }
+        (Some((_, al)), None) => (Some(al), Some(Side::Left)),
+        (None, Some((_, ar))) => (Some(ar), Some(Side::Right)),
+        (None, None) => (None, None),
     }
 }
 

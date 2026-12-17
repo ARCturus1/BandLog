@@ -21,6 +21,22 @@ pub fn angle_deg(a: (f32, f32), b: (f32, f32), c: (f32, f32)) -> f32 {
     cos.acos().to_degrees()
 }
 
+/// Which phase of the movement completes a repetition — the direction of
+/// the load. Rows and curls are loaded in flexion (the pull), presses and
+/// squats in extension (the push/stand-up).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CountAt {
+    /// The rep completes when the angle comes back above `up_threshold`
+    /// after the bottom (press, squat, push-up — the working phase is the
+    /// ascent).
+    #[default]
+    Up,
+    /// The rep completes when the angle drops below `down_threshold` after
+    /// the top (row, curl, face pull — the working phase is the pull);
+    /// the return above `up_threshold` only re-arms the detector.
+    Down,
+}
+
 /// Repetition phase.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Phase {
@@ -43,6 +59,8 @@ pub struct RepConfig {
     /// Consecutive frames past a threshold before the phase changes or a rep
     /// counts. Guards against single-frame detector jitter (see `filters`).
     pub confirm_frames: usize,
+    /// Which phase completes a repetition (see [`CountAt`]).
+    pub count_at: CountAt,
 }
 
 impl Default for RepConfig {
@@ -52,6 +70,7 @@ impl Default for RepConfig {
             up_threshold: 160.0,
             bottom_timeout_ms: 3_000,
             confirm_frames: DEFAULT_CONFIRM_FRAMES,
+            count_at: CountAt::default(),
         }
     }
 }
@@ -107,7 +126,8 @@ impl RepDetector {
     }
 
     /// Process a new angle sample. Returns `true` if one repetition
-    /// was completed (the angle came back up after the bottom point).
+    /// was completed — on the working phase selected by [`CountAt`]:
+    /// the ascent for `CountAt::Up`, the descent for `CountAt::Down`.
     pub fn update(&mut self, angle: f32, now_ms: u64) -> bool {
         match self.phase {
             Phase::Top => {
@@ -116,21 +136,36 @@ impl RepDetector {
                 if self.below.update(angle < self.cfg.down_threshold) {
                     self.phase = Phase::Down;
                     self.bottom_since = Some(now_ms);
+                    if self.cfg.count_at == CountAt::Down {
+                        // The pull itself is the rep; the return re-arms.
+                        self.reps += 1;
+                        return true;
+                    }
                 }
                 false
             }
             Phase::Down => {
                 // Twitching: held at the bottom too long — reset the attempt.
-                if let Some(t0) = self.bottom_since
+                // Only for `CountAt::Up`: with `CountAt::Down` the rep is
+                // already counted at the descent, and holding the squeeze at
+                // the bottom is normal technique, not a resting attempt.
+                if self.cfg.count_at == CountAt::Up
+                    && let Some(t0) = self.bottom_since
                     && now_ms.saturating_sub(t0) > self.cfg.bottom_timeout_ms
                 {
                     self.reset();
                     return false;
                 }
                 if self.above.update(angle > self.cfg.up_threshold) {
-                    self.reps += 1;
+                    if self.cfg.count_at == CountAt::Up {
+                        self.reps += 1;
+                        self.reset();
+                        return true;
+                    }
+                    // `CountAt::Down`: the ascent re-arms the detector for
+                    // the next pull; nothing is counted here.
                     self.reset();
-                    return true;
+                    return false;
                 }
                 false
             }
@@ -426,6 +461,15 @@ mod tests {
             // behaviour has its own tests below (and `RepConfig::default`
             // keeps it on).
             confirm_frames: 1,
+            count_at: CountAt::Up,
+        }
+    }
+
+    /// Same, but the rep completes on the descent (row / curl).
+    fn cfg_counting_down() -> RepConfig {
+        RepConfig {
+            count_at: CountAt::Down,
+            ..cfg()
         }
     }
 
@@ -697,6 +741,59 @@ mod tests {
         d.restart();
         assert_eq!(d.reps(), 0);
         assert_eq!(d.phase(), Phase::Top);
+    }
+
+    /// CountAt::Down: the pull (descent) completes the rep, the return
+    /// above the top threshold only re-arms the detector.
+    #[test]
+    fn count_at_down_counts_the_descent() {
+        let mut d = RepDetector::new(cfg_counting_down());
+        // top → bottom: the confirmed descent counts the rep
+        assert!(!d.update(170.0, 0));
+        assert!(d.update(90.0, 50), "the descent must count");
+        assert_eq!(d.reps(), 1);
+        assert_eq!(d.phase(), Phase::Down);
+        // bottom → top: re-arm, no count
+        assert!(!d.update(170.0, 100));
+        assert_eq!(d.reps(), 1);
+        assert_eq!(d.phase(), Phase::Top);
+        // next pull counts again
+        assert!(d.update(90.0, 150));
+        assert_eq!(d.reps(), 2);
+    }
+
+    /// CountAt::Down: holding the squeeze at the bottom past the timeout
+    /// must NOT reset the attempt (the rep is already counted) — the old
+    /// behaviour ate row reps held for a pause.
+    #[test]
+    fn count_at_down_bottom_hold_is_not_reset() {
+        let mut d = RepDetector::new(cfg_counting_down());
+        d.update(90.0, 0); // rep counted at the descent
+        assert_eq!(d.reps(), 1);
+        // hold at the bottom well past the timeout, then return: still 1 rep
+        assert!(!d.update(90.0, 5_000));
+        assert!(!d.update(170.0, 5_100)); // re-arm
+        assert_eq!(d.reps(), 1);
+        assert_eq!(d.phase(), Phase::Top);
+    }
+
+    /// CountAt::Down with confirmation: a single-frame dip must not count
+    /// a phantom rep; a sustained pull counts exactly one.
+    #[test]
+    fn count_at_down_single_frame_dip_does_not_count() {
+        let mut d = RepDetector::new(RepConfig {
+            confirm_frames: DEFAULT_CONFIRM_FRAMES,
+            ..cfg_counting_down()
+        });
+        assert!(!d.update(95.0, 0)); // streak 1
+        assert!(!d.update(95.0, 50)); // streak 2
+        assert!(!d.update(170.0, 100)); // back up — streak broken
+        assert_eq!(d.reps(), 0);
+        // a real, sustained pull counts
+        assert!(!d.update(95.0, 150));
+        assert!(!d.update(95.0, 200));
+        assert!(d.update(95.0, 250));
+        assert_eq!(d.reps(), 1);
     }
 
     /// A full rep with the confirmation filter on: the angle has to stay past

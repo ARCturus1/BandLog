@@ -20,7 +20,7 @@ use super::camera::{
     KeyPoint, PoseFrameArgs, capture_jpeg_b64, ctx2d, draw_skeleton, js_now, next_frame,
     open_camera, wait_video_ready,
 };
-use super::catalog::{MIN_MOTION, exercise_def, joint_angle, joint_angles_both};
+use super::catalog::{MIN_MOTION, exercise_def, joint_angle_locked, joint_angles_both};
 use super::enums::Status;
 use crate::ipc;
 
@@ -129,6 +129,7 @@ pub async fn run_detection_loop(
     }
     status.set(Status::Running);
 
+    let def = exercise_def(&exercise_id);
     // 3. Loop: frame capture → IPC pose_frame → skeleton + counter.
     let mut detector = RepDetector::new(RepConfig {
         down_threshold: down_thr.get_untracked(),
@@ -136,6 +137,9 @@ pub async fn run_detection_loop(
         bottom_timeout_ms: 3_000,
         // Single-frame detector jitter must not flip the phase (see filters).
         confirm_frames: DEFAULT_CONFIRM_FRAMES,
+        // Rows/curls complete the rep on the pull, presses/squats on the
+        // push — taken from the exercise definition.
+        count_at: def.count_at,
     });
     let mut cycle = CycleCounter::new();
     let mut calib_min = f32::MAX;
@@ -160,7 +164,10 @@ pub async fn run_detection_loop(
     let mut left_ema = Ema::new_default();
     let mut right_ema = Ema::new_default();
     let mut last_side: Option<Side> = None;
-    let def = exercise_def(&exercise_id);
+    // Non-paired exercises: the side the angle is tracked on. It stays
+    // locked while visible so a confidence flip between the two sides
+    // cannot make the angle jump (which the counter reads as movement).
+    let mut locked_side: Option<Side> = None;
     // Inference count (not loop iterations) — that is what actually reflects
     // detection speed. Plus the last inference time for the throttle.
     let mut inferences = 0u32;
@@ -234,6 +241,7 @@ pub async fn run_detection_loop(
                 if kps.is_empty() {
                     detector.reset();
                     angle_ema.reset();
+                    locked_side = None;
                     if let Some(ctx) = ctx2d(&canvas) {
                         ctx.clear_rect(0.0, 0.0, canvas.width() as f64, canvas.height() as f64);
                     }
@@ -284,7 +292,9 @@ pub async fn run_detection_loop(
                                 None => None,
                             }
                         } else {
-                            joint_angle(def, &kps).map(|a| angle_ema.update(a))
+                            let (angle, side) = joint_angle_locked(def, &kps, locked_side);
+                            locked_side = side;
+                            angle.map(|a| angle_ema.update(a))
                         };
                         if let Some(angle) = angle {
                             calib_min = calib_min.min(angle);
@@ -376,25 +386,30 @@ pub async fn run_detection_loop(
                             reps.set(after);
                             phase.set(detector.phase());
                         }
-                    } else if let Some(angle) = joint_angle(def, &kps) {
-                        // Non-paired: angle of the chosen side.
-                        let smooth = angle_ema.update(angle);
-                        live_angle.set(Some(smooth));
-                        let rs = reset_seq.get_untracked();
-                        if rs != last_reset {
-                            detector.restart();
-                            last_reset = rs;
+                    } else {
+                        // Non-paired: angle of the locked side.
+                        let (angle, side) = joint_angle_locked(def, &kps, locked_side);
+                        locked_side = side;
+                        if let Some(angle) = angle {
+                            let smooth = angle_ema.update(angle);
+                            live_angle.set(Some(smooth));
+                            let rs = reset_seq.get_untracked();
+                            if rs != last_reset {
+                                detector.restart();
+                                last_reset = rs;
+                            }
+                            detector
+                                .set_thresholds(down_thr.get_untracked(), up_thr.get_untracked());
+                            let now = js_now();
+                            let before = detector.reps();
+                            detector.update(smooth, now as u64);
+                            let after = detector.reps();
+                            if after > before {
+                                rep_pulse.update(|c| *c += 1);
+                            }
+                            reps.set(after);
+                            phase.set(detector.phase());
                         }
-                        detector.set_thresholds(down_thr.get_untracked(), up_thr.get_untracked());
-                        let now = js_now();
-                        let before = detector.reps();
-                        detector.update(smooth, now as u64);
-                        let after = detector.reps();
-                        if after > before {
-                            rep_pulse.update(|c| *c += 1);
-                        }
-                        reps.set(after);
-                        phase.set(detector.phase());
                     }
                 }
             }
