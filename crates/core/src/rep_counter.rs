@@ -192,6 +192,51 @@ pub fn thresholds_from_range(min: f32, max: f32, margin: f32) -> (f32, f32) {
     (down, up)
 }
 
+/// Minimal share of the calibration samples that must cross each threshold.
+/// Below it the threshold sits in a gap of the observed distribution the user
+/// cannot reproduce (e.g. a noisy press bottom swings far below its stable
+/// hold), so it gets moved inward until it is attainable.
+const CALIB_REACH_MIN_FRAC: f32 = 0.10;
+
+/// Robust calibration thresholds from the raw angle samples of a calibration
+/// session.
+///
+/// Percentiles (p5/p95) discard single-frame keypoint dips and spikes that
+/// would otherwise drag the range to extremes the user never holds; the
+/// `margin` then insets both thresholds as in [`thresholds_from_range`].
+/// A reachability guard follows: if fewer than ~10% of the samples sat past
+/// a threshold, it is moved inward (down up, down up toward the bulk for
+/// `down`, down toward the bulk for `up`) until it is attainable, bounded
+/// by `CALIB_MIN_BAND`.
+pub fn calibrate_thresholds(samples: &[f32], margin: f32) -> (f32, f32) {
+    if samples.is_empty() {
+        return (0.0, 0.0);
+    }
+    let mut s: Vec<f32> = samples.to_vec();
+    s.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let n = s.len();
+    let lo = s[(n - 1) * 5 / 100];
+    let hi = s[(n - 1) * 95 / 100];
+    let (mut down, mut up) = thresholds_from_range(lo, hi, margin);
+    let need = ((n as f32) * CALIB_REACH_MIN_FRAC).ceil() as usize;
+    // down must be reachable: enough samples actually went below it.
+    while down + CALIB_MIN_BAND < up && s.iter().filter(|&&a| a < down).count() < need.max(1) {
+        down += 2.0;
+    }
+    // up must be reachable: enough samples actually went above it. The step
+    // is allowed to cross down + band; the reconcile below restores order.
+    while up > down && s.iter().filter(|&&a| a > up).count() < need.max(1) {
+        up -= 2.0;
+    }
+    // The guards can move past each other on lumpy distributions — keep the
+    // band ordered by pulling `down` back under `up` (still reachable, since
+    // `down` only ever moves up toward the bulk of the samples).
+    if up < down + CALIB_MIN_BAND {
+        down = (up - CALIB_MIN_BAND).max(lo);
+    }
+    (down, up)
+}
+
 /// Smallest observed range (degrees) that may produce counted reps.
 /// Below it the signal is treated as noise — calibration counts nothing.
 const CALIB_MIN_AMPLITUDE: f32 = 6.0;
@@ -595,6 +640,52 @@ mod tests {
         assert_eq!(clamp_calib_margin(7.5), 7.5);
         // NaN must not leak into the thresholds
         assert_eq!(clamp_calib_margin(f32::NAN), CALIB_DEFAULT_MARGIN);
+    }
+
+    /// One-frame keypoint dip far below the stable bottom hold, plus a normal
+    /// bottom band (60–90) and a top band (125–140): the dip must not drag
+    /// the range, and `down` must land inside the reachable bottom band.
+    #[test]
+    fn calibrate_thresholds_ignore_transient_dips() {
+        let mut s: Vec<f32> = vec![45.0]; // transient dip
+        for a in [60.0, 65.0, 70.0, 75.0, 80.0, 85.0, 90.0, 70.0, 65.0, 60.0] {
+            s.push(a);
+        }
+        for a in [125.0, 130.0, 135.0, 140.0, 130.0, 128.0, 132.0, 138.0] {
+            s.push(a);
+        }
+        let (down, up) = calibrate_thresholds(&s, CALIB_DEFAULT_MARGIN);
+        assert!(down > 55.0, "down={down} dragged by the dip");
+        assert!(down < 90.0, "down={down} unreachable from the bottom band");
+        assert!(up > 120.0 && up < 140.0, "up={up}");
+        assert!(down < up);
+    }
+
+    /// A threshold sitting in an empty gap of the distribution is moved
+    /// inward until enough samples cross it.
+    #[test]
+    fn calibrate_thresholds_reachability_guard() {
+        // 20 samples at 60–80 (bottom) and 2 at 150 (spiky top): with a big
+        // margin `up` would sit above almost nothing and must come down.
+        let mut s: Vec<f32> = Vec::new();
+        for a in [60.0, 65.0, 70.0, 75.0, 80.0, 62.0, 68.0, 74.0, 78.0, 66.0] {
+            s.push(a);
+            s.push(a);
+        }
+        s.push(150.0);
+        s.push(150.0);
+        let (down, up) = calibrate_thresholds(&s, 20.0);
+        let above = s.iter().filter(|&&a| a > up).count();
+        assert!(
+            above >= (s.len() as f32 * CALIB_REACH_MIN_FRAC).ceil() as usize,
+            "up={up} unreachable: only {above} samples above"
+        );
+        assert!(down < up);
+    }
+
+    #[test]
+    fn calibrate_thresholds_empty_samples() {
+        assert_eq!(calibrate_thresholds(&[], 10.0), (0.0, 0.0));
     }
 
     #[test]

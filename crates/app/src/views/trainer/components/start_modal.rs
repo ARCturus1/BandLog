@@ -7,7 +7,7 @@ use leptos::prelude::*;
 use crate::components::modal::{Modal, ModalButton};
 
 #[component]
-pub fn StartModal(on_ok: Callback<()>, on_calibrate: Callback<()>) -> impl IntoView {
+pub fn StartModal(on_ok: Callback<()>, on_calibrate: Callback<()>, hint: String) -> impl IntoView {
     // The body is built outside the attribute: a nested `view!` with a method
     // call inside `message=` is not parsed correctly by the outer macro.
     let message = view! {
@@ -16,6 +16,9 @@ pub fn StartModal(on_ok: Callback<()>, on_calibrate: Callback<()>) -> impl IntoV
             <p class="muted small" style="margin-top:8px">
                 "Совет: в первый раз выполните калибровку упражнения — она подберёт \
                  углы под вашу амплитуду движений."
+            </p>
+            <p class="muted small" style="margin-top:8px">
+                "Как встать: "{hint}
             </p>
         </>
     }

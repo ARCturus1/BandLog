@@ -25,6 +25,8 @@ const R_WRIST: usize = 10;
 pub struct ExerciseDef {
     pub id: &'static str,
     pub name: &'static str,
+    /// Positioning recommendation shown in the pre-start modal.
+    pub hint: &'static str,
     pub joint: Joint,
     /// paired (one-sided): one arm, then the other;
     /// counting follows the active arm, the set records the sum.
@@ -47,6 +49,7 @@ pub const EXERCISES: &[ExerciseDef] = &[
     ExerciseDef {
         id: "ex-squat",
         name: "Присед",
+        hint: "Станьте целиком в кадр, лучше боком к камере; камера на уровне бёдер, стопы на ширине плеч.",
         joint: Joint::Knee,
         pair: false,
         default_down: 100.0,
@@ -55,6 +58,7 @@ pub const EXERCISES: &[ExerciseDef] = &[
     ExerciseDef {
         id: "ex-lunge",
         name: "Выпады",
+        hint: "Боком к камере; отойдите на 2–3 метра, чтобы бедро, колено и голень рабочей ноги были в кадре.",
         joint: Joint::Knee,
         pair: false,
         default_down: 100.0,
@@ -63,6 +67,7 @@ pub const EXERCISES: &[ExerciseDef] = &[
     ExerciseDef {
         id: "ex-band-squat",
         name: "Присед с резиной",
+        hint: "Целиком в кадр, боком; резинка под стопами, отойдите так, чтобы колени не выходили за нижний край.",
         joint: Joint::Knee,
         pair: false,
         default_down: 100.0,
@@ -71,6 +76,7 @@ pub const EXERCISES: &[ExerciseDef] = &[
     ExerciseDef {
         id: "ex-rdl",
         name: "Румынская тяга",
+        hint: "Боком к камере, спину держите прямо; отойдите, чтобы таз и колени были полностью в кадре.",
         joint: Joint::Knee,
         pair: false,
         default_down: 100.0,
@@ -80,6 +86,7 @@ pub const EXERCISES: &[ExerciseDef] = &[
     ExerciseDef {
         id: "ex-pushup",
         name: "Отжимания",
+        hint: "Боком к камере, тело целиком в кадре; не подходите слишком близко — плечо, локоть и запястье должны быть видны.",
         joint: Joint::Elbow,
         pair: false,
         default_down: 95.0,
@@ -88,6 +95,7 @@ pub const EXERCISES: &[ExerciseDef] = &[
     ExerciseDef {
         id: "ex-bench",
         name: "Жим лёжа",
+        hint: "Камера сбоку; лежите так, чтобы локоть, плечо и запястье были в кадре.",
         joint: Joint::Elbow,
         pair: false,
         default_down: 95.0,
@@ -96,6 +104,7 @@ pub const EXERCISES: &[ExerciseDef] = &[
     ExerciseDef {
         id: "ex-ohp",
         name: "Жим стоя",
+        hint: "Целиком в кадр, фронтально или боком; отойдите на 2–3 метра, чтобы руки полностью разгибались в кадре.",
         joint: Joint::Elbow,
         pair: false,
         default_down: 95.0,
@@ -104,6 +113,7 @@ pub const EXERCISES: &[ExerciseDef] = &[
     ExerciseDef {
         id: "ex-row",
         name: "Тяга штанги в наклоне",
+        hint: "Боком к камере в наклоне; таз, плечо и локоть должны быть в кадре.",
         joint: Joint::Elbow,
         pair: false,
         default_down: 90.0,
@@ -112,6 +122,7 @@ pub const EXERCISES: &[ExerciseDef] = &[
     ExerciseDef {
         id: "ex-band-row",
         name: "Тяга резинки к поясу",
+        hint: "Боком или фронтально, резинка закреплена спереди; локоть и плечо тянущей руки — в кадре.",
         joint: Joint::Elbow,
         pair: false,
         default_down: 90.0,
@@ -120,6 +131,7 @@ pub const EXERCISES: &[ExerciseDef] = &[
     ExerciseDef {
         id: "ex-band-facepull",
         name: "Тяга резинки к лицу",
+        hint: "Фронтально к камере, локти на уровне плеч; отойдите, чтобы локти не выходили за края кадра.",
         joint: Joint::Elbow,
         pair: false,
         default_down: 90.0,
@@ -128,6 +140,7 @@ pub const EXERCISES: &[ExerciseDef] = &[
     ExerciseDef {
         id: "ex-band-bench",
         name: "Жим лёжа с резиной",
+        hint: "Камера сбоку; лежите так, чтобы локоть, плечо и запястье были видны.",
         joint: Joint::Elbow,
         pair: false,
         default_down: 95.0,
@@ -137,6 +150,7 @@ pub const EXERCISES: &[ExerciseDef] = &[
     ExerciseDef {
         id: "ex-curl-both",
         name: "Подъём на бицепс",
+        hint: "Фронтально, корпус неподвижно; отойдите на 2–3 метра, чтобы локти не выходили за кадр.",
         joint: Joint::Elbow,
         pair: false,
         default_down: 60.0,
@@ -146,6 +160,7 @@ pub const EXERCISES: &[ExerciseDef] = &[
     ExerciseDef {
         id: "ex-curl",
         name: "Подъём на бицепс одной рукой",
+        hint: "Фронтально; корпус неподвижен, работайте одной рукой — она должна быть целиком в кадре.",
         joint: Joint::Elbow,
         pair: true,
         default_down: 60.0,
@@ -154,6 +169,7 @@ pub const EXERCISES: &[ExerciseDef] = &[
     ExerciseDef {
         id: "ex-press",
         name: "Жим одной рукой",
+        hint: "Фронтально или боком; отойдите так, чтобы поднятая рука не выходила за верхний край кадра.",
         joint: Joint::Elbow,
         pair: true,
         default_down: 95.0,
@@ -162,6 +178,7 @@ pub const EXERCISES: &[ExerciseDef] = &[
     ExerciseDef {
         id: "ex-ohp-one",
         name: "Жим стоя одной рукой",
+        hint: "Фронтально; отойдите на 2–3 метра — поднятая рука должна полностью помещаться в кадр.",
         joint: Joint::Elbow,
         pair: true,
         default_down: 95.0,
@@ -170,6 +187,7 @@ pub const EXERCISES: &[ExerciseDef] = &[
     ExerciseDef {
         id: "ex-kb-row",
         name: "Тяга гири одной рукой",
+        hint: "Боком к камере, наклонитесь; плечо, локоть и запястье рабочей руки — в кадре.",
         joint: Joint::Elbow,
         pair: true,
         default_down: 90.0,

@@ -42,6 +42,8 @@ pub fn TrainerView() -> impl IntoView {
     let reps = RwSignal::new(0u32);
     let fps = RwSignal::new(0u32);
     let phase = RwSignal::new(Phase::Top);
+    // Smoothed angle of the side the detector watches — live readout over the camera.
+    let live_angle = RwSignal::new(Option::<f32>::None);
     let running = RwSignal::new(false);
     let sets_saved = RwSignal::new(0u32);
     // The selected exercise and its angle thresholds (loaded from the DB).
@@ -356,6 +358,7 @@ pub fn TrainerView() -> impl IntoView {
             error_msg,
             reps,
             phase,
+            live_angle,
             fps,
             calibrating,
             calib_reps,
@@ -504,6 +507,17 @@ pub fn TrainerView() -> impl IntoView {
                             <b>{move || match phase.get() { Phase::Top => "—", Phase::Down => "▼" }}</b> фаза
                         </span>
                         <span class="cs"><b>{move || sets_saved.get()}</b> подх</span>
+                        <span class="cs">
+                            "угол "
+                            <b>
+                                {move || {
+                                    live_angle
+                                        .get()
+                                        .map(|a| format!("{:.0}°", a))
+                                        .unwrap_or_else(|| "—".to_string())
+                                }}
+                            </b>
+                        </span>
                         <span class="cs cs-right"><b>{move || fps.get()}</b> FPS</span>
                     </div>
                 </Show>
@@ -631,7 +645,11 @@ pub fn TrainerView() -> impl IntoView {
 
             // Pre-start confirmation: recording begins 5 seconds after «ОК».
             <Show when=move || confirm_start.get()>
-                <StartModal on_ok=confirm_start_cb on_calibrate=confirm_calibrate_cb />
+                <StartModal
+                    on_ok=confirm_start_cb
+                    on_calibrate=confirm_calibrate_cb
+                    hint=exercise_def(&exercise.get()).hint.to_string()
+                />
             </Show>
         </div>
     }

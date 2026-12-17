@@ -12,8 +12,8 @@ use web_sys::{HtmlCanvasElement, HtmlVideoElement, MediaStream};
 use bandlog_core::filters::{DEFAULT_CONFIRM_FRAMES, Ema};
 use bandlog_core::model::{PoseConfigArgs, PoseConfigView, SaveSetDraftArgs, SetDraftView};
 use bandlog_core::rep_counter::{
-    CycleCounter, Phase, RepConfig, RepDetector, Side, active_side, clamp_calib_margin,
-    thresholds_from_range,
+    CycleCounter, Phase, RepConfig, RepDetector, Side, active_side, calibrate_thresholds,
+    clamp_calib_margin,
 };
 
 use super::camera::{
@@ -47,6 +47,8 @@ pub struct LoopSignals {
     pub error_msg: RwSignal<String>,
     pub reps: RwSignal<u32>,
     pub phase: RwSignal<Phase>,
+    /// Smoothed angle of the side the detector currently watches (UI readout).
+    pub live_angle: RwSignal<Option<f32>>,
     pub fps: RwSignal<u32>,
     pub calibrating: RwSignal<bool>,
     pub calib_reps: RwSignal<u32>,
@@ -82,6 +84,7 @@ pub async fn run_detection_loop(
         error_msg,
         reps,
         phase,
+        live_angle,
         fps,
         calibrating,
         calib_reps,
@@ -137,6 +140,13 @@ pub async fn run_detection_loop(
     let mut cycle = CycleCounter::new();
     let mut calib_min = f32::MAX;
     let mut calib_max = f32::MIN;
+    // Paired calibration: cumulative motion per side (index 0 = left, 1 = right)
+    // picks the working arm — a stationary arm must not pollute the range.
+    let mut calib_cum = [0.0f32; 2];
+    let mut calib_side: Option<Side> = None;
+    // Raw smoothed angles of the calibration session — the thresholds are
+    // computed from percentiles + a reachability guard over these.
+    let mut calib_samples: Vec<f32> = Vec::new();
     let mut was_calibrating = calibrating.get();
     let mut last_reset = reset_seq.get();
     let mut last_video_time = -1.0f64;
@@ -237,24 +247,59 @@ pub async fn run_detection_loop(
                             cycle.reset();
                             calib_min = f32::MAX;
                             calib_max = f32::MIN;
+                            calib_cum = [0.0; 2];
+                            calib_side = None;
+                            calib_samples.clear();
                             calib_reps.set(0);
                         }
                         was_calibrating = cal;
                     }
 
                     if calibrating.get_untracked() {
-                        // Guided calibration: angle of the chosen side, accumulate the range.
-                        if let Some(angle) = joint_angle(def, &kps) {
-                            let smooth = angle_ema.update(angle);
-                            calib_min = calib_min.min(smooth);
-                            calib_max = calib_max.max(smooth);
+                        // Guided calibration: accumulate the range of the WORKING side.
+                        // For paired exercises joint_angle may lock onto the stationary
+                        // arm (higher keypoint confidence), which yields a garbage
+                        // narrow range; instead follow the side with more cumulative
+                        // motion — the same idea the paired counting uses.
+                        let angle = if def.pair {
+                            let (l_raw, r_raw) = joint_angles_both(def, &kps);
+                            let prev_l = left_ema.value();
+                            let prev_r = right_ema.value();
+                            let l_sm = l_raw.map(|a| left_ema.update(a));
+                            let r_sm = r_raw.map(|a| right_ema.update(a));
+                            if let (Some(l), Some(p)) = (l_sm, prev_l) {
+                                calib_cum[0] += (l - p).abs();
+                            }
+                            if let (Some(r), Some(p)) = (r_sm, prev_r) {
+                                calib_cum[1] += (r - p).abs();
+                            }
+                            if calib_cum[0] > calib_cum[1] {
+                                calib_side = Some(Side::Left);
+                            } else if calib_cum[1] > calib_cum[0] {
+                                calib_side = Some(Side::Right);
+                            }
+                            match calib_side {
+                                Some(Side::Left) => l_sm,
+                                Some(Side::Right) => r_sm,
+                                None => None,
+                            }
+                        } else {
+                            joint_angle(def, &kps).map(|a| angle_ema.update(a))
+                        };
+                        if let Some(angle) = angle {
+                            calib_min = calib_min.min(angle);
+                            calib_max = calib_max.max(angle);
                             calib_range.set(Some((calib_min, calib_max)));
-                            if cycle.update(smooth) {
+                            live_angle.set(Some(angle));
+                            calib_samples.push(angle);
+                            if cycle.update(angle) {
                                 calib_reps.set(cycle.reps());
                                 if cycle.reps() >= CALIB_REPS_NEEDED {
                                     let margin = clamp_calib_margin(calib_margin.get_untracked());
-                                    let (down, up) =
-                                        thresholds_from_range(calib_min, calib_max, margin);
+                                    // Percentiles + reachability guard: transient
+                                    // keypoint dips must not strand the thresholds
+                                    // in unreachable gaps.
+                                    let (down, up) = calibrate_thresholds(&calib_samples, margin);
                                     down_thr.set(down);
                                     up_thr.set(up);
                                     calib_margin.set(margin);
@@ -310,6 +355,7 @@ pub async fn run_detection_loop(
                             } else {
                                 r_sm.unwrap_or(0.0)
                             };
+                            live_angle.set(Some(angle));
                             // Per-frame signal reads are untracked only: no subscription is
                             // needed here (the loop polls them anyway),
                             // and get() pays for the reactive machinery on every frame.
@@ -333,6 +379,7 @@ pub async fn run_detection_loop(
                     } else if let Some(angle) = joint_angle(def, &kps) {
                         // Non-paired: angle of the chosen side.
                         let smooth = angle_ema.update(angle);
+                        live_angle.set(Some(smooth));
                         let rs = reset_seq.get_untracked();
                         if rs != last_reset {
                             detector.restart();
