@@ -20,8 +20,8 @@ use web_sys::{HtmlCanvasElement, HtmlVideoElement};
 
 use bandlog_core::model::{PoseConfigArgs, PoseConfigView, SetDraftView, SettingArgs};
 use bandlog_core::rep_counter::{
-    CALIB_DEFAULT_MARGIN, CALIB_MARGIN_MAX, CALIB_MARGIN_MIN, Phase, clamp_calib_margin,
-    thresholds_from_range,
+    CALIB_DEFAULT_MARGIN, CALIB_MARGIN_MAX, CALIB_MARGIN_MIN, Phase, calibrate_thresholds,
+    clamp_calib_margin,
 };
 
 use camera::{ctx2d, el_by_id, run_countdown, scroll_camera_into_view, sleep_ms, stop_camera};
@@ -57,6 +57,10 @@ pub fn TrainerView() -> impl IntoView {
     let calibrating = RwSignal::new(false);
     let calib_reps = RwSignal::new(0u32);
     let calib_range = RwSignal::new(Option::<(f32, f32)>::None);
+    // Raw smoothed angle samples of the calibration session (written by the
+    // detection loop) — the manual "Готово" computes the thresholds from them
+    // with the same percentiles + reachability guard as the auto-finish.
+    let calib_samples: RwSignal<Vec<f32>> = RwSignal::new(Vec::new());
     // Countdown before calibration/start: 5…1 seconds of "get ready", shown as a
     // large translucent overlay over the camera; counting is paused while it ticks.
     let calib_countdown = RwSignal::new(0u8);
@@ -170,20 +174,24 @@ pub fn TrainerView() -> impl IntoView {
     });
 
     // Finish guided calibration: thresholds from the observed range → DB.
+    // Uses the SAME percentile + reachability path as the auto-finish after
+    // CALIB_REPS_NEEDED reps, so a manual early finish does not fall back to
+    // raw min/max (a single transient keypoint dip would strand the band).
     let finish_calibration = Callback::new(move |_: ()| {
         if !calibrating.get_untracked() {
             return;
         }
         calibrating.set(false);
+        let samples = calib_samples.get_untracked();
         let Some((min, max)) = calib_range.get_untracked() else {
             return;
         };
-        if max - min < 15.0 {
+        if samples.len() < 10 || max - min < 15.0 {
             info.set("Амплитуда слишком мала — калибровка не сохранена".into());
             return;
         }
         let margin = clamp_calib_margin(calib_margin.get_untracked());
-        let (down, up) = thresholds_from_range(min, max, margin);
+        let (down, up) = calibrate_thresholds(&samples, margin);
         let ex = exercise.get_untracked();
         down_thr.set(down);
         up_thr.set(up);
@@ -363,6 +371,7 @@ pub fn TrainerView() -> impl IntoView {
             calibrating,
             calib_reps,
             calib_range,
+            calib_samples,
             calib_countdown,
             down_thr,
             up_thr,
@@ -578,6 +587,12 @@ pub fn TrainerView() -> impl IntoView {
                         on:input=move |ev| {
                             if let Ok(v) = event_target_value(&ev).parse::<f32>() {
                                 down_thr.set(v);
+                                // Keep the band ordered (down < up): an inverted
+                                // hysteresis would make the counter flap —
+                                // push the up threshold away instead.
+                                if v >= up_thr.get_untracked() {
+                                    up_thr.set(v + 1.0);
+                                }
                             }
                         }
                         on:change=move |_| persist_thresholds.run(())
@@ -595,6 +610,10 @@ pub fn TrainerView() -> impl IntoView {
                         on:input=move |ev| {
                             if let Ok(v) = event_target_value(&ev).parse::<f32>() {
                                 up_thr.set(v);
+                                // Keep the band ordered (down < up).
+                                if v <= down_thr.get_untracked() {
+                                    down_thr.set(v - 1.0);
+                                }
                             }
                         }
                         on:change=move |_| persist_thresholds.run(())
@@ -622,7 +641,8 @@ pub fn TrainerView() -> impl IntoView {
                     />
                     <div class="muted small">
                         "Действует на следующую калибровку: пороги ставятся на \
-                         отступ ниже minima и выше maxima наблюдаемого диапазона."
+                         отступ внутрь наблюдаемого диапазона (по устойчивым \
+                         перцентилям, одиночные провалы кейпоинтов отбрасываются)."
                     </div>
                 </div>
             </div>

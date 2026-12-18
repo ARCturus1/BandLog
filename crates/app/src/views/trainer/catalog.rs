@@ -3,7 +3,7 @@
 
 use super::camera::{KeyPoint, MIN_SCORE};
 use super::enums::Joint;
-use bandlog_core::rep_counter::{CountAt, Side, angle_deg};
+use bandlog_core::rep_counter::{CountAt, GateAnchor, Side, angle_deg};
 
 // Knee angle (hip/knee/ankle).
 const L_HIP: usize = 11;
@@ -35,6 +35,11 @@ pub struct ExerciseDef {
     /// exercises — rows, curls) or the push / stand-up (extension-loaded —
     /// presses, squats). See `bandlog_core::rep_counter::CountAt`.
     pub count_at: CountAt,
+    /// Hard auxiliary gate: the body anchor the working hand must travel
+    /// toward for the rep to count (see
+    /// `bandlog_core::rep_counter::VectorGate`). `None` = no vector gate
+    /// (presses, legs): the angle hysteresis is the signature.
+    pub gate: Option<GateAnchor>,
     pub default_down: f32,
     pub default_up: f32,
 }
@@ -57,6 +62,7 @@ pub const EXERCISES: &[ExerciseDef] = &[
         joint: Joint::Knee,
         pair: false,
         count_at: CountAt::Up,
+        gate: None,
         default_down: 100.0,
         default_up: 160.0,
     },
@@ -67,6 +73,7 @@ pub const EXERCISES: &[ExerciseDef] = &[
         joint: Joint::Knee,
         pair: false,
         count_at: CountAt::Up,
+        gate: None,
         default_down: 100.0,
         default_up: 160.0,
     },
@@ -77,6 +84,7 @@ pub const EXERCISES: &[ExerciseDef] = &[
         joint: Joint::Knee,
         pair: false,
         count_at: CountAt::Up,
+        gate: None,
         default_down: 100.0,
         default_up: 160.0,
     },
@@ -87,6 +95,7 @@ pub const EXERCISES: &[ExerciseDef] = &[
         joint: Joint::Knee,
         pair: false,
         count_at: CountAt::Up,
+        gate: None,
         default_down: 100.0,
         default_up: 160.0,
     },
@@ -98,6 +107,7 @@ pub const EXERCISES: &[ExerciseDef] = &[
         joint: Joint::Elbow,
         pair: false,
         count_at: CountAt::Up,
+        gate: None,
         default_down: 95.0,
         default_up: 160.0,
     },
@@ -108,6 +118,7 @@ pub const EXERCISES: &[ExerciseDef] = &[
         joint: Joint::Elbow,
         pair: false,
         count_at: CountAt::Up,
+        gate: None,
         default_down: 95.0,
         default_up: 160.0,
     },
@@ -118,6 +129,7 @@ pub const EXERCISES: &[ExerciseDef] = &[
         joint: Joint::Elbow,
         pair: false,
         count_at: CountAt::Up,
+        gate: None,
         default_down: 95.0,
         default_up: 160.0,
     },
@@ -128,46 +140,51 @@ pub const EXERCISES: &[ExerciseDef] = &[
         joint: Joint::Elbow,
         pair: false,
         count_at: CountAt::Down,
+        gate: Some(GateAnchor::Hip),
         default_down: 90.0,
         default_up: 160.0,
     },
     ExerciseDef {
         id: "ex-band-row",
         name: "Тяга резинки к поясу",
-        hint: "Боком или фронтально, резинка закреплена спереди; локоть и плечо тянущей руки — в кадре.",
+        hint: "Боком или фронтально, резинка закреплена спереди; локоть и плечо тянущей руки — в кадре, корпус (таз) целиком.",
         joint: Joint::Elbow,
         pair: false,
         count_at: CountAt::Down,
+        gate: Some(GateAnchor::Hip),
         default_down: 90.0,
         default_up: 160.0,
     },
     ExerciseDef {
         id: "ex-row-chest",
         name: "Горизонтальная тяга к груди",
-        hint: "Боком или фронтально, резинка закреплена спереди на уровне груди; тяните руки к корпусу — локоть и плечо рабочей руки должны быть в кадре.",
+        hint: "Боком или фронтально, резинка закреплена спереди на уровне груди; тяните руки к корпусу — локоть и плечо рабочей руки в кадре, корпус (таз) целиком.",
         joint: Joint::Elbow,
         pair: false,
         count_at: CountAt::Down,
+        gate: Some(GateAnchor::Hip),
         default_down: 90.0,
         default_up: 160.0,
     },
     ExerciseDef {
         id: "ex-row-chest-one",
         name: "Горизонтальная тяга к груди одной рукой",
-        hint: "Боком или фронтально, резинка закреплена спереди на уровне груди; работайте одной рукой — локоть и плечо рабочей руки должны быть в кадре.",
+        hint: "Боком или фронтально, резинка закреплена спереди на уровне груди; работайте одной рукой — локоть и плечо рабочей руки в кадре, корпус (таз) целиком.",
         joint: Joint::Elbow,
         pair: true,
         count_at: CountAt::Down,
+        gate: Some(GateAnchor::Hip),
         default_down: 90.0,
         default_up: 160.0,
     },
     ExerciseDef {
         id: "ex-band-facepull",
         name: "Тяга резинки к лицу",
-        hint: "Фронтально к камере, локти на уровне плеч; отойдите, чтобы локти не выходили за края кадра.",
+        hint: "Фронтально к камере, локти на уровне плеч; отойдите, чтобы локти не выходили за края кадра, плечо и запястье рабочей руки — в кадре.",
         joint: Joint::Elbow,
         pair: false,
         count_at: CountAt::Down,
+        gate: Some(GateAnchor::Shoulder),
         default_down: 90.0,
         default_up: 160.0,
     },
@@ -178,6 +195,7 @@ pub const EXERCISES: &[ExerciseDef] = &[
         joint: Joint::Elbow,
         pair: false,
         count_at: CountAt::Up,
+        gate: None,
         default_down: 95.0,
         default_up: 160.0,
     },
@@ -189,6 +207,7 @@ pub const EXERCISES: &[ExerciseDef] = &[
         joint: Joint::Elbow,
         pair: false,
         count_at: CountAt::Down,
+        gate: Some(GateAnchor::Shoulder),
         default_down: 60.0,
         default_up: 150.0,
     },
@@ -200,6 +219,7 @@ pub const EXERCISES: &[ExerciseDef] = &[
         joint: Joint::Elbow,
         pair: true,
         count_at: CountAt::Down,
+        gate: Some(GateAnchor::Shoulder),
         default_down: 60.0,
         default_up: 150.0,
     },
@@ -210,6 +230,7 @@ pub const EXERCISES: &[ExerciseDef] = &[
         joint: Joint::Elbow,
         pair: true,
         count_at: CountAt::Up,
+        gate: None,
         default_down: 95.0,
         default_up: 160.0,
     },
@@ -220,23 +241,30 @@ pub const EXERCISES: &[ExerciseDef] = &[
         joint: Joint::Elbow,
         pair: true,
         count_at: CountAt::Up,
+        gate: None,
         default_down: 95.0,
         default_up: 160.0,
     },
     ExerciseDef {
         id: "ex-kb-row",
         name: "Тяга гири одной рукой",
-        hint: "Боком к камере, наклонитесь; плечо, локоть и запястье рабочей руки — в кадре.",
+        hint: "Боком к камере, наклонитесь; плечо, локоть и запястье рабочей руки — в кадре, корпус (таз) целиком.",
         joint: Joint::Elbow,
         pair: true,
         count_at: CountAt::Down,
+        gate: Some(GateAnchor::Hip),
         default_down: 90.0,
         default_up: 160.0,
     },
 ];
 
 /// Minimum change of the smoothed angle (°) for a side to count as "working".
-pub const MIN_MOTION: f32 = 3.0;
+///
+/// Applied to the EMA-smoothed per-frame delta, which is roughly HALF the raw
+/// change (EMA alpha = 0.5): a typical paired rep moves 1–3°/frame smoothed,
+/// so the threshold must stay well below that — at 3° slow paired reps never
+/// registered (the active side came back None for most of the movement).
+pub const MIN_MOTION: f32 = 1.0;
 
 pub fn exercise_def(id: &str) -> &'static ExerciseDef {
     EXERCISES
@@ -271,6 +299,43 @@ fn side_angles(
         ))
     };
     (side(a, b, c), side(a2, b2, c2))
+}
+
+/// Auxiliary-gate measurement for one side: (wrist-anchor distance, body
+/// scale). The anchor is the exercise's [`GateAnchor`]: the hip for rowing
+/// pulls, the shoulder for curls / face pulls. Body scale normalizes the
+/// travel threshold to the person's size (torso for the hip anchor, upper
+/// arm for the shoulder anchor), making it invariant to camera distance.
+///
+/// `None` when the exercise has no gate or a required keypoint is missing or
+/// below [`MIN_SCORE`] — the loop then feeds nothing and the hard gate
+/// suppresses the rep (person out of frame / walking toward the phone).
+pub fn gate_measurement(def: &ExerciseDef, kps: &[KeyPoint], side: Side) -> Option<(f32, f32)> {
+    let anchor = def.gate?;
+    let (sh_i, el_i, wr_i, hip_i, hip_alt) = match side {
+        Side::Left => (L_SHOULDER, L_ELBOW, L_WRIST, 11, 12),
+        Side::Right => (R_SHOULDER, R_ELBOW, R_WRIST, 12, 11),
+    };
+    let kp = |i: usize| kps.get(i).filter(|k| k.score >= MIN_SCORE);
+    let wr = kp(wr_i)?;
+    let sh = kp(sh_i)?;
+    let (dist, scale) = match anchor {
+        GateAnchor::Hip => {
+            let hip = kp(hip_i).or_else(|| kp(hip_alt))?;
+            (
+                (wr.x - hip.x).hypot(wr.y - hip.y),
+                (sh.x - hip.x).hypot(sh.y - hip.y),
+            )
+        }
+        GateAnchor::Shoulder => {
+            let el = kp(el_i)?;
+            (
+                (wr.x - sh.x).hypot(wr.y - sh.y),
+                (sh.x - el.x).hypot(sh.y - el.y),
+            )
+        }
+    };
+    Some((dist, scale))
 }
 
 /// Target joint angles for the exercise: (left side, right side).

@@ -46,6 +46,128 @@ pub enum Phase {
     Down,
 }
 
+/// Body anchor the working hand must travel toward for the repetition to
+/// count — the auxiliary signature of a movement, next to the joint angle.
+/// A curl and a row bend the elbow almost identically; what separates them
+/// is where the hand ends up: at the hip (row) or at the shoulder (curl,
+/// face pull).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum GateAnchor {
+    /// Travel toward the hip (rowing pulls: the hand ends at the waist).
+    #[default]
+    Hip,
+    /// Travel toward the shoulder (curls, face pulls: the hand ends near
+    /// the shoulder / face).
+    Shoulder,
+}
+
+/// Shrink of the wrist-anchor distance, in body-scale units, that confirms
+/// the travel. Body scale: torso (shoulder-hip) for [`GateAnchor::Hip`],
+/// upper arm (shoulder-elbow) for [`GateAnchor::Shoulder`]. Normalizing by
+/// the body makes the threshold invariant to camera distance and zoom.
+///
+/// A row travels ~0.4–0.6 torso toward the hip, a curl ~0.1 — 0.3 separates
+/// them with margin; walking swings change the distance by ~0.
+pub const GATE_RATIO_HIP: f32 = 0.30;
+
+/// Same, for the shoulder anchor (upper-arm units).
+pub const GATE_RATIO_SHOULDER: f32 = 0.35;
+
+/// Default shrink ratio for an anchor.
+pub fn gate_ratio(anchor: GateAnchor) -> f32 {
+    match anchor {
+        GateAnchor::Hip => GATE_RATIO_HIP,
+        GateAnchor::Shoulder => GATE_RATIO_SHOULDER,
+    }
+}
+
+/// Lower bound for the body scale fed to [`VectorGate::update`].
+///
+/// The scale comes from normalized keypoint coordinates (0..1), so a torso is
+/// ~0.1–0.3 — the guard only has to keep a degenerate (~0) scale from
+/// shrinking the required travel to zero; clamping it up to 1.0 would instead
+/// demand a travel larger than any body part and no gated rep could ever
+/// confirm (the regression this constant replaces demanded 0.30–0.35 of the
+/// whole frame).
+const GATE_MIN_SCALE: f32 = 1e-3;
+
+/// Hard auxiliary gate: the repetition counts only if the working hand
+/// travels toward the anchor by at least `ratio` body scales during the
+/// counted phase, confirmed over `DEFAULT_CONFIRM_FRAMES` consecutive
+/// samples (jitter cannot fake a travel).
+///
+/// Fed by the detection loop once per frame: while the joint is at the top
+/// the gate is armed with the current distance, during the counted phase
+/// each sample extends the shrink streak. Once confirmed it stays confirmed
+/// until re-armed (one confirmation per repetition cycle).
+///
+/// If the measurement is unavailable (anchor or wrist out of frame) the loop
+/// simply does not feed the gate — a hard gate then suppresses the rep, which
+/// is what stops phantom reps when the person walks toward the phone.
+#[derive(Debug, Clone)]
+pub struct VectorGate {
+    anchor: GateAnchor,
+    ratio: f32,
+    confirm: ConfirmFilter,
+    /// Wrist-anchor distance at the top of the movement.
+    start: Option<f32>,
+    /// Sticky per-cycle confirmation.
+    confirmed: bool,
+}
+
+impl VectorGate {
+    pub fn new(anchor: GateAnchor, ratio: f32) -> Self {
+        Self {
+            anchor,
+            ratio,
+            confirm: ConfirmFilter::new_default(),
+            start: None,
+            confirmed: false,
+        }
+    }
+
+    /// Arm the gate with the starting distance (joint at the top).
+    pub fn arm(&mut self, distance: f32) {
+        self.start = Some(distance);
+        self.confirmed = false;
+        self.confirm.reset();
+    }
+
+    /// Feed one sample; returns whether the travel is confirmed (sticky).
+    pub fn update(&mut self, distance: f32, scale: f32) -> bool {
+        if let Some(start) = self.start {
+            // `scale.max(GATE_MIN_SCALE)`: a degenerate body scale must not
+            // shrink the required travel to zero. The scale is in the same
+            // units as the distance (normalized frame coordinates), so any
+            // larger clamp would inflate the required travel beyond body size.
+            let shrink = start - distance;
+            if self
+                .confirm
+                .update(shrink >= self.ratio * scale.max(GATE_MIN_SCALE))
+            {
+                self.confirmed = true;
+            }
+        }
+        self.confirmed
+    }
+
+    /// Whether the travel of the current cycle is confirmed.
+    pub fn confirmed(&self) -> bool {
+        self.confirmed
+    }
+
+    /// Forget the cycle (re-arms on the next `arm`).
+    pub fn reset(&mut self) {
+        self.start = None;
+        self.confirmed = false;
+        self.confirm.reset();
+    }
+
+    pub fn anchor(&self) -> GateAnchor {
+        self.anchor
+    }
+}
+
 /// Detector settings.
 #[derive(Debug, Clone)]
 pub struct RepConfig {
@@ -53,8 +175,10 @@ pub struct RepConfig {
     pub down_threshold: f32,
     /// Angle above which it counts as "up" (hysteresis, e.g. 160°).
     pub up_threshold: f32,
-    /// If the bottom point is held longer than this (ms) —
-    /// the attempt is reset (twitching / resting).
+    /// If the angle stays below `down_threshold` (the bottom of the movement)
+    /// longer than this (ms) — the attempt is reset (twitching / resting).
+    /// The timer measures continuous time at the bottom, not the whole rep
+    /// duration, so slow controlled repetitions are not killed.
     pub bottom_timeout_ms: u64,
     /// Consecutive frames past a threshold before the phase changes or a rep
     /// counts. Guards against single-frame detector jitter (see `filters`).
@@ -84,14 +208,21 @@ pub struct RepDetector {
     cfg: RepConfig,
     phase: Phase,
     reps: u32,
-    /// When the bottom point was reached (used for the timeout).
-    bottom_since: Option<u64>,
     /// Angle must stay below `down_threshold` for `confirm_frames` frames
     /// before the phase goes Down.
     below: ConfirmFilter,
+    /// When the angle was last seen below `down_threshold` while the phase is
+    /// Down (the continuous bottom-hold timer; `None` once the angle leaves
+    /// the bottom).
+    bottom_since: Option<u64>,
     /// Angle must stay above `up_threshold` for `confirm_frames` frames
     /// before a repetition counts.
     above: ConfirmFilter,
+    /// Auxiliary vector gate (see [`VectorGate`]); `None` = no gate.
+    gate: Option<VectorGate>,
+    /// The repetition of the current cycle is already counted (a gated
+    /// `CountAt::Down` counts when the gate confirms mid-descent).
+    counted: bool,
 }
 
 impl RepDetector {
@@ -104,6 +235,8 @@ impl RepDetector {
             bottom_since: None,
             below: ConfirmFilter::new(confirm),
             above: ConfirmFilter::new(confirm),
+            gate: None,
+            counted: false,
         }
     }
 
@@ -123,6 +256,35 @@ impl RepDetector {
         self.bottom_since = None;
         self.below.reset();
         self.above.reset();
+        self.counted = false;
+        if let Some(g) = &mut self.gate {
+            g.reset();
+        }
+    }
+
+    /// Attach the auxiliary vector gate (hard: reps count only when the
+    /// hand travel toward the anchor is confirmed).
+    pub fn set_gate(&mut self, gate: VectorGate) {
+        self.gate = Some(gate);
+    }
+
+    /// Feed one gate sample (wrist-anchor distance and body scale). While
+    /// the joint is at the top the gate is armed with the current distance;
+    /// during the counted phase every sample extends the shrink streak.
+    pub fn feed_gate(&mut self, distance: f32, scale: f32) {
+        if let Some(g) = &mut self.gate {
+            match self.phase {
+                Phase::Top => g.arm(distance),
+                Phase::Down => {
+                    g.update(distance, scale);
+                }
+            }
+        }
+    }
+
+    /// Whether the attached gate allows counting the current cycle.
+    fn gate_ok(&self) -> bool {
+        self.gate.as_ref().is_none_or(|g| g.confirmed())
     }
 
     /// Process a new angle sample. Returns `true` if one repetition
@@ -137,30 +299,70 @@ impl RepDetector {
                     self.phase = Phase::Down;
                     self.bottom_since = Some(now_ms);
                     if self.cfg.count_at == CountAt::Down {
-                        // The pull itself is the rep; the return re-arms.
-                        self.reps += 1;
-                        return true;
+                        if self.gate_ok() {
+                            // The pull itself is the rep; the return re-arms.
+                            self.reps += 1;
+                            self.counted = true;
+                            return true;
+                        }
+                        // Angle alone is not enough: the hand travel must
+                        // confirm the movement (hard gate). The phase still
+                        // goes Down; the rep counts later, when the gate
+                        // confirms mid-descent.
+                        return false;
                     }
                 }
                 false
             }
             Phase::Down => {
                 // Twitching: held at the bottom too long — reset the attempt.
+                // The timer measures CONTINUOUS time below `down_threshold`,
+                // not the time since the phase started: a slow controlled rep
+                // (long eccentric, pause higher in the range) leaves the bottom
+                // and the timer stops, so only an actual rest at the bottom
+                // trips it.
                 // Only for `CountAt::Up`: with `CountAt::Down` the rep is
                 // already counted at the descent, and holding the squeeze at
                 // the bottom is normal technique, not a resting attempt.
-                if self.cfg.count_at == CountAt::Up
-                    && let Some(t0) = self.bottom_since
-                    && now_ms.saturating_sub(t0) > self.cfg.bottom_timeout_ms
+                if self.cfg.count_at == CountAt::Up {
+                    let at_bottom = angle < self.cfg.down_threshold;
+                    match self.bottom_since {
+                        Some(t0) if at_bottom => {
+                            if now_ms.saturating_sub(t0) > self.cfg.bottom_timeout_ms {
+                                self.reset();
+                                return false;
+                            }
+                        }
+                        // Left the bottom (ascent into the hysteresis band) —
+                        // stop the timer; back at the bottom — start over.
+                        _ => {
+                            self.bottom_since = if at_bottom { Some(now_ms) } else { None };
+                        }
+                    }
+                }
+                if self.gate.is_some()
+                    && self.cfg.count_at == CountAt::Down
+                    && !self.counted
+                    && self.gate_ok()
+                    && angle < self.cfg.down_threshold
                 {
-                    self.reset();
-                    return false;
+                    // The travel confirmed while the hand is still at the
+                    // bottom: the rep counts here.
+                    self.reps += 1;
+                    self.counted = true;
+                    return true;
                 }
                 if self.above.update(angle > self.cfg.up_threshold) {
                     if self.cfg.count_at == CountAt::Up {
-                        self.reps += 1;
+                        if self.gate_ok() {
+                            self.reps += 1;
+                            self.reset();
+                            return true;
+                        }
+                        // Gated ascent without a confirmed travel: the
+                        // attempt is wasted, re-arm.
                         self.reset();
-                        return true;
+                        return false;
                     }
                     // `CountAt::Down`: the ascent re-arms the detector for
                     // the next pull; nothing is counted here.
@@ -173,9 +375,15 @@ impl RepDetector {
     }
 
     /// Update thresholds without resetting the counter — live slider tuning.
+    ///
+    /// An inverted or non-finite band (down >= up) would make the state
+    /// machine flap and double-count, so it is ignored and the previous
+    /// thresholds are kept.
     pub fn set_thresholds(&mut self, down: f32, up: f32) {
-        self.cfg.down_threshold = down;
-        self.cfg.up_threshold = up;
+        if down.is_finite() && up.is_finite() && down < up {
+            self.cfg.down_threshold = down;
+            self.cfg.up_threshold = up;
+        }
     }
 
     /// Zero the counter and phase (new set / exercise change).
@@ -545,6 +753,52 @@ mod tests {
         assert_eq!(d.reps(), 1);
     }
 
+    /// A slow rep must NOT be killed by the bottom timeout: the timer measures
+    /// continuous time at the bottom, and stops as soon as the angle leaves
+    /// it — even when the whole rep takes longer than the timeout.
+    #[test]
+    fn slow_ascent_is_not_reset_by_bottom_timeout() {
+        let mut d = RepDetector::new(cfg());
+        assert!(!d.update(90.0, 0)); // phase Down at t=0
+        assert!(!d.update(90.0, 500)); // brief hold at the bottom
+        // Slow ascent through the hysteresis band: the bottom-hold timer is
+        // cleared once the angle leaves the bottom.
+        for t in [1_000, 2_000, 3_000, 4_000] {
+            assert!(!d.update(130.0, t));
+        }
+        // The whole rep took > 4s since the phase started, but the bottom was
+        // held < 1s — the rep still counts.
+        assert!(d.update(170.0, 4_500));
+        assert_eq!(d.reps(), 1);
+    }
+
+    /// Continuous rest at the bottom still trips the timeout.
+    #[test]
+    fn bottom_hold_timeout_counts_continuous_time() {
+        let mut d = RepDetector::new(cfg());
+        assert!(!d.update(90.0, 0));
+        // Leaves the bottom briefly (timer restarts), then rests again.
+        assert!(!d.update(130.0, 1_000));
+        assert!(!d.update(90.0, 2_000)); // timer restarts at t=2000
+        assert!(!d.update(90.0, 4_000)); // 2s at the bottom — not yet
+        assert!(!d.update(90.0, 5_500)); // > 3s continuous — attempt reset
+        assert_eq!(d.phase(), Phase::Top);
+    }
+
+    /// An inverted threshold band must not corrupt the state machine.
+    #[test]
+    fn inverted_thresholds_are_ignored() {
+        let mut d = RepDetector::new(cfg());
+        d.set_thresholds(170.0, 60.0); // down >= up — ignored
+        assert_eq!(d.cfg.down_threshold, 100.0);
+        assert_eq!(d.cfg.up_threshold, 160.0);
+        d.set_thresholds(f32::NAN, 160.0); // non-finite — ignored
+        assert_eq!(d.cfg.down_threshold, 100.0);
+        d.set_thresholds(120.0, 170.0); // valid — applied
+        assert_eq!(d.cfg.down_threshold, 120.0);
+        assert_eq!(d.cfg.up_threshold, 170.0);
+    }
+
     #[test]
     fn angle_deg_straight_and_right() {
         let straight = angle_deg((0.0, 0.0), (1.0, 0.0), (2.0, 0.0));
@@ -794,6 +1048,135 @@ mod tests {
         assert!(!d.update(95.0, 200));
         assert!(d.update(95.0, 250));
         assert_eq!(d.reps(), 1);
+    }
+
+    /// A gated `CountAt::Down` detector (hip anchor, shrink ratio 0.3).
+    fn gated_down() -> RepDetector {
+        let mut d = RepDetector::new(cfg_counting_down());
+        d.set_gate(VectorGate::new(GateAnchor::Hip, 0.3));
+        d
+    }
+
+    /// The curl-that-is-not-a-row: the elbow bends below the threshold, but
+    /// the hand never travels toward the hip — the hard gate must swallow it.
+    #[test]
+    fn gated_down_curl_without_travel_is_not_counted() {
+        let mut d = gated_down();
+        // top: hand at 1.0 torso from the hip
+        d.feed_gate(1.0, 1.0);
+        assert!(!d.update(90.0, 0)); // phase goes Down, gate unconfirmed
+        // bottom hold: distance never shrinks (a curl keeps the hand at the hip)
+        for t in 50..=500 {
+            d.feed_gate(1.0, 1.0);
+            assert!(!d.update(90.0, t));
+        }
+        assert_eq!(d.reps(), 0);
+        // return re-arms, still nothing
+        d.feed_gate(1.0, 1.0);
+        assert!(!d.update(170.0, 600));
+        assert_eq!(d.reps(), 0);
+    }
+
+    /// The real row: the hand travels from 1.2 to 0.6 torso (shrink 0.6 ≥
+    /// 0.3) — the rep counts exactly once per pull. The gate confirms over
+    /// `DEFAULT_CONFIRM_FRAMES` consecutive shrink samples.
+    #[test]
+    fn gated_down_row_travel_counts_once() {
+        let mut d = gated_down();
+        d.feed_gate(1.2, 1.0); // arm at the top
+        assert!(!d.update(90.0, 0)); // phase Down, gate not yet confirmed
+        // three consecutive shrink samples confirm the travel; the third
+        // one also completes the rep (it is still at the bottom)
+        d.feed_gate(0.8, 1.0);
+        assert!(!d.update(90.0, 50)); // streak 1
+        d.feed_gate(0.8, 1.0);
+        assert!(!d.update(90.0, 100)); // streak 2
+        d.feed_gate(0.8, 1.0);
+        assert!(d.update(90.0, 150), "the confirmed pull counts");
+        assert_eq!(d.reps(), 1);
+        // extra frames at the bottom must not double-count
+        for t in 200..=500 {
+            d.feed_gate(0.6, 1.0);
+            assert!(!d.update(90.0, t));
+        }
+        assert_eq!(d.reps(), 1);
+        // the return re-arms; the next pull counts
+        d.feed_gate(1.2, 1.0);
+        assert!(!d.update(170.0, 600));
+        d.feed_gate(1.2, 1.0);
+        assert!(!d.update(90.0, 700));
+        d.feed_gate(0.7, 1.0);
+        assert!(!d.update(90.0, 750));
+        d.feed_gate(0.7, 1.0);
+        assert!(!d.update(90.0, 800));
+        d.feed_gate(0.7, 1.0);
+        assert!(d.update(90.0, 850));
+        assert_eq!(d.reps(), 2);
+    }
+
+    /// Regression: the gate must work in PRODUCTION units. Keypoints are
+    /// normalized to the frame (0..1), so the torso is ~0.15 and a row travel
+    /// is ~0.3 of it. The old `scale.max(1.0)` demanded a travel of 0.30 of
+    /// the whole frame — larger than any body part — and no gated rep could
+    /// ever confirm.
+    #[test]
+    fn gated_down_row_counts_in_normalized_frame_units() {
+        let mut d = gated_down();
+        // Person fills ~0.6 of the frame: torso (shoulder-hip) ~0.15.
+        // Arm extended: wrist 0.45 from the hip.
+        d.feed_gate(0.45, 0.15);
+        assert!(!d.update(90.0, 0)); // phase Down, gate not yet confirmed
+        // Pull: the wrist travels to 0.15 from the hip (shrink 0.30 in frame
+        // units = 2 torso — far above the 0.30·torso = 0.045 requirement)
+        // and holds there; the 3rd consecutive shrink sample confirms.
+        let mut counted = 0;
+        for (i, dist) in [0.30, 0.20, 0.15, 0.15, 0.15].into_iter().enumerate() {
+            d.feed_gate(dist, 0.15);
+            if d.update(90.0, 50 * (i as u64 + 1)) {
+                counted += 1;
+            }
+        }
+        assert_eq!(counted, 1);
+        assert_eq!(d.reps(), 1, "the row must count in normalized units");
+    }
+
+    /// Same regression for the shoulder anchor (curl): upper arm ~0.12 of the
+    /// frame, hand travels 0.30 → 0.05 (shrink 0.25 ≥ 0.35·0.12 = 0.042).
+    #[test]
+    fn gated_curl_counts_with_shoulder_anchor_normalized() {
+        let mut d = RepDetector::new(cfg_counting_down());
+        d.set_gate(VectorGate::new(
+            GateAnchor::Shoulder,
+            gate_ratio(GateAnchor::Shoulder),
+        ));
+        d.feed_gate(0.30, 0.12); // arm extended: wrist 0.30 from the shoulder
+        assert!(!d.update(90.0, 0)); // phase Down
+        let mut counted = 0;
+        for (i, dist) in [0.20, 0.10, 0.05, 0.05, 0.05].into_iter().enumerate() {
+            d.feed_gate(dist, 0.12);
+            if d.update(90.0, 50 * (i as u64 + 1)) {
+                counted += 1;
+            }
+        }
+        assert_eq!(counted, 1);
+        assert_eq!(d.reps(), 1, "the curl must count in normalized units");
+    }
+
+    /// Hard gate without measurement (person walked out of frame): the loop
+    /// feeds nothing, so no rep can complete — the phantom-rep case.
+    #[test]
+    fn gated_down_without_measurements_counts_nothing() {
+        let mut d = gated_down();
+        for t in 0..10 {
+            assert!(!d.update(90.0, t * 50));
+        }
+        assert_eq!(d.reps(), 0);
+        // and a gated ascent never counts either
+        let mut u = RepDetector::new(cfg());
+        u.set_gate(VectorGate::new(GateAnchor::Hip, 0.3));
+        assert!(!u.update(90.0, 0));
+        assert!(!u.update(170.0, 50));
+        assert_eq!(u.reps(), 0);
     }
 
     /// A full rep with the confirmation filter on: the angle has to stay past
