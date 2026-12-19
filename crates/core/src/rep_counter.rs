@@ -4,7 +4,9 @@
 //! and monotonic time; a hysteresis state machine counts repetitions.
 //! Tested on desktop with synthetic trajectories.
 
-use crate::filters::{ConfirmFilter, DEFAULT_CONFIRM_FRAMES};
+use std::collections::VecDeque;
+
+use crate::filters::{ConfirmFilter, DEFAULT_CONFIRM_FRAMES, Ema};
 
 /// Angle (degrees) between rays b->a and b->c at point b (2D coordinates).
 pub fn angle_deg(a: (f32, f32), b: (f32, f32), c: (f32, f32)) -> f32 {
@@ -20,6 +22,29 @@ pub fn angle_deg(a: (f32, f32), b: (f32, f32), c: (f32, f32)) -> f32 {
     let cos = (dot / (n1 * n2)).clamp(-1.0, 1.0);
     cos.acos().to_degrees()
 }
+
+/// Keypoints outside the frame (plus a margin) are unreliable: the model
+/// extrapolates truncated limbs and the angle computed from them is garbage.
+/// A raised arm leaving the frame, for example, drags a calibration range far
+/// below the exercise's real one and strands the counter — such keypoints
+/// must not reach the angle math.
+pub const FRAME_MARGIN: f32 = 0.05;
+
+pub fn keypoint_in_frame(x: f32, y: f32) -> bool {
+    // NaN fails every comparison — a NaN keypoint is rejected.
+    (-FRAME_MARGIN..=1.0 + FRAME_MARGIN).contains(&x)
+        && (-FRAME_MARGIN..=1.0 + FRAME_MARGIN).contains(&y)
+}
+
+/// Largest deviation of a calibrated threshold from the exercise's typical
+/// one that is still accepted (degrees).
+///
+/// Far beyond it the calibration samples were garbage — the person was too
+/// close to the camera and the working limb was truncated at the frame edge,
+/// so the observed range sits far below the real movement range. Saving such
+/// thresholds strands the counter (the bottom never reaches `down`), so they
+/// are rejected and the previous thresholds are kept.
+pub const CALIB_SANITY_DEG: f32 = 30.0;
 
 /// Which phase of the movement completes a repetition — the direction of
 /// the load. Rows and curls are loaded in flexion (the pull), presses and
@@ -441,6 +466,16 @@ pub fn thresholds_from_range(min: f32, max: f32, margin: f32) -> (f32, f32) {
 /// hold), so it gets moved inward until it is attainable.
 const CALIB_REACH_MIN_FRAC: f32 = 0.10;
 
+/// Stricter share required specifically for the `up` threshold. The rep
+/// completes when the angle climbs back above `up` for `confirm_frames`
+/// consecutive frames, so `up` must sit at the SUSTAINED top of the movement,
+/// not at a brief peak. A threshold placed at the p95 peak is reachable only
+/// for slow, full calibration reps: faster working reps produce shorter peaks
+/// (and the smoothing EMA lags them), so the angle never holds above `up` and
+/// no repetition ever counts. Requiring a larger fraction of samples above
+/// `up` pulls it down into the range the working reps actually sustain.
+const CALIB_UP_REACH_FRAC: f32 = 0.30;
+
 /// Robust calibration thresholds from the raw angle samples of a calibration
 /// session.
 ///
@@ -462,13 +497,15 @@ pub fn calibrate_thresholds(samples: &[f32], margin: f32) -> (f32, f32) {
     let hi = s[(n - 1) * 95 / 100];
     let (mut down, mut up) = thresholds_from_range(lo, hi, margin);
     let need = ((n as f32) * CALIB_REACH_MIN_FRAC).ceil() as usize;
+    let need_up = ((n as f32) * CALIB_UP_REACH_FRAC).ceil() as usize;
     // down must be reachable: enough samples actually went below it.
     while down + CALIB_MIN_BAND < up && s.iter().filter(|&&a| a < down).count() < need.max(1) {
         down += 2.0;
     }
-    // up must be reachable: enough samples actually went above it. The step
+    // up must be reachable by the sustained top, not a brief peak: require a
+    // larger share of samples above it (see `CALIB_UP_REACH_FRAC`). The step
     // is allowed to cross down + band; the reconcile below restores order.
-    while up > down && s.iter().filter(|&&a| a > up).count() < need.max(1) {
+    while up > down && s.iter().filter(|&&a| a > up).count() < need_up.max(1) {
         up -= 2.0;
     }
     // The guards can move past each other on lumpy distributions — keep the
@@ -616,42 +653,163 @@ pub enum Side {
     Right,
 }
 
-/// Active side by motion: which side's angle changed more within the frame.
-/// Returns `None` when there is no data or both sides are nearly still
-/// (change smaller than `min_motion` degrees) — in that case
-/// the repetition counter is left alone.
+/// Motion dominance ratio for the sticky side lock: the challenger side must
+/// move at least this many times more than the locked side (plus a `min_motion`
+/// floor) to take over. Damps frame-by-frame flapping during an arm change —
+/// every flip resets the detector and swallows the rep in progress.
+pub const SIDE_SWITCH_RATIO: f32 = 1.5;
+
+/// Which side the paired detector should watch this frame — a sticky lock.
 ///
-/// `left`/`right` are the sides' current angles, `prev_left`/`prev_right` the
-/// angles from the previous frame. Angles must be smoothed (EMA) so that
-/// detection noise does not create a false "movement".
-pub fn active_side(
-    left: Option<f32>,
-    right: Option<f32>,
-    prev_left: Option<f32>,
-    prev_right: Option<f32>,
+/// The locked side is KEPT while it is visible and fed every frame, even when
+/// it stands still: the confirmation filters inside `RepDetector` need
+/// consecutive frames at the extremes of the movement, and the extremes are
+/// exactly the still frames. Gating the feed by per-frame motion (the old
+/// `active_side`) starved those frames — slow reps never completed and the
+/// top/bottom confirmations were silently lost.
+///
+/// A switch happens only on clear dominance: the challenger must be visible
+/// and move at least `min_motion` AND at least `SIDE_SWITCH_RATIO` times the
+/// locked side's motion (plus the floor again). With no lock, the side with
+/// real motion is picked; a fully still frame picks nobody.
+pub fn active_side_locked(
+    locked: Option<Side>,
+    left_visible: bool,
+    right_visible: bool,
+    left_move: f32,
+    right_move: f32,
     min_motion: f32,
 ) -> Option<Side> {
-    let l_move = match (left, prev_left) {
-        (Some(l), Some(p)) => (l - p).abs(),
-        _ => 0.0,
+    let dominates = |challenger: f32, held: f32| {
+        challenger >= min_motion && challenger >= held * SIDE_SWITCH_RATIO + min_motion
     };
-    let r_move = match (right, prev_right) {
-        (Some(r), Some(p)) => (r - p).abs(),
-        _ => 0.0,
-    };
-    match (left.is_some(), right.is_some()) {
-        (true, true) => {
-            if l_move < min_motion && r_move < min_motion {
-                None // both sides standing still — do not count
-            } else if l_move >= r_move {
+    // A side stays "in play" while it is visible OR its decayed motion is still
+    // elevated. A momentary keypoint dropout (the wrist leaves the frame for a
+    // frame or two mid-rep) must not read as "arm gone": otherwise the lock
+    // flips to the resting arm and back on every dropout, and each flip resets
+    // the detector, so no repetition ever completes.
+    let l_in_play = left_visible || left_move >= min_motion;
+    let r_in_play = right_visible || right_move >= min_motion;
+    match locked {
+        Some(Side::Left) if l_in_play => {
+            if r_in_play && dominates(right_move, left_move) {
+                Some(Side::Right)
+            } else {
+                Some(Side::Left)
+            }
+        }
+        Some(Side::Right) if r_in_play => {
+            if l_in_play && dominates(left_move, right_move) {
                 Some(Side::Left)
             } else {
                 Some(Side::Right)
             }
         }
-        (true, false) => Some(Side::Left),
-        (false, true) => Some(Side::Right),
-        (false, false) => None,
+        // No usable lock (None, or the locked side neither visible nor moving):
+        // pick by motion; a single in-play side is used even when still, so its
+        // frames keep feeding the detector.
+        _ => match (l_in_play, r_in_play) {
+            (true, true) => {
+                if left_move >= min_motion && left_move >= right_move {
+                    Some(Side::Left)
+                } else if right_move >= min_motion {
+                    Some(Side::Right)
+                } else {
+                    None
+                }
+            }
+            (true, false) => Some(Side::Left),
+            (false, true) => Some(Side::Right),
+            (false, false) => None,
+        },
+    }
+}
+
+/// Length of the smoothed-scale drift window, frames (~0.9 s at the throttled
+/// detection rate).
+const APPROACH_WINDOW: usize = 25;
+
+/// Relative trend of the smoothed bone length over the window that counts as
+/// "walking toward/away from the camera". The metric is the difference of the
+/// window halves' means: random keypoint jitter cancels in both means (~1% on
+/// the difference), while a steady approach/retreat shows up as a systematic
+/// difference (~12% of the slope per frame over the window). A max-min spread
+/// would false-flag on jittery bone-length readings instead.
+const APPROACH_DRIFT: f32 = 0.05;
+
+/// Consecutive drifting frames before the caller should drop the stale
+/// detector/EMA state (a half-finished rep cannot be completed later).
+const APPROACH_RESET_FRAMES: u32 = 10;
+
+/// Detects the person walking toward/away from the camera by the apparent body
+/// scale — a bone length (shoulder–elbow, hip–knee) in normalized frame units.
+///
+/// The scale is invariant to the joint angle (a repetition does NOT change it)
+/// but grows as the person approaches, so a drifting scale means the joint
+/// angle is perspective garbage (truncated limbs, foreshortening) and must not
+/// feed the counter. This is what stops phantom reps when the person walks up
+/// to the phone with bent arms: the bent-arm angle sits below the bottom
+/// threshold, and any perspective drift across the top threshold used to
+/// complete a phantom repetition.
+pub struct ApproachGuard {
+    ema: Ema,
+    window: VecDeque<f32>,
+    streak: u32,
+}
+
+impl Default for ApproachGuard {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ApproachGuard {
+    pub fn new() -> Self {
+        Self {
+            ema: Ema::new(0.3),
+            window: VecDeque::new(),
+            streak: 0,
+        }
+    }
+
+    /// Feed one scale sample. Returns `true` while the scale is stable (the
+    /// counter may be fed); `false` while the person is approaching/leaving.
+    pub fn update(&mut self, scale: f32) -> bool {
+        let smoothed = self.ema.update(scale);
+        self.window.push_back(smoothed);
+        if self.window.len() > APPROACH_WINDOW {
+            self.window.pop_front();
+        }
+        let n = self.window.len();
+        if n < 4 {
+            // Not enough history to judge a trend yet.
+            self.streak = 0;
+            return true;
+        }
+        let half = n / 2;
+        let first: f32 = self.window.iter().take(half).sum::<f32>() / half as f32;
+        let second: f32 = self.window.iter().skip(half).sum::<f32>() / (n - half) as f32;
+        let mean = (first + second) / 2.0;
+        // Trend robust to keypoint noise: jitter cancels in both half-means;
+        // a steady approach/retreat shows up as a systematic difference.
+        let drifting = mean > 0.0 && (second - first).abs() / mean > APPROACH_DRIFT;
+        if drifting {
+            self.streak = self.streak.saturating_add(1);
+        } else {
+            self.streak = 0;
+        }
+        !drifting
+    }
+
+    /// True while the drift is sustained — the caller should drop the stale
+    /// detector/EMA state and re-arm the guard.
+    pub fn resetting(&self) -> bool {
+        self.streak >= APPROACH_RESET_FRAMES
+    }
+
+    /// Forget the history (side switch / camera flip / pose loss).
+    pub fn reset(&mut self) {
+        *self = Self::new();
     }
 }
 
@@ -797,6 +955,19 @@ mod tests {
         d.set_thresholds(120.0, 170.0); // valid — applied
         assert_eq!(d.cfg.down_threshold, 120.0);
         assert_eq!(d.cfg.up_threshold, 170.0);
+    }
+
+    #[test]
+    fn keypoint_in_frame_bounds() {
+        assert!(keypoint_in_frame(0.0, 0.0));
+        assert!(keypoint_in_frame(1.0, 1.0));
+        // Slight overshoot is tolerated (keypoints can land a hair outside).
+        assert!(keypoint_in_frame(0.5, -0.03));
+        // Clearly outside: a truncated limb.
+        assert!(!keypoint_in_frame(1.2, 0.5));
+        assert!(!keypoint_in_frame(-0.3, 0.5));
+        // NaN fails every comparison — rejected.
+        assert!(!keypoint_in_frame(f32::NAN, 0.5));
     }
 
     #[test]
@@ -978,6 +1149,43 @@ mod tests {
             above >= (s.len() as f32 * CALIB_REACH_MIN_FRAC).ceil() as usize,
             "up={up} unreachable: only {above} samples above"
         );
+        assert!(down < up);
+    }
+
+    /// The `up` threshold must sit at the sustained top, not at a brief peak:
+    /// faster working reps produce shorter peaks (and the smoothing EMA lags
+    /// them), so a threshold parked at the spike is never reached and no rep
+    /// counts. A larger reachability share for `up` pulls it into the range the
+    /// working reps actually sustain.
+    #[test]
+    fn calibrate_up_threshold_avoids_a_brief_peak() {
+        let mut s: Vec<f32> = Vec::new();
+        // Bottom band.
+        for a in [70.0, 75.0, 80.0, 85.0, 90.0] {
+            s.push(a);
+            s.push(a);
+            s.push(a);
+            s.push(a);
+        }
+        // Sustained top band (~150-160): where the working reps actually hold.
+        for a in [150.0, 155.0, 158.0, 160.0] {
+            s.push(a);
+            s.push(a);
+            s.push(a);
+        }
+        // A brief cluster at full extension: more than the old 10% reach floor
+        // (so the old rule would park `up` here) but below the sustained top.
+        for a in [176.0, 179.0] {
+            s.push(a);
+            s.push(a);
+            s.push(a);
+            s.push(a);
+        }
+        let (down, up) = calibrate_thresholds(&s, CALIB_DEFAULT_MARGIN);
+        // `up` must drop to the sustained top (~150-160), not sit at the
+        // 176-179 cluster; otherwise faster reps never climb above it.
+        assert!(up < 165.0, "up={up} parked at the brief peak");
+        assert!(up >= 145.0, "up={up} fell below the sustained top");
         assert!(down < up);
     }
 
@@ -1252,41 +1460,137 @@ mod tests {
     }
 
     #[test]
-    fn active_side_picks_more_moving() {
-        // left moves strongly, right stands still
+    fn sticky_lock_keeps_the_side_while_still() {
+        // The locked side is kept even when both sides stand still — the feed
+        // must continue so the confirmation filters can complete at the
+        // movement extremes.
         assert_eq!(
-            active_side(Some(100.0), Some(170.0), Some(80.0), Some(170.0), 3.0),
+            active_side_locked(Some(Side::Left), true, true, 0.1, 0.1, 1.0),
             Some(Side::Left)
         );
-        // right moves, left stands still
         assert_eq!(
-            active_side(Some(100.0), Some(150.0), Some(100.0), Some(170.0), 3.0),
+            active_side_locked(Some(Side::Right), true, true, 0.1, 0.1, 1.0),
             Some(Side::Right)
         );
     }
 
     #[test]
-    fn active_side_none_when_both_still() {
-        // both sides nearly still (noise < min_motion)
+    fn sticky_lock_switches_on_clear_dominance() {
+        // Right moves strongly, Left stands still: switch.
         assert_eq!(
-            active_side(Some(100.0), Some(170.0), Some(101.0), Some(171.0), 3.0),
-            None
+            active_side_locked(Some(Side::Left), true, true, 0.1, 2.0, 1.0),
+            Some(Side::Right)
         );
-        // no data
-        assert_eq!(active_side(None, None, None, None, 3.0), None);
+        // Left locked, Right moves but not dominantly (below the floor and
+        // below the ratio): keep Left — an arm-change jitter must not flip.
+        assert_eq!(
+            active_side_locked(Some(Side::Left), true, true, 2.0, 2.5, 1.0),
+            Some(Side::Left)
+        );
+        // Challenger below the motion floor: keep the locked side.
+        assert_eq!(
+            active_side_locked(Some(Side::Left), true, true, 0.1, 0.9, 1.0),
+            Some(Side::Left)
+        );
     }
 
     #[test]
-    fn active_side_single_visible() {
-        // only one side visible
+    fn sticky_lock_falls_through_when_locked_side_is_lost() {
+        // Locked Left disappeared: pick the visible Right even when still.
         assert_eq!(
-            active_side(Some(100.0), None, None, None, 3.0),
-            Some(Side::Left)
-        );
-        assert_eq!(
-            active_side(None, Some(100.0), None, None, 3.0),
+            active_side_locked(Some(Side::Left), false, true, 0.0, 0.0, 1.0),
             Some(Side::Right)
         );
+        // No lock, both visible and still: nobody is picked.
+        assert_eq!(active_side_locked(None, true, true, 0.2, 0.2, 1.0), None);
+        // No lock, Left moves: picked by motion.
+        assert_eq!(
+            active_side_locked(None, true, true, 1.5, 0.2, 1.0),
+            Some(Side::Left)
+        );
+    }
+
+    #[test]
+    fn sticky_lock_holds_through_a_keypoint_dropout() {
+        // The locked Right wrist leaves the frame for a moment (not visible) but
+        // its decayed motion is still high: the lock must HOLD Right, not flip to
+        // the resting Left. Flipping on every dropout would reset the detector
+        // mid-rep so no repetition ever completes.
+        assert_eq!(
+            active_side_locked(Some(Side::Right), true, false, 0.5, 6.0, 1.0),
+            Some(Side::Right)
+        );
+        // Once the locked side is neither visible nor moving (motion decayed
+        // below the floor), the lock is released and the visible side is picked
+        // — a genuine arm change still switches.
+        assert_eq!(
+            active_side_locked(Some(Side::Right), true, false, 1.5, 0.5, 1.0),
+            Some(Side::Left)
+        );
+    }
+
+    /// A steady approach (bone length growing ~1% per frame) must be flagged
+    /// as unstable, and sustained drift must request a state reset.
+    #[test]
+    fn approach_guard_flags_steady_approach() {
+        let mut g = ApproachGuard::new();
+        let mut unstable_frames = 0;
+        let mut reset_requested = false;
+        for i in 0..40 {
+            let scale = 0.10 * 1.01f32.powi(i);
+            if !g.update(scale) {
+                unstable_frames += 1;
+            }
+            if g.resetting() {
+                reset_requested = true;
+            }
+        }
+        assert!(
+            unstable_frames >= 10,
+            "approach not flagged: {unstable_frames}"
+        );
+        assert!(reset_requested, "sustained drift must request a reset");
+    }
+
+    /// A steady retreat must be flagged too (the trend is symmetric).
+    #[test]
+    fn approach_guard_flags_steady_retreat() {
+        let mut g = ApproachGuard::new();
+        let mut flagged = 0;
+        for i in 0..40 {
+            let scale = 0.20 * 0.99f32.powi(i);
+            if !g.update(scale) {
+                flagged += 1;
+            }
+        }
+        assert!(flagged >= 10, "retreat not flagged: {flagged}");
+    }
+
+    /// A constant bone length (a real repetition does not change it) must stay
+    /// stable even with realistic keypoint-level jitter.
+    #[test]
+    fn approach_guard_stays_stable_on_jitter() {
+        let mut g = ApproachGuard::new();
+        // ±4% pseudo-random jitter around a constant scale — larger than the
+        // noise a real approach produces per frame; the half-means cancel it.
+        for i in 0..80 {
+            let phase = (i as f32 * 0.7).sin();
+            let scale = 0.12 * (1.0 + 0.04 * phase);
+            assert!(g.update(scale), "jitter must not flag an approach (i={i})");
+            assert!(!g.resetting());
+        }
+    }
+
+    #[test]
+    fn approach_guard_reset_clears_history() {
+        let mut g = ApproachGuard::new();
+        for i in 0..30 {
+            g.update(0.10 * 1.01f32.powi(i));
+        }
+        assert!(g.resetting());
+        g.reset();
+        assert!(g.update(0.10));
+        assert!(!g.resetting());
     }
 
     /// One full rep: 170° → 90° → 170° (down and back up).

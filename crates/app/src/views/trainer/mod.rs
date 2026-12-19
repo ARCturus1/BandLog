@@ -16,12 +16,13 @@ mod review;
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 use wasm_bindgen::prelude::*;
-use web_sys::{HtmlCanvasElement, HtmlVideoElement};
+use wasm_bindgen_futures::JsFuture;
+use web_sys::{HtmlCanvasElement, HtmlVideoElement, ShareData};
 
 use bandlog_core::model::{PoseConfigArgs, PoseConfigView, SetDraftView, SettingArgs};
 use bandlog_core::rep_counter::{
-    CALIB_DEFAULT_MARGIN, CALIB_MARGIN_MAX, CALIB_MARGIN_MIN, Phase, calibrate_thresholds,
-    clamp_calib_margin,
+    CALIB_DEFAULT_MARGIN, CALIB_MARGIN_MAX, CALIB_MARGIN_MIN, CALIB_SANITY_DEG, Phase,
+    calibrate_thresholds, clamp_calib_margin,
 };
 
 use camera::{ctx2d, el_by_id, run_countdown, scroll_camera_into_view, sleep_ms, stop_camera};
@@ -61,6 +62,19 @@ pub fn TrainerView() -> impl IntoView {
     // detection loop) — the manual "Готово" computes the thresholds from them
     // with the same percentiles + reachability guard as the auto-finish.
     let calib_samples: RwSignal<Vec<f32>> = RwSignal::new(Vec::new());
+    // Share of calibration frames with the working limb truncated at the frame
+    // edge (written by the detection loop) — the manual "Готово" rejects a
+    // garbage calibration the same way the auto-finish does.
+    let calib_trunc_frac: RwSignal<f32> = RwSignal::new(0.0);
+    // Share of calibration frames with the person too close to the camera
+    // (written by the detection loop) — the manual "Готово" rejects it too.
+    let calib_close_frac: RwSignal<f32> = RwSignal::new(0.0);
+    // Debug readout for paired exercises (both arms' signals + the picked side),
+    // written by the detection loop and shown over the camera.
+    let dbg_pair: RwSignal<String> = RwSignal::new(String::new());
+    // Rolling diagnostic log (written by the detection loop) — shown in a panel
+    // so a session can be reviewed/photographed after the fact.
+    let log_lines: RwSignal<Vec<String>> = RwSignal::new(Vec::new());
     // Countdown before calibration/start: 5…1 seconds of "get ready", shown as a
     // large translucent overlay over the camera; counting is paused while it ticks.
     let calib_countdown = RwSignal::new(0u8);
@@ -114,8 +128,20 @@ pub fn TrainerView() -> impl IntoView {
             .await
             {
                 Ok(Some(cfg)) => {
-                    down_thr.set(cfg.down_threshold);
-                    up_thr.set(cfg.up_threshold);
+                    // Stranding-only guard (see detection.rs): replace stored
+                    // thresholds only when they would strand the counter —
+                    // `down` below the typical bottom (the Down phase never
+                    // triggers) or `up` above the typical top. A legitimate
+                    // shallow/deep calibration (up below the default) is kept.
+                    if cfg.down_threshold < def.default_down - CALIB_SANITY_DEG
+                        || cfg.up_threshold > def.default_up + CALIB_SANITY_DEG
+                    {
+                        down_thr.set(def.default_down);
+                        up_thr.set(def.default_up);
+                    } else {
+                        down_thr.set(cfg.down_threshold);
+                        up_thr.set(cfg.up_threshold);
+                    }
                     calib_margin.set(cfg.calib_margin);
                 }
                 _ => {
@@ -193,6 +219,27 @@ pub fn TrainerView() -> impl IntoView {
         let margin = clamp_calib_margin(calib_margin.get_untracked());
         let (down, up) = calibrate_thresholds(&samples, margin);
         let ex = exercise.get_untracked();
+        // Truncation gate (same as the auto-finish, see detection.rs): if the
+        // working limb was outside the frame in a significant share of frames,
+        // the observed range is compressed and the thresholds would strand the
+        // counter — reject. A reliable garbage signal, unlike comparing against
+        // the exercise defaults (which false-rejects a genuine shallow/deep form).
+        let trunc_frac = calib_trunc_frac.get_untracked();
+        if trunc_frac > 0.25 {
+            info.set(format!(
+                "Калибровка не сохранена: рабочая рука выходит за кадр в {:.0}% кадров — амплитуда обрезана. Отойдите на 2–3 метра от камеры, чтобы вся амплитуда движения помещалась в кадр с запасом.",
+                trunc_frac * 100.0
+            ));
+            return;
+        }
+        let close_frac = calib_close_frac.get_untracked();
+        if close_frac > 0.25 {
+            info.set(format!(
+                "Калибровка не сохранена: вы слишком близко к камере ({:.0}% кадров) — рука заполняет кадр, углы искажены перспективой. Отойдите на 2–3 метра, чтобы тело целиком помещалось в кадр.",
+                close_frac * 100.0
+            ));
+            return;
+        }
         down_thr.set(down);
         up_thr.set(up);
         spawn_local(async move {
@@ -302,6 +349,81 @@ pub fn TrainerView() -> impl IntoView {
         });
     });
 
+    // "Поделиться логом": hand the diagnostic log to the OS share sheet (Web
+    // Share API); if the WebView has no share UI, fall back to the clipboard so
+    // the user can paste it into a messenger. Lets a whole session be sent for
+    // analysis without adb or root.
+    //
+    // Every API is probed before use: Tauri's WebView may lack `navigator.share`
+    // (no share UI) or run in a context where `navigator.clipboard` is absent,
+    // and calling a missing method would panic and kill the task silently. The
+    // last resort is the legacy `execCommand('copy')` on a detached textarea,
+    // which works even when the async clipboard API is blocked.
+    let share_log = Callback::new(move |_: ()| {
+        let text = log_lines.get_untracked().join("\n");
+        if text.is_empty() {
+            info.set("Лог пуст — сначала проведи сессию детекции".into());
+            return;
+        }
+        spawn_local(async move {
+            let Some(window) = web_sys::window() else {
+                return;
+            };
+            let nav = window.navigator();
+            let nav_js = nav.unchecked_ref::<JsValue>().clone();
+            let copied_msg =
+                || info.set("Лог скопирован в буфер обмена — вставь его в мессенджер".into());
+
+            // 1) Web Share API (system share sheet) — only if actually present.
+            let has_share = js_sys::Reflect::get(&nav_js, &JsValue::from_str("share"))
+                .ok()
+                .map(|v| v.is_function())
+                .unwrap_or(false);
+            if has_share {
+                let data = ShareData::new();
+                data.set_text(&text);
+                if JsFuture::from(nav.share_with_data(&data)).await.is_ok() {
+                    return;
+                }
+            }
+
+            // 2) Modern clipboard API.
+            let has_clipboard = js_sys::Reflect::get(&nav_js, &JsValue::from_str("clipboard"))
+                .ok()
+                .map(|v| !v.is_undefined() && !v.is_null())
+                .unwrap_or(false);
+            if has_clipboard
+                && JsFuture::from(nav.clipboard().write_text(&text))
+                    .await
+                    .is_ok()
+            {
+                copied_msg();
+                return;
+            }
+
+            // 3) Legacy execCommand('copy') via a detached textarea.
+            if let Some(doc) = window.document()
+                && let Ok(el) = doc.create_element("textarea")
+                && let Some(ta) = el.dyn_ref::<web_sys::HtmlTextAreaElement>()
+            {
+                ta.set_value(&text);
+                ta.select();
+                let doc_js = doc.unchecked_ref::<JsValue>().clone();
+                if let Ok(exec) = js_sys::Reflect::get(&doc_js, &JsValue::from_str("execCommand"))
+                    && let Some(f) = exec.dyn_ref::<js_sys::Function>()
+                {
+                    let _ = f.call1(&doc_js, &JsValue::from_str("copy"));
+                }
+                copied_msg();
+                return;
+            }
+
+            error_msg.set(
+                "Не удалось скопировать лог: меню «поделиться» и буфер обмена недоступны".into(),
+            );
+        });
+    });
+
     // "Начать": show the confirmation modal instead of starting immediately —
     // the recording begins 5 seconds after the «ОК» press.
     let start = move |_| {
@@ -372,6 +494,10 @@ pub fn TrainerView() -> impl IntoView {
             calib_reps,
             calib_range,
             calib_samples,
+            calib_trunc_frac,
+            calib_close_frac,
+            dbg_pair,
+            log_lines,
             calib_countdown,
             down_thr,
             up_thr,
@@ -542,6 +668,37 @@ pub fn TrainerView() -> impl IntoView {
                 </button>
                 <Show when=move || !info.get().is_empty()>
                     <div class="muted small" style="margin-top:8px">{move || info.get()}</div>
+                </Show>
+                // Debug readout for paired exercises: both arms' raw→smoothed
+                // angle and body scale, the side being followed, and (during
+                // calibration) the per-side cumulative motion + truncation share.
+                <Show when=move || exercise_def(&exercise.get()).pair>
+                    <div
+                        class="muted small"
+                        style="margin-top:6px;font-family:monospace;font-size:11px;word-break:break-word"
+                    >
+                        {move || dbg_pair.get()}
+                    </div>
+                </Show>
+                // Diagnostic log panel: the detection loop's per-frame signals and
+                // events. Reviewable/photographable after the session (the file is
+                // also written to app_data_dir/trainer_log.txt).
+                <Show when=move || !log_lines.get().is_empty()>
+                    <div class="card" style="margin-top:8px">
+                        <div class="muted small">Лог детекции</div>
+                        <div
+                            style="max-height:220px;overflow-y:scroll;font-family:monospace;font-size:10px;white-space:pre-wrap;word-break:break-all;margin-top:4px"
+                        >
+                            {move || log_lines.get().join("\n")}
+                        </div>
+                        <button
+                            class="btn"
+                            style="margin-top:6px;width:100%"
+                            on:click=move |_| share_log.run(())
+                        >
+                            "📤 Поделиться логом"
+                        </button>
+                    </div>
                 </Show>
 
             <div class="card">

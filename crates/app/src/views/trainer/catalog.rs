@@ -3,7 +3,7 @@
 
 use super::camera::{KeyPoint, MIN_SCORE};
 use super::enums::Joint;
-use bandlog_core::rep_counter::{CountAt, GateAnchor, Side, angle_deg};
+use bandlog_core::rep_counter::{CountAt, GateAnchor, Side, angle_deg, keypoint_in_frame};
 
 // Knee angle (hip/knee/ankle).
 const L_HIP: usize = 11;
@@ -258,7 +258,12 @@ pub const EXERCISES: &[ExerciseDef] = &[
     },
 ];
 
-/// Minimum change of the smoothed angle (°) for a side to count as "working".
+/// Minimum change of the smoothed angle (°) for a side to be picked as the
+/// working side (initial pick) or to take over from the locked side (a switch
+/// requires this floor PLUS dominance — see `active_side_locked`). It does NOT
+/// gate feeding the detector: the locked side is fed every frame, including
+/// the still frames at the movement extremes where the confirmation filters
+/// complete.
 ///
 /// Applied to the EMA-smoothed per-frame delta, which is roughly HALF the raw
 /// change (EMA alpha = 0.5): a typical paired rep moves 1–3°/frame smoothed,
@@ -273,10 +278,21 @@ pub fn exercise_def(id: &str) -> &'static ExerciseDef {
         .unwrap_or(&EXERCISES[0])
 }
 
-/// One side reading: (sum of confidences, angle in degrees).
-type SideReading = Option<(f32, f32)>;
+/// One side reading: (sum of confidences, angle in degrees, body scale).
+///
+/// Body scale is the distance between the joint's first two keypoints
+/// (shoulder–elbow, hip–knee) in normalized frame units — a bone length, so it
+/// is invariant to the joint angle (a repetition does not change it) and
+/// changes only with the camera distance. The approach guard watches it to
+/// suppress counting while the person walks toward/away from the phone.
+type SideReading = Option<(f32, f32, f32)>;
 /// A pair of readings (left side, right side).
 type SidePair = (SideReading, SideReading);
+
+/// One side's usable reading: (angle in degrees, body scale).
+type JointReading = Option<(f32, f32)>;
+/// A pair of joint readings (left side, right side).
+type JointReadingPair = (JointReading, JointReading);
 
 /// Angles and confidence of both sides of a joint: (left, right).
 fn side_angles(
@@ -290,15 +306,68 @@ fn side_angles(
 ) -> SidePair {
     let side = |p: usize, q: usize, r: usize| -> SideReading {
         let (x, y, z) = (kps.get(p)?, kps.get(q)?, kps.get(r)?);
-        if x.score < MIN_SCORE || y.score < MIN_SCORE || z.score < MIN_SCORE {
+        // Confidence AND in-frame: a truncated limb (keypoint outside the
+        // frame) gets extrapolated coordinates — the angle from them is
+        // garbage. A raised arm leaving the frame, for example, calibrated
+        // the press range ~35° below the real one and stranded the counter.
+        if x.score < MIN_SCORE
+            || y.score < MIN_SCORE
+            || z.score < MIN_SCORE
+            || !keypoint_in_frame(x.x, x.y)
+            || !keypoint_in_frame(y.x, y.y)
+            || !keypoint_in_frame(z.x, z.y)
+        {
             return None;
         }
         Some((
             x.score + y.score + z.score,
             angle_deg((x.x, x.y), (y.x, y.y), (z.x, z.y)),
+            (x.x - y.x).hypot(x.y - y.y),
         ))
     };
     (side(a, b, c), side(a2, b2, c2))
+}
+
+/// True when any EXISTING keypoint of the side's joint sits outside the frame
+/// (the limb is truncated at the frame edge).
+///
+/// Used to tell a garbage calibration apart from a genuine one: when the
+/// working limb repeatedly leaves the frame (person too close to the camera),
+/// the out-of-frame frames are dropped from the samples, so the observed range
+/// is compressed below the real movement range and the calibrated thresholds
+/// would strand the counter (the bottom never reaches `down`). A calibration
+/// whose out-of-frame share is high is rejected instead of saved — that is a
+/// reliable truncation signal, unlike comparing the band against the exercise
+/// defaults (which false-rejects a genuine shallow/deep form).
+pub fn side_out_of_frame(def: &ExerciseDef, kps: &[KeyPoint], side: Side) -> bool {
+    let idx = match (def.joint, side) {
+        (Joint::Elbow, Side::Left) => [L_SHOULDER, L_ELBOW, L_WRIST],
+        (Joint::Elbow, Side::Right) => [R_SHOULDER, R_ELBOW, R_WRIST],
+        (Joint::Knee, Side::Left) => [L_HIP, L_KNEE, L_ANKLE],
+        (Joint::Knee, Side::Right) => [R_HIP, R_KNEE, R_ANKLE],
+    };
+    idx.iter()
+        .any(|&i| kps.get(i).is_some_and(|k| !keypoint_in_frame(k.x, k.y)))
+}
+
+/// True when the body scale (shoulder–elbow for the elbow joint, hip–knee for
+/// the knee, in normalized frame units) is large enough that the person is too
+/// close to the camera: the limb fills the frame and the keypoints become
+/// perspective garbage — joint angles collapse far below the real movement
+/// range (e.g. a press calibrated to a 42° "bottom"), and the out-of-frame
+/// truncation check does NOT catch it because the keypoints are still inside
+/// the frame.
+///
+/// The limits are generous: they catch extreme proximity (the limb spanning a
+/// large share of the frame, as when the phone is held at arm's length) without
+/// false-flagging a 2–3 m setup, where the upper arm is ~0.1 and the thigh
+/// ~0.15 of the frame.
+pub fn too_close(def: &ExerciseDef, scale: f32) -> bool {
+    let limit = match def.joint {
+        Joint::Elbow => 0.20, // upper arm
+        Joint::Knee => 0.30,  // thigh is longer
+    };
+    scale > limit
 }
 
 /// Auxiliary-gate measurement for one side: (wrist-anchor distance, body
@@ -316,7 +385,10 @@ pub fn gate_measurement(def: &ExerciseDef, kps: &[KeyPoint], side: Side) -> Opti
         Side::Left => (L_SHOULDER, L_ELBOW, L_WRIST, 11, 12),
         Side::Right => (R_SHOULDER, R_ELBOW, R_WRIST, 12, 11),
     };
-    let kp = |i: usize| kps.get(i).filter(|k| k.score >= MIN_SCORE);
+    let kp = |i: usize| {
+        kps.get(i)
+            .filter(|k| k.score >= MIN_SCORE && keypoint_in_frame(k.x, k.y))
+    };
     let wr = kp(wr_i)?;
     let sh = kp(sh_i)?;
     let (dist, scale) = match anchor {
@@ -338,7 +410,7 @@ pub fn gate_measurement(def: &ExerciseDef, kps: &[KeyPoint], side: Side) -> Opti
     Some((dist, scale))
 }
 
-/// Target joint angles for the exercise: (left side, right side).
+/// Target joint angles and body scale for the exercise: (left side, right side).
 fn joint_side_angles(def: &ExerciseDef, kps: &[KeyPoint]) -> SidePair {
     match def.joint {
         Joint::Knee => side_angles(kps, L_HIP, L_KNEE, L_ANKLE, R_HIP, R_KNEE, R_ANKLE),
@@ -348,44 +420,48 @@ fn joint_side_angles(def: &ExerciseDef, kps: &[KeyPoint]) -> SidePair {
     }
 }
 
-/// Side-locked joint angle for non-paired exercises: once a side is chosen,
-/// keep it while its keypoints stay visible. Picking the higher-confidence
-/// side per frame lets the angle jump between the two sides whenever the
-/// confidence flips — the EMA sees a jump as movement and the counter can
-/// double-count one rep or swallow it entirely. Returns (angle, side).
+/// Target joint reading for the exercise on the locked side:
+/// (angle in degrees, body scale).
+///
+/// Side-locked for non-paired exercises: once a side is chosen, keep it while
+/// its keypoints stay visible. Picking the higher-confidence side per frame
+/// lets the angle jump between the two sides whenever the confidence flips —
+/// the EMA sees a jump as movement and the counter can double-count one rep
+/// or swallow it entirely. Returns (reading, side).
 pub fn joint_angle_locked(
     def: &ExerciseDef,
     kps: &[KeyPoint],
     prev: Option<Side>,
-) -> (Option<f32>, Option<Side>) {
+) -> (JointReading, Option<Side>) {
     let (left, right) = joint_side_angles(def, kps);
     // Stay on the locked side while it is still visible.
     match prev {
         Some(Side::Left) if left.is_some() => {
-            return (left.map(|(_, a)| a), Some(Side::Left));
+            return (left.map(|(_, a, s)| (a, s)), Some(Side::Left));
         }
         Some(Side::Right) if right.is_some() => {
-            return (right.map(|(_, a)| a), Some(Side::Right));
+            return (right.map(|(_, a, s)| (a, s)), Some(Side::Right));
         }
         _ => {}
     }
     // No lock (or the locked side disappeared): pick the more confident one.
     match (left, right) {
-        (Some((sl, al)), Some((sr, ar))) => {
+        (Some((sl, al, scl)), Some((sr, ar, scr))) => {
             if sl >= sr {
-                (Some(al), Some(Side::Left))
+                (Some((al, scl)), Some(Side::Left))
             } else {
-                (Some(ar), Some(Side::Right))
+                (Some((ar, scr)), Some(Side::Right))
             }
         }
-        (Some((_, al)), None) => (Some(al), Some(Side::Left)),
-        (None, Some((_, ar))) => (Some(ar), Some(Side::Right)),
+        (Some((_, al, scl)), None) => (Some((al, scl)), Some(Side::Left)),
+        (None, Some((_, ar, scr))) => (Some((ar, scr)), Some(Side::Right)),
         (None, None) => (None, None),
     }
 }
 
-/// Angles of both sides (for paired exercises): (left, right).
-pub fn joint_angles_both(def: &ExerciseDef, kps: &[KeyPoint]) -> (Option<f32>, Option<f32>) {
+/// Target joint readings for both sides: (left, right), each
+/// (angle in degrees, body scale).
+pub fn joint_angles_both(def: &ExerciseDef, kps: &[KeyPoint]) -> JointReadingPair {
     let (left, right) = joint_side_angles(def, kps);
-    (left.map(|(_, a)| a), right.map(|(_, a)| a))
+    (left.map(|(_, a, s)| (a, s)), right.map(|(_, a, s)| (a, s)))
 }

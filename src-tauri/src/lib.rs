@@ -88,6 +88,7 @@ pub fn run() {
             commands::dashboard,
             // Pose / trainer
             commands::pose_frame,
+            commands::trainer_log,
             commands::get_pose_config,
             commands::save_pose_config,
             commands::save_set_draft,
