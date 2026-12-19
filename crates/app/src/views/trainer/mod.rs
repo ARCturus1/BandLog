@@ -54,6 +54,10 @@ pub fn TrainerView() -> impl IntoView {
     // Calibration margin: how far inside the observed angle range the
     // thresholds land after guided calibration (per exercise, stored in the DB).
     let calib_margin = RwSignal::new(CALIB_DEFAULT_MARGIN);
+    // Manual runtime stroke offset (fraction of the calibrated band): shifts the
+    // effective down threshold toward up so short-amplitude reps still count.
+    // Applied on top of the saved thresholds; persisted per exercise.
+    let stroke_offset = RwSignal::new(0.0f32);
     // Calibration.
     let calibrating = RwSignal::new(false);
     let calib_reps = RwSignal::new(0u32);
@@ -120,6 +124,20 @@ pub fn TrainerView() -> impl IntoView {
     Effect::new(move |_| {
         let ex = exercise.get();
         spawn_local(async move {
+            // Manual stroke offset (per-exercise setting); format! borrows ex.
+            match ipc::call::<_, Option<String>>(
+                "get_setting",
+                &serde_json::json!({ "key": format!("stroke_offset_{ex}") }),
+            )
+            .await
+            {
+                Ok(Some(v)) => {
+                    if let Ok(f) = v.parse::<f32>() {
+                        stroke_offset.set(f.clamp(0.0, 0.6));
+                    }
+                }
+                _ => stroke_offset.set(0.0),
+            }
             let def = exercise_def(&ex);
             match ipc::call::<_, Option<PoseConfigView>>(
                 "get_pose_config",
@@ -196,6 +214,24 @@ pub fn TrainerView() -> impl IntoView {
             {
                 web_sys::console::error_1(&format!("save_pose_config: {e}").into());
             }
+        });
+    });
+
+    // Save the manual stroke offset (a per-exercise setting).
+    let persist_stroke_offset = Callback::new(move |_: ()| {
+        let ex = exercise.get_untracked();
+        let frac = stroke_offset.get_untracked();
+        spawn_local(async move {
+            let _ = ipc::call::<_, ()>(
+                "set_setting",
+                &serde_json::json!({
+                    "args": SettingArgs {
+                        key: format!("stroke_offset_{ex}"),
+                        value: frac.to_string(),
+                    }
+                }),
+            )
+            .await;
         });
     });
 
@@ -502,6 +538,7 @@ pub fn TrainerView() -> impl IntoView {
             down_thr,
             up_thr,
             calib_margin,
+            stroke_offset,
             reset_seq,
             sets_saved,
             rep_pulse,
@@ -800,6 +837,33 @@ pub fn TrainerView() -> impl IntoView {
                         "Действует на следующую калибровку: пороги ставятся на \
                          отступ внутрь наблюдаемого диапазона (по устойчивым \
                          перцентилям, одиночные провалы кейпоинтов отбрасываются)."
+                    </div>
+                    // Manual stroke offset: shifts the effective down threshold
+                    // toward up so short-amplitude (marginal) reps still count.
+                    // Applied immediately on top of the saved thresholds — no
+                    // recalibration needed. Persisted per exercise.
+                    <div class="muted small">
+                        "Отступ повтора: " {move || (stroke_offset.get() * 100.0).round() as i32} "%"
+                    </div>
+                    <input
+                        type="range"
+                        min="0"
+                        max="60"
+                        step="1"
+                        style="width:100%"
+                        prop:value=move || stroke_offset.get() * 100.0
+                        on:input=move |ev| {
+                            if let Ok(v) = event_target_value(&ev).parse::<f32>() {
+                                stroke_offset.set(v / 100.0);
+                            }
+                        }
+                        on:change=move |_| persist_stroke_offset.run(())
+                    />
+                    <div class="muted small">
+                        "Уменьшает требуемую амплитуду: чем больше отступ, тем \
+                         легче засчитывается повторение. Сжимает полосу с двух \
+                         сторон — засчитывает недобор амплитуды и внизу, и \
+                         вверху. Действует сразу, без перекалибровки."
                     </div>
                 </div>
             </div>

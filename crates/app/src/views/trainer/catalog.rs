@@ -370,6 +370,33 @@ pub fn too_close(def: &ExerciseDef, scale: f32) -> bool {
     scale > limit
 }
 
+/// How "open" the torso faces the camera: the shoulder-line width relative to
+/// the torso length (shoulder midpoint → hip midpoint), in normalized frame
+/// units.
+///
+/// Frontal → the shoulders read wide (high value); when the torso turns toward
+/// or away from the camera the shoulder line foreshortens in the 2D projection
+/// (low value). Used to tell a genuine movement apart from the 2D elbow-angle
+/// distortion a torso turn causes — the elbow angle is computed purely in the
+/// image plane (see `angle_deg`), so when the working arm tilts out of that
+/// plane its projected angle no longer reflects the true extension.
+///
+/// `None` when a shoulder or hip keypoint is missing or below [`MIN_SCORE`].
+pub fn torso_openness(kps: &[KeyPoint]) -> Option<f32> {
+    let kp = |i: usize| kps.get(i).filter(|k| k.score >= MIN_SCORE);
+    let ls = kp(L_SHOULDER)?;
+    let rs = kp(R_SHOULDER)?;
+    let lh = kp(L_HIP)?;
+    let rh = kp(R_HIP)?;
+    let shoulder_w = (rs.x - ls.x).hypot(rs.y - ls.y);
+    let torso_len = ((ls.x + rs.x) / 2.0 - (lh.x + rh.x) / 2.0)
+        .hypot((ls.y + rs.y) / 2.0 - (lh.y + rh.y) / 2.0);
+    if torso_len < 1e-6 {
+        return None;
+    }
+    Some(shoulder_w / torso_len)
+}
+
 /// Auxiliary-gate measurement for one side: (wrist-anchor distance, body
 /// scale). The anchor is the exercise's [`GateAnchor`]: the hip for rowing
 /// pulls, the shoulder for curls / face pulls. Body scale normalizes the

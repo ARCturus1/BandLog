@@ -517,6 +517,43 @@ pub fn calibrate_thresholds(samples: &[f32], margin: f32) -> (f32, f32) {
     (down, up)
 }
 
+/// Fraction of the stroke offset applied to the `up` side. The `down` side
+/// takes the FULL fraction — that is the behaviour the manual offset was tuned
+/// with, so keeping it whole means existing tuning never regresses — while
+/// `up` takes half of it, tolerating a top that falls short of the calibrated
+/// `up` as well.
+const STROKE_OFFSET_UP_FRAC: f32 = 0.5;
+
+/// Safety factor for the `up` shift: it may use at most this share of the room
+/// left between the raised `down` and the original `up`. Keeps the band width
+/// strictly positive even at `frac = 0.9`, so the band can never invert (an
+/// inverted `down >= up` band would be rejected by `set_thresholds`).
+const STROKE_OFFSET_UP_ROOM: f32 = 0.85;
+
+/// Two-sided stroke offset: narrows the counting band from BOTH ends so
+/// short-amplitude repetitions count whether the limb stops short at the
+/// bottom OR falls short at the top.
+///
+/// - `down` rises toward `up` by the full `frac` (tolerates a shallow bottom —
+///   the original one-sided behaviour, preserved).
+/// - `up` falls toward `down` by `frac * STROKE_OFFSET_UP_FRAC`, capped to
+///   `STROKE_OFFSET_UP_ROOM` of the room left under `up`.
+///
+/// A manual runtime offset applied on top of the calibrated thresholds.
+/// Returns `(down_eff, up_eff)`; `frac` is clamped to [0, 0.9] so an
+/// out-of-range slider value cannot strand the band.
+pub fn stroke_offset_band(down: f32, up: f32, frac: f32) -> (f32, f32) {
+    let frac = frac.clamp(0.0, 0.9);
+    let width = up - down;
+    // Raise `down` toward `up`: a shallow bottom still confirms the phase.
+    let down_eff = down + frac * width;
+    // Lower `up` toward `down`: a top short of the calibrated `up` still
+    // confirms the rep. Capped so the band keeps a positive width.
+    let room = (up - down_eff) * STROKE_OFFSET_UP_ROOM;
+    let up_shift = (frac * width * STROKE_OFFSET_UP_FRAC).min(room);
+    (down_eff, up - up_shift)
+}
+
 /// Smallest observed range (degrees) that may produce counted reps.
 /// Below it the signal is treated as noise — calibration counts nothing.
 const CALIB_MIN_AMPLITUDE: f32 = 6.0;
@@ -1192,6 +1229,40 @@ mod tests {
     #[test]
     fn calibrate_thresholds_empty_samples() {
         assert_eq!(calibrate_thresholds(&[], 10.0), (0.0, 0.0));
+    }
+
+    #[test]
+    fn stroke_offset_band_shortens_the_stroke_from_both_ends() {
+        // frac 0 keeps the calibrated band untouched.
+        let (d0, u0) = stroke_offset_band(90.0, 160.0, 0.0);
+        assert!((d0 - 90.0).abs() < 1e-4);
+        assert!((u0 - 160.0).abs() < 1e-4);
+        // frac 0.5: down rises by the full half-band (90 + 35 = 125) ...
+        let (d1, u1) = stroke_offset_band(90.0, 160.0, 0.5);
+        assert!((d1 - 125.0).abs() < 1e-4);
+        // ... and up falls by half of that (160 - 17.5 = 142.5): two-sided.
+        assert!((u1 - 142.5).abs() < 1e-4);
+        // The band always narrows (both thresholds move toward each other).
+        assert!(d1 > d0);
+        assert!(u1 < u0);
+    }
+
+    #[test]
+    fn stroke_offset_band_never_inverts_the_band() {
+        // Even at the clamp ceiling (frac 0.9) and on a narrow band the result
+        // stays ordered (down_eff < up_eff) with a positive width.
+        for &(down, up) in &[(90.0, 95.0), (53.0, 84.0), (0.0, 10.0), (90.0, 160.0)] {
+            let (d, u) = stroke_offset_band(down, up, 0.9);
+            assert!(d < u, "band inverted for ({down}, {up}): ({d}, {u})");
+            assert!(d.is_finite() && u.is_finite());
+        }
+        // Clamped fractions: out-of-range values cannot push past the bounds.
+        let (d_hi, u_hi) = stroke_offset_band(90.0, 160.0, 5.0);
+        assert!(d_hi <= 160.0);
+        assert!(u_hi >= d_hi);
+        let (d_lo, u_lo) = stroke_offset_band(90.0, 160.0, -1.0);
+        assert!(d_lo >= 90.0);
+        assert!(u_lo <= 160.0);
     }
 
     #[test]

@@ -13,7 +13,7 @@ use bandlog_core::filters::{DEFAULT_CONFIRM_FRAMES, Ema};
 use bandlog_core::model::{PoseConfigArgs, PoseConfigView, SaveSetDraftArgs, SetDraftView};
 use bandlog_core::rep_counter::{
     ApproachGuard, CycleCounter, Phase, RepConfig, RepDetector, Side, VectorGate,
-    active_side_locked, calibrate_thresholds, clamp_calib_margin, gate_ratio,
+    active_side_locked, calibrate_thresholds, clamp_calib_margin, gate_ratio, stroke_offset_band,
 };
 
 use super::camera::{
@@ -22,7 +22,7 @@ use super::camera::{
 };
 use super::catalog::{
     MIN_MOTION, exercise_def, gate_measurement, joint_angle_locked, joint_angles_both,
-    side_out_of_frame, too_close,
+    side_out_of_frame, too_close, torso_openness,
 };
 use super::enums::Status;
 use crate::ipc;
@@ -41,6 +41,19 @@ const MIN_INFER_INTERVAL_MS: f64 = 36.0;
 
 /// After how many ms without new reps a set is auto-saved (as a draft).
 const AUTO_SAVE_MS: f64 = 5000.0;
+
+/// Share of the exercise's default band width (`default_up - default_down`)
+/// the calibration samples must span, or the calibration repetitions were too
+/// shallow to characterise the movement. A shallow session yields a narrow
+/// band that the stroke offset then squeezes below anything usable (observed:
+/// a 32° sample span with a 10° margin produced a 12° band, ~1.5° after the
+/// offset — reps stopped counting). Scaling by the exercise keeps the bar fair
+/// across exercises with different ranges.
+const CALIB_MIN_AMP_RATIO: f32 = 0.7;
+
+/// Floor for the minimum calibration amplitude, in degrees — exercises with a
+/// narrow default band still require at least this much observed movement.
+const CALIB_MIN_AMP_FLOOR: f32 = 15.0;
 
 /// Consecutive frames without a usable joint angle (person out of frame, joint
 /// keypoints below MIN_SCORE) before the detector state is dropped.
@@ -121,6 +134,10 @@ pub struct LoopSignals {
     pub up_thr: RwSignal<f32>,
     /// Per-exercise calibration margin (degrees), persisted in pose_config.
     pub calib_margin: RwSignal<f32>,
+    /// Manual runtime offset (fraction of the calibrated band): shifts the
+    /// effective `down` threshold toward `up` so short-amplitude reps still
+    /// count. Applied on top of the saved thresholds, persisted per exercise.
+    pub stroke_offset: RwSignal<f32>,
     pub reset_seq: RwSignal<u32>,
     pub sets_saved: RwSignal<u32>,
     /// Incremented every time a rep is counted — drives the green-check overlay.
@@ -161,6 +178,7 @@ pub async fn run_detection_loop(
         down_thr,
         up_thr,
         calib_margin,
+        stroke_offset,
         reset_seq,
         sets_saved,
         rep_pulse,
@@ -532,6 +550,27 @@ pub async fn run_detection_loop(
                                         // in unreachable gaps.
                                         let (down, up) =
                                             calibrate_thresholds(&calib_angles, margin);
+                                        let mut sorted_calib = calib_angles.clone();
+                                        sorted_calib.sort_by(|a, b| {
+                                            a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal)
+                                        });
+                                        let cn = sorted_calib.len();
+                                        let p5 = sorted_calib[(cn - 1) * 5 / 100];
+                                        let p95 = sorted_calib[(cn - 1) * 95 / 100];
+                                        log_buf.push(format!(
+                                            "t={:.1} CALIB side {} n={} range [{:.0}°…{:.0}°] p5/p95 [{:.0}°/{:.0}°] amp {:.0}° → thr {:.0}/{:.0} margin {:.0}\n",
+                                            js_now() / 1000.0,
+                                            side_label(locked_side),
+                                            cn,
+                                            calib_min,
+                                            calib_max,
+                                            p5,
+                                            p95,
+                                            calib_max - calib_min,
+                                            down,
+                                            up,
+                                            margin,
+                                        ));
                                         // Truncation gate: if the working limb was
                                         // outside the frame in a significant share of
                                         // frames, the observed range is compressed (the
@@ -551,7 +590,12 @@ pub async fn run_detection_loop(
                                         } else {
                                             0.0
                                         };
-                                        let amplitude_ok = calib_max - calib_min >= 15.0;
+                                        let observed_amp = calib_max - calib_min;
+                                        let expected_width =
+                                            (def.default_up - def.default_down).abs();
+                                        let min_amp = CALIB_MIN_AMP_FLOOR
+                                            .max(expected_width * CALIB_MIN_AMP_RATIO);
+                                        let amplitude_ok = observed_amp >= min_amp;
                                         if amplitude_ok && trunc_frac <= 0.25 && close_frac <= 0.25
                                         {
                                             down_thr.set(down);
@@ -578,10 +622,10 @@ pub async fn run_detection_loop(
                                                     .set(format!("сохранение калибровки: {e}")),
                                             }
                                         } else if !amplitude_ok {
-                                            info.set(
-                                                "Калибровка не сохранена: амплитуда движения слишком мала — выполняйте повторения полностью."
-                                                    .into(),
-                                            );
+                                            info.set(format!(
+                                                "Калибровка не сохранена: амплитуда {:.0}° меньше требуемой {:.0}° — выполняйте повторения с полной амплитудой, до верхнего и нижнего конца.",
+                                                observed_amp, min_amp
+                                            ));
                                         } else if close_frac > 0.25 {
                                             info.set(format!(
                                                 "Калибровка не сохранена: вы слишком близко к камере ({:.0}% кадров) — рука заполняет кадр, углы искажены перспективой. Отойдите на 2–3 метра, чтобы тело целиком помещалось в кадр.",
@@ -657,8 +701,16 @@ pub async fn run_detection_loop(
                         let t_log = js_now();
                         if t_log - last_frame_log >= 0.2 {
                             last_frame_log = t_log;
+                            let (eff_d, eff_u) = stroke_offset_band(
+                                down_thr.get_untracked(),
+                                up_thr.get_untracked(),
+                                stroke_offset.get_untracked(),
+                            );
+                            let openness = torso_openness(&kps)
+                                .map(|o| format!("{:.2}", o))
+                                .unwrap_or_else(|| "—".to_string());
                             log_buf.push(format!(
-                                "t={:.1} L {} m{:.2} | P {} m{:.2} | act {} lock {} | ph {} reps {} | thr {}/{}\n",
+                                "t={:.1} L {} m{:.2} | P {} m{:.2} | act {} lock {} | ph {} reps {} | thr {}/{} eff {}/{} torso {}\n",
                                 t_log / 1000.0,
                                 arm_dbg(&l_raw, l_sm),
                                 side_motion_l,
@@ -673,6 +725,9 @@ pub async fn run_detection_loop(
                                 detector.reps(),
                                 down_thr.get_untracked() as i32,
                                 up_thr.get_untracked() as i32,
+                                eff_d as i32,
+                                eff_u as i32,
+                                openness,
                             ));
                         }
                         // Person out of frame (both sides' keypoints lost):
@@ -758,20 +813,30 @@ pub async fn run_detection_loop(
                                 // dropped so a half-finished rep cannot complete.
                                 if !stable {
                                     if approach.resetting() {
+                                        if detector.phase() == Phase::Down {
+                                            log_buf.push(format!(
+                                                "t={:.1} RESET approach side {} (scale drift, attempt discarded)\n",
+                                                js_now() / 1000.0,
+                                                side_label(active)
+                                            ));
+                                        }
                                         detector.reset();
                                         left_ema.reset();
                                         right_ema.reset();
                                     }
                                 } else {
-                                    detector.set_thresholds(
+                                    let (down_eff, up_eff) = stroke_offset_band(
                                         down_thr.get_untracked(),
                                         up_thr.get_untracked(),
+                                        stroke_offset.get_untracked(),
                                     );
+                                    detector.set_thresholds(down_eff, up_eff);
                                     if let Some((dist, gscale)) = gate_measurement(def, &kps, side)
                                     {
                                         detector.feed_gate(dist, gscale);
                                     }
                                     let now = js_now();
+                                    let phase_before = detector.phase();
                                     let before = detector.reps();
                                     detector.update(angle, now as u64);
                                     let after = detector.reps();
@@ -783,6 +848,17 @@ pub async fn run_detection_loop(
                                             side_label(Some(side))
                                         ));
                                         rep_pulse.update(|c| *c += 1);
+                                    } else if phase_before == Phase::Down
+                                        && detector.phase() == Phase::Top
+                                    {
+                                        // An attempt was discarded without counting (bottom
+                                        // timeout or a gated ascent) — log it so missed reps
+                                        // are diagnosable.
+                                        log_buf.push(format!(
+                                            "t={:.1} LOST side {} (Down→Top, no rep)\n",
+                                            js_now() / 1000.0,
+                                            side_label(Some(side))
+                                        ));
                                     }
                                     reps.set(after);
                                     phase.set(detector.phase());
@@ -807,8 +883,13 @@ pub async fn run_detection_loop(
                             let t_log = js_now();
                             if t_log - last_frame_log >= 0.2 {
                                 last_frame_log = t_log;
+                                let (eff_d, eff_u) = stroke_offset_band(
+                                    down_thr.get_untracked(),
+                                    up_thr.get_untracked(),
+                                    stroke_offset.get_untracked(),
+                                );
                                 log_buf.push(format!(
-                                    "t={:.1} side {} {:.0}→{:.0}° sc{:.3} | ph {} reps {} | thr {}/{}\n",
+                                    "t={:.1} side {} {:.0}→{:.0}° sc{:.3} | ph {} reps {} | thr {}/{} eff {}/{}\n",
                                     t_log / 1000.0,
                                     side_label(side),
                                     angle,
@@ -821,6 +902,8 @@ pub async fn run_detection_loop(
                                     detector.reps(),
                                     down_thr.get_untracked() as i32,
                                     up_thr.get_untracked() as i32,
+                                    eff_d as i32,
+                                    eff_u as i32,
                                 ));
                             }
                             let rs = reset_seq.get_untracked();
@@ -840,10 +923,12 @@ pub async fn run_detection_loop(
                                     angle_ema.reset();
                                 }
                             } else {
-                                detector.set_thresholds(
+                                let (down_eff, up_eff) = stroke_offset_band(
                                     down_thr.get_untracked(),
                                     up_thr.get_untracked(),
+                                    stroke_offset.get_untracked(),
                                 );
+                                detector.set_thresholds(down_eff, up_eff);
                                 if let Some(s) = side
                                     && let Some((dist, gscale)) = gate_measurement(def, &kps, s)
                                 {
