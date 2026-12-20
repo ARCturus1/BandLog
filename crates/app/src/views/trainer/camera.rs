@@ -107,6 +107,42 @@ pub async fn sleep_ms(ms: u32) {
     let _ = JsFuture::from(p).await;
 }
 
+/// Countdown "get ready" 5→1, shown as a large translucent overlay over the camera.
+///
+/// Used in two places: before the exercise recording starts (after the «ОК»
+/// modal) and before the guided calibration collects repetitions. Waits until
+/// the camera reaches `Status::Running`, so the numbers do not tick over a
+/// black screen while the stream is still opening. Returns `true` when the
+/// countdown ran to completion (the caller decides what happens next, e.g.
+/// switching on the calibration collection); `false` when the session stopped
+/// or failed — the counter is reset in both cases.
+pub async fn run_countdown(
+    running: RwSignal<bool>,
+    status: RwSignal<Status>,
+    calib_countdown: RwSignal<u8>,
+) -> bool {
+    // Wait while the camera is still opening (Loading). Note: `running` is
+    // false until the stream opens, so it must not gate this wait. Any
+    // terminal state (Error/Idle) means the session will not start.
+    while status.get() == Status::Loading {
+        sleep_ms(100).await;
+    }
+    if status.get() != Status::Running {
+        calib_countdown.set(0);
+        return false;
+    }
+    for i in (1..=5u8).rev() {
+        if !running.get() {
+            calib_countdown.set(0);
+            return false;
+        }
+        calib_countdown.set(i);
+        sleep_ms(1000).await;
+    }
+    calib_countdown.set(0);
+    true
+}
+
 /// Canvas 2D context (web-sys exposes a generic get_context — we cast).
 pub fn ctx2d(canvas: &HtmlCanvasElement) -> Option<CanvasRenderingContext2d> {
     canvas
@@ -120,6 +156,19 @@ pub fn el_by_id<T: wasm_bindgen::JsCast + Clone>(id: &str) -> Option<T> {
     let doc = web_sys::window()?.document()?;
     let el = doc.get_element_by_id(id)?;
     el.dyn_ref::<T>().cloned()
+}
+
+/// Smoothly scroll the camera control into view.
+///
+/// Used when calibration starts: the calibration card sits below the camera,
+/// so the scroll brings the live view back on screen while the user gets ready.
+pub fn scroll_camera_into_view() {
+    if let Some(el) = el_by_id::<web_sys::Element>("trainer-cam") {
+        let opts = web_sys::ScrollIntoViewOptions::new();
+        opts.set_behavior(web_sys::ScrollBehavior::Smooth);
+        opts.set_block(web_sys::ScrollLogicalPosition::Start);
+        el.scroll_into_view_with_scroll_into_view_options(&opts);
+    }
 }
 
 pub fn js_now() -> f64 {

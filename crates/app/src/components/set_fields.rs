@@ -1,9 +1,9 @@
-//! Set fields: weight + RIR + band + stretch + live load preview.
+//! Set fields: reps stepper + weight + RIR + band + stretch + live load preview.
 //!
 //! Reused by the "Today" editor (SetEditor) and the "Trainer" screen
-//! (camera). Reps are NOT entered here — they come from outside: the trainer
-//! computes them from pose. The preview calculation is a local `compute()` from core
-//! (the same code as the backend), so the preview number equals the DB number.
+//! (camera), including its exercise-summary screen. The preview calculation is
+//! a local `compute()` from core (the same code as the backend), so the
+//! preview number equals the DB number.
 
 use bandlog_core::domain::load::{BandSel, Inventory, LoadInput, compute};
 use bandlog_core::model::BandView;
@@ -12,6 +12,32 @@ use leptos::prelude::*;
 use crate::state::BandsCtx;
 
 const STRETCH_PRESETS: [f64; 4] = [30.0, 50.0, 70.0, 90.0];
+
+/// Rep counter stepper (− N + повт): the shared reps control of the "Today"
+/// set editor and the trainer's exercise-summary screen.
+#[component]
+pub fn RepStepper(reps: RwSignal<u16>) -> impl IntoView {
+    view! {
+        <div class="row">
+            <div class="stepper">
+                <button
+                    class="step-btn"
+                    on:click=move |_| reps.update(|v| *v = v.saturating_sub(1))
+                >
+                    "−"
+                </button>
+                <span class="step-value">{move || reps.get().to_string()}</span>
+                <button
+                    class="step-btn"
+                    on:click=move |_| reps.update(|v| *v = (*v + 1).min(999))
+                >
+                    "+"
+                </button>
+                <span class="muted">"повт"</span>
+            </div>
+        </div>
+    }
+}
 
 /// Load fields of a set. The owner (parent) creates the signals and reads them
 /// on save; the component only edits and shows the preview.

@@ -16,17 +16,18 @@ mod review;
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 use wasm_bindgen::prelude::*;
-use web_sys::{HtmlCanvasElement, HtmlVideoElement};
+use wasm_bindgen_futures::JsFuture;
+use web_sys::{HtmlCanvasElement, HtmlVideoElement, ShareData};
 
 use bandlog_core::model::{PoseConfigArgs, PoseConfigView, SetDraftView, SettingArgs};
 use bandlog_core::rep_counter::{
-    CALIB_DEFAULT_MARGIN, CALIB_MARGIN_MAX, CALIB_MARGIN_MIN, Phase, clamp_calib_margin,
-    thresholds_from_range,
+    CALIB_DEFAULT_MARGIN, CALIB_MARGIN_MAX, CALIB_MARGIN_MIN, CALIB_SANITY_DEG, Phase,
+    calibrate_thresholds, clamp_calib_margin,
 };
 
-use camera::{ctx2d, el_by_id, sleep_ms, stop_camera};
+use camera::{ctx2d, el_by_id, run_countdown, scroll_camera_into_view, sleep_ms, stop_camera};
 use catalog::{EXERCISES, ExerciseDef, exercise_def};
-use components::ReviewScreen;
+use components::{CalibIndicator, CamCountdown, RepFlash, ReviewScreen, StartModal};
 use detection::{CALIB_REPS_NEEDED, LoopSignals, run_detection_loop};
 use enums::Status;
 use review::{SetEdit, load_drafts};
@@ -42,6 +43,8 @@ pub fn TrainerView() -> impl IntoView {
     let reps = RwSignal::new(0u32);
     let fps = RwSignal::new(0u32);
     let phase = RwSignal::new(Phase::Top);
+    // Smoothed angle of the side the detector watches — live readout over the camera.
+    let live_angle = RwSignal::new(Option::<f32>::None);
     let running = RwSignal::new(false);
     let sets_saved = RwSignal::new(0u32);
     // The selected exercise and its angle thresholds (loaded from the DB).
@@ -51,17 +54,46 @@ pub fn TrainerView() -> impl IntoView {
     // Calibration margin: how far inside the observed angle range the
     // thresholds land after guided calibration (per exercise, stored in the DB).
     let calib_margin = RwSignal::new(CALIB_DEFAULT_MARGIN);
+    // Manual runtime stroke offset (fraction of the calibrated band): shifts the
+    // effective down threshold toward up so short-amplitude reps still count.
+    // Applied on top of the saved thresholds; persisted per exercise.
+    let stroke_offset = RwSignal::new(0.0f32);
     // Calibration.
     let calibrating = RwSignal::new(false);
     let calib_reps = RwSignal::new(0u32);
     let calib_range = RwSignal::new(Option::<(f32, f32)>::None);
-    // Countdown before calibration: 5…1 seconds of "get ready", then the rep-based collection.
+    // Raw smoothed angle samples of the calibration session (written by the
+    // detection loop) — the manual "Готово" computes the thresholds from them
+    // with the same percentiles + reachability guard as the auto-finish.
+    let calib_samples: RwSignal<Vec<f32>> = RwSignal::new(Vec::new());
+    // Share of calibration frames with the working limb truncated at the frame
+    // edge (written by the detection loop) — the manual "Готово" rejects a
+    // garbage calibration the same way the auto-finish does.
+    let calib_trunc_frac: RwSignal<f32> = RwSignal::new(0.0);
+    // Share of calibration frames with the person too close to the camera
+    // (written by the detection loop) — the manual "Готово" rejects it too.
+    let calib_close_frac: RwSignal<f32> = RwSignal::new(0.0);
+    // Debug readout for paired exercises (both arms' signals + the picked side),
+    // written by the detection loop and shown over the camera.
+    let dbg_pair: RwSignal<String> = RwSignal::new(String::new());
+    // Rolling diagnostic log (written by the detection loop) — shown in a panel
+    // so a session can be reviewed/photographed after the fact.
+    let log_lines: RwSignal<Vec<String>> = RwSignal::new(Vec::new());
+    // Countdown before calibration/start: 5…1 seconds of "get ready", shown as a
+    // large translucent overlay over the camera; counting is paused while it ticks.
     let calib_countdown = RwSignal::new(0u8);
+    // Confirmation modal before the session: recording starts 5 seconds after «ОК».
+    let confirm_start = RwSignal::new(false);
     // The running task (camera+loop) and the stream.
     let task_alive = RwSignal::new(false);
     let stream_sig: RwSignal<Option<JsValue>> = RwSignal::new(None);
     // Rep counter reset (incremented when a set is saved).
     let reset_seq = RwSignal::new(0u32);
+    // Incremented on every counted rep — drives the green-check camera overlay.
+    let rep_pulse = RwSignal::new(0u32);
+    // Set by the modal's «Калибровать»: calibration starts right after the
+    // 5-second countdown instead of plain recording.
+    let start_with_calib = RwSignal::new(false);
     let saving_set = RwSignal::new(false);
     // Camera mode: true — front, false — rear (persisted in the DB).
     let facing_front = RwSignal::new(false);
@@ -92,6 +124,20 @@ pub fn TrainerView() -> impl IntoView {
     Effect::new(move |_| {
         let ex = exercise.get();
         spawn_local(async move {
+            // Manual stroke offset (per-exercise setting); format! borrows ex.
+            match ipc::call::<_, Option<String>>(
+                "get_setting",
+                &serde_json::json!({ "key": format!("stroke_offset_{ex}") }),
+            )
+            .await
+            {
+                Ok(Some(v)) => {
+                    if let Ok(f) = v.parse::<f32>() {
+                        stroke_offset.set(f.clamp(0.0, 0.6));
+                    }
+                }
+                _ => stroke_offset.set(0.0),
+            }
             let def = exercise_def(&ex);
             match ipc::call::<_, Option<PoseConfigView>>(
                 "get_pose_config",
@@ -100,8 +146,20 @@ pub fn TrainerView() -> impl IntoView {
             .await
             {
                 Ok(Some(cfg)) => {
-                    down_thr.set(cfg.down_threshold);
-                    up_thr.set(cfg.up_threshold);
+                    // Stranding-only guard (see detection.rs): replace stored
+                    // thresholds only when they would strand the counter —
+                    // `down` below the typical bottom (the Down phase never
+                    // triggers) or `up` above the typical top. A legitimate
+                    // shallow/deep calibration (up below the default) is kept.
+                    if cfg.down_threshold < def.default_down - CALIB_SANITY_DEG
+                        || cfg.up_threshold > def.default_up + CALIB_SANITY_DEG
+                    {
+                        down_thr.set(def.default_down);
+                        up_thr.set(def.default_up);
+                    } else {
+                        down_thr.set(cfg.down_threshold);
+                        up_thr.set(cfg.up_threshold);
+                    }
                     calib_margin.set(cfg.calib_margin);
                 }
                 _ => {
@@ -159,22 +217,65 @@ pub fn TrainerView() -> impl IntoView {
         });
     });
 
+    // Save the manual stroke offset (a per-exercise setting).
+    let persist_stroke_offset = Callback::new(move |_: ()| {
+        let ex = exercise.get_untracked();
+        let frac = stroke_offset.get_untracked();
+        spawn_local(async move {
+            let _ = ipc::call::<_, ()>(
+                "set_setting",
+                &serde_json::json!({
+                    "args": SettingArgs {
+                        key: format!("stroke_offset_{ex}"),
+                        value: frac.to_string(),
+                    }
+                }),
+            )
+            .await;
+        });
+    });
+
     // Finish guided calibration: thresholds from the observed range → DB.
+    // Uses the SAME percentile + reachability path as the auto-finish after
+    // CALIB_REPS_NEEDED reps, so a manual early finish does not fall back to
+    // raw min/max (a single transient keypoint dip would strand the band).
     let finish_calibration = Callback::new(move |_: ()| {
         if !calibrating.get_untracked() {
             return;
         }
         calibrating.set(false);
+        let samples = calib_samples.get_untracked();
         let Some((min, max)) = calib_range.get_untracked() else {
             return;
         };
-        if max - min < 15.0 {
+        if samples.len() < 10 || max - min < 15.0 {
             info.set("Амплитуда слишком мала — калибровка не сохранена".into());
             return;
         }
         let margin = clamp_calib_margin(calib_margin.get_untracked());
-        let (down, up) = thresholds_from_range(min, max, margin);
+        let (down, up) = calibrate_thresholds(&samples, margin);
         let ex = exercise.get_untracked();
+        // Truncation gate (same as the auto-finish, see detection.rs): if the
+        // working limb was outside the frame in a significant share of frames,
+        // the observed range is compressed and the thresholds would strand the
+        // counter — reject. A reliable garbage signal, unlike comparing against
+        // the exercise defaults (which false-rejects a genuine shallow/deep form).
+        let trunc_frac = calib_trunc_frac.get_untracked();
+        if trunc_frac > 0.25 {
+            info.set(format!(
+                "Калибровка не сохранена: рабочая рука выходит за кадр в {:.0}% кадров — амплитуда обрезана. Отойдите на 2–3 метра от камеры, чтобы вся амплитуда движения помещалась в кадр с запасом.",
+                trunc_frac * 100.0
+            ));
+            return;
+        }
+        let close_frac = calib_close_frac.get_untracked();
+        if close_frac > 0.25 {
+            info.set(format!(
+                "Калибровка не сохранена: вы слишком близко к камере ({:.0}% кадров) — рука заполняет кадр, углы искажены перспективой. Отойдите на 2–3 метра, чтобы тело целиком помещалось в кадр.",
+                close_frac * 100.0
+            ));
+            return;
+        }
         down_thr.set(down);
         up_thr.set(up);
         spawn_local(async move {
@@ -204,19 +305,12 @@ pub fn TrainerView() -> impl IntoView {
             calib_reps.set(0);
             calib_range.set(None);
             calib_countdown.set(5);
+            // Bring the camera back on screen: the calibration card sits below it.
+            scroll_camera_into_view();
             info.set("Приготовьтесь…".into());
             spawn_local(async move {
-                for i in (1..=5u8).rev() {
-                    if !running.get() {
-                        calib_countdown.set(0);
-                        info.set(String::new());
-                        return;
-                    }
-                    calib_countdown.set(i);
-                    sleep_ms(1000).await;
-                }
-                calib_countdown.set(0);
-                if running.get() {
+                // Once the countdown ends, switch on the calibration collection.
+                if run_countdown(running, status, calib_countdown).await && running.get() {
                     calibrating.set(true);
                     info.set(format!(
                         "Сделайте {} медленных повторений…",
@@ -233,6 +327,15 @@ pub fn TrainerView() -> impl IntoView {
         stop_camera(running, stream_sig, status, reps, fps, calibrating);
         let ex = exercise.get_untracked();
         spawn_local(async move {
+            // Wait for the detection loop to finish: its tail persists the set
+            // that was still in progress (reps since the last auto-save), so
+            // the draft list must be read only after that.
+            for _ in 0..100 {
+                if !task_alive.get() {
+                    break;
+                }
+                sleep_ms(50).await;
+            }
             match ipc::call::<_, Vec<SetDraftView>>(
                 "list_set_drafts",
                 &serde_json::json!({ "exerciseId": ex }),
@@ -282,6 +385,83 @@ pub fn TrainerView() -> impl IntoView {
         });
     });
 
+    // "Поделиться логом": hand the diagnostic log to the OS share sheet (Web
+    // Share API); if the WebView has no share UI, fall back to the clipboard so
+    // the user can paste it into a messenger. Lets a whole session be sent for
+    // analysis without adb or root.
+    //
+    // Every API is probed before use: Tauri's WebView may lack `navigator.share`
+    // (no share UI) or run in a context where `navigator.clipboard` is absent,
+    // and calling a missing method would panic and kill the task silently. The
+    // last resort is the legacy `execCommand('copy')` on a detached textarea,
+    // which works even when the async clipboard API is blocked.
+    let share_log = Callback::new(move |_: ()| {
+        let text = log_lines.get_untracked().join("\n");
+        if text.is_empty() {
+            info.set("Лог пуст — сначала проведи сессию детекции".into());
+            return;
+        }
+        spawn_local(async move {
+            let Some(window) = web_sys::window() else {
+                return;
+            };
+            let nav = window.navigator();
+            let nav_js = nav.unchecked_ref::<JsValue>().clone();
+            let copied_msg =
+                || info.set("Лог скопирован в буфер обмена — вставь его в мессенджер".into());
+
+            // 1) Web Share API (system share sheet) — only if actually present.
+            let has_share = js_sys::Reflect::get(&nav_js, &JsValue::from_str("share"))
+                .ok()
+                .map(|v| v.is_function())
+                .unwrap_or(false);
+            if has_share {
+                let data = ShareData::new();
+                data.set_text(&text);
+                if JsFuture::from(nav.share_with_data(&data)).await.is_ok() {
+                    return;
+                }
+            }
+
+            // 2) Modern clipboard API.
+            let has_clipboard = js_sys::Reflect::get(&nav_js, &JsValue::from_str("clipboard"))
+                .ok()
+                .map(|v| !v.is_undefined() && !v.is_null())
+                .unwrap_or(false);
+            if has_clipboard
+                && JsFuture::from(nav.clipboard().write_text(&text))
+                    .await
+                    .is_ok()
+            {
+                copied_msg();
+                return;
+            }
+
+            // 3) Legacy execCommand('copy') via a detached textarea.
+            if let Some(doc) = window.document()
+                && let Ok(el) = doc.create_element("textarea")
+                && let Some(ta) = el.dyn_ref::<web_sys::HtmlTextAreaElement>()
+            {
+                ta.set_value(&text);
+                ta.select();
+                let doc_js = doc.unchecked_ref::<JsValue>().clone();
+                if let Ok(exec) = js_sys::Reflect::get(&doc_js, &JsValue::from_str("execCommand"))
+                    && let Some(f) = exec.dyn_ref::<js_sys::Function>()
+                {
+                    let _ = f.call1(&doc_js, &JsValue::from_str("copy"));
+                }
+                copied_msg();
+                return;
+            }
+
+            error_msg.set(
+                "Не удалось скопировать лог: меню «поделиться» и буфер обмена недоступны".into(),
+            );
+        });
+    });
+
+    // "Начать": show the confirmation modal instead of starting immediately —
+    // the recording begins 5 seconds after the «ОК» press.
     let start = move |_| {
         if running.get() {
             calib_countdown.set(0);
@@ -291,6 +471,13 @@ pub fn TrainerView() -> impl IntoView {
         if task_alive.get() {
             return; // the task is already running — do not spawn parallel ones
         }
+        confirm_start.set(true);
+    };
+
+    // Start the session: camera + detection loop, plus the 5-second countdown —
+    // rep counting is paused while the countdown ticks, so the recording of the
+    // exercise begins only after it ends.
+    let begin_session = Callback::new(move |_: ()| {
         task_alive.set(true);
         status.set(Status::Loading);
         error_msg.set(String::new());
@@ -337,16 +524,24 @@ pub fn TrainerView() -> impl IntoView {
             error_msg,
             reps,
             phase,
+            live_angle,
             fps,
             calibrating,
             calib_reps,
             calib_range,
+            calib_samples,
+            calib_trunc_frac,
+            calib_close_frac,
+            dbg_pair,
+            log_lines,
             calib_countdown,
             down_thr,
             up_thr,
             calib_margin,
+            stroke_offset,
             reset_seq,
             sets_saved,
+            rep_pulse,
             info,
             facing_front,
             flip_seq,
@@ -354,7 +549,41 @@ pub fn TrainerView() -> impl IntoView {
         spawn_local(async move {
             run_detection_loop(sig, video, canvas, capture, exercise_id, task_alive).await;
         });
-    };
+        // "Get ready" countdown over the camera: recording starts when it ends;
+        // if the modal's «Калибровать» was pressed, calibration starts instead.
+        calib_countdown.set(5);
+        info.set("Приготовьтесь…".into());
+        spawn_local(async move {
+            if run_countdown(running, status, calib_countdown).await {
+                if start_with_calib.get() {
+                    start_with_calib.set(false);
+                    calib_reps.set(0);
+                    calib_range.set(None);
+                    calibrating.set(true);
+                    info.set(format!(
+                        "Сделайте {} медленных повторений…",
+                        CALIB_REPS_NEEDED
+                    ));
+                } else {
+                    info.set(String::new());
+                }
+            }
+        });
+    });
+
+    // Modal «ОК»: close the modal and start the session with the countdown.
+    let confirm_start_cb = Callback::new(move |_: ()| {
+        confirm_start.set(false);
+        begin_session.run(());
+    });
+
+    // Modal «Калибровать»: same start, but calibration begins right after the
+    // 5-second countdown.
+    let confirm_calibrate_cb = Callback::new(move |_: ()| {
+        confirm_start.set(false);
+        start_with_calib.set(true);
+        begin_session.run(());
+    });
 
     view! {
         <div class="view">
@@ -433,6 +662,13 @@ pub fn TrainerView() -> impl IntoView {
                 <video id="trainer-video" playsinline=true muted=true autoplay=true></video>
                 <canvas id="trainer-canvas"></canvas>
                 <canvas id="trainer-capture" style="display:none"></canvas>
+                // Large translucent countdown over the camera (before the exercise
+                // and before calibration); the counter disappears when it ends.
+                <CamCountdown countdown=calib_countdown />
+                // Blinking "К" while the guided calibration is running.
+                <CalibIndicator active=calibrating />
+                // Green check flashed over the camera on every counted rep.
+                <RepFlash pulse=rep_pulse />
                 <Show when=move || running.get()>
                     <button class="cam-flip" on:click=move |_| flip_camera.run(())>
                         {move || if facing_front.get() { "Фронтальная" } else { "Задняя" }}
@@ -443,6 +679,17 @@ pub fn TrainerView() -> impl IntoView {
                             <b>{move || match phase.get() { Phase::Top => "—", Phase::Down => "▼" }}</b> фаза
                         </span>
                         <span class="cs"><b>{move || sets_saved.get()}</b> подх</span>
+                        <span class="cs">
+                            "угол "
+                            <b>
+                                {move || {
+                                    live_angle
+                                        .get()
+                                        .map(|a| format!("{:.0}°", a))
+                                        .unwrap_or_else(|| "—".to_string())
+                                }}
+                            </b>
+                        </span>
                         <span class="cs cs-right"><b>{move || fps.get()}</b> FPS</span>
                     </div>
                 </Show>
@@ -458,6 +705,37 @@ pub fn TrainerView() -> impl IntoView {
                 </button>
                 <Show when=move || !info.get().is_empty()>
                     <div class="muted small" style="margin-top:8px">{move || info.get()}</div>
+                </Show>
+                // Debug readout for paired exercises: both arms' raw→smoothed
+                // angle and body scale, the side being followed, and (during
+                // calibration) the per-side cumulative motion + truncation share.
+                <Show when=move || exercise_def(&exercise.get()).pair>
+                    <div
+                        class="muted small"
+                        style="margin-top:6px;font-family:monospace;font-size:11px;word-break:break-word"
+                    >
+                        {move || dbg_pair.get()}
+                    </div>
+                </Show>
+                // Diagnostic log panel: the detection loop's per-frame signals and
+                // events. Reviewable/photographable after the session (the file is
+                // also written to app_data_dir/trainer_log.txt).
+                <Show when=move || !log_lines.get().is_empty()>
+                    <div class="card" style="margin-top:8px">
+                        <div class="muted small">Лог детекции</div>
+                        <div
+                            style="max-height:220px;overflow-y:scroll;font-family:monospace;font-size:10px;white-space:pre-wrap;word-break:break-all;margin-top:4px"
+                        >
+                            {move || log_lines.get().join("\n")}
+                        </div>
+                        <button
+                            class="btn"
+                            style="margin-top:6px;width:100%"
+                            on:click=move |_| share_log.run(())
+                        >
+                            "📤 Поделиться логом"
+                        </button>
+                    </div>
                 </Show>
 
             <div class="card">
@@ -476,11 +754,6 @@ pub fn TrainerView() -> impl IntoView {
                     >
                         "🎯 Калибровать (3 повторения)"
                     </button>
-                </Show>
-                <Show when=move || !calibrating.get() && (calib_countdown.get() > 0)>
-                    <div class="muted small" style="margin-top:8px">
-                        "Приготовьтесь… " {move || calib_countdown.get()} " с"
-                    </div>
                 </Show>
                 <Show when=move || calibrating.get()>
                     <div class="muted small" style="margin-top:8px">
@@ -508,6 +781,12 @@ pub fn TrainerView() -> impl IntoView {
                         on:input=move |ev| {
                             if let Ok(v) = event_target_value(&ev).parse::<f32>() {
                                 down_thr.set(v);
+                                // Keep the band ordered (down < up): an inverted
+                                // hysteresis would make the counter flap —
+                                // push the up threshold away instead.
+                                if v >= up_thr.get_untracked() {
+                                    up_thr.set(v + 1.0);
+                                }
                             }
                         }
                         on:change=move |_| persist_thresholds.run(())
@@ -525,6 +804,10 @@ pub fn TrainerView() -> impl IntoView {
                         on:input=move |ev| {
                             if let Ok(v) = event_target_value(&ev).parse::<f32>() {
                                 up_thr.set(v);
+                                // Keep the band ordered (down < up).
+                                if v <= down_thr.get_untracked() {
+                                    down_thr.set(v - 1.0);
+                                }
                             }
                         }
                         on:change=move |_| persist_thresholds.run(())
@@ -552,7 +835,35 @@ pub fn TrainerView() -> impl IntoView {
                     />
                     <div class="muted small">
                         "Действует на следующую калибровку: пороги ставятся на \
-                         отступ ниже minima и выше maxima наблюдаемого диапазона."
+                         отступ внутрь наблюдаемого диапазона (по устойчивым \
+                         перцентилям, одиночные провалы кейпоинтов отбрасываются)."
+                    </div>
+                    // Manual stroke offset: shifts the effective down threshold
+                    // toward up so short-amplitude (marginal) reps still count.
+                    // Applied immediately on top of the saved thresholds — no
+                    // recalibration needed. Persisted per exercise.
+                    <div class="muted small">
+                        "Отступ повтора: " {move || (stroke_offset.get() * 100.0).round() as i32} "%"
+                    </div>
+                    <input
+                        type="range"
+                        min="0"
+                        max="60"
+                        step="1"
+                        style="width:100%"
+                        prop:value=move || stroke_offset.get() * 100.0
+                        on:input=move |ev| {
+                            if let Ok(v) = event_target_value(&ev).parse::<f32>() {
+                                stroke_offset.set(v / 100.0);
+                            }
+                        }
+                        on:change=move |_| persist_stroke_offset.run(())
+                    />
+                    <div class="muted small">
+                        "Уменьшает требуемую амплитуду: чем больше отступ, тем \
+                         легче засчитывается повторение. Сжимает полосу с двух \
+                         сторон — засчитывает недобор амплитуды и внизу, и \
+                         вверху. Действует сразу, без перекалибровки."
                     </div>
                 </div>
             </div>
@@ -570,6 +881,15 @@ pub fn TrainerView() -> impl IntoView {
                     edits=edits_sig
                     saving=saving_set
                     on_done=finish_review
+                />
+            </Show>
+
+            // Pre-start confirmation: recording begins 5 seconds after «ОК».
+            <Show when=move || confirm_start.get()>
+                <StartModal
+                    on_ok=confirm_start_cb
+                    on_calibrate=confirm_calibrate_cb
+                    hint=exercise_def(&exercise.get()).hint.to_string()
                 />
             </Show>
         </div>

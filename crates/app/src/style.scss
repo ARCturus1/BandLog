@@ -252,6 +252,11 @@ optgroup {
   margin: 0;
 }
 
+.modal-title {
+  font-weight: 700;
+  margin-bottom: var(--space-2);
+}
+
 .modal-actions {
   justify-content: flex-end;
   margin-top: var(--space-1);
@@ -729,6 +734,63 @@ optgroup {
 
 .cam-flip:active {
   background: rgba(0, 0, 0, 0.65);
+}
+
+/* Large translucent countdown in the center of the camera view:
+   shown before the exercise recording and before calibration, removed when
+   the counter ends; during calibration the same plaque shows a blinking «К». */
+.cam-overlay {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  // Nearly full-screen glyph: a digit is ~0.55em wide / ~0.72em tall, so
+  // 140vw fills the camera width edge-to-edge. min() with vh keeps it inside
+  // the viewport in landscape and on wide screens.
+  font-size: min(140vw, 120vh);
+  line-height: 1;
+  font-weight: 800;
+  color: rgba(255, 255, 255, 0.4);
+  text-shadow: 0 2px 10px rgba(0, 0, 0, 0.6);
+  pointer-events: none;
+  z-index: 3;
+}
+
+.cam-overlay.blink {
+  animation: cam-blink 1s step-end infinite;
+}
+
+/* Green check flashed over the camera on every counted rep: 80% visibility
+   (rgba alpha 0.8), fades in and out over ~0.7 s; RepFlash re-shows the node
+   on each new pulse, restarting the animation. */
+.cam-overlay.rep-flash {
+  font-size: min(110vw, 95vh);
+  color: rgba(74, 222, 128, 0.8);
+  text-shadow: none;
+  animation: cam-rep-flash 0.7s ease-out forwards;
+}
+
+@keyframes cam-rep-flash {
+  0% {
+    opacity: 0;
+  }
+  20% {
+    opacity: 1;
+  }
+  100% {
+    opacity: 0;
+  }
+}
+
+@keyframes cam-blink {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0;
+  }
 }
 
 .error-text {

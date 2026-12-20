@@ -207,6 +207,28 @@ pub async fn pose_frame(app: tauri::AppHandle, image: String) -> R<Vec<bandlog_p
     .map_err(map_err)?
 }
 
+/// Append trainer diagnostic text to `<app_data_dir>/trainer_log.txt`.
+///
+/// The detection loop buffers per-frame signals and events and flushes them
+/// here (and to the console), so a whole session — e.g. 10 reps one arm then
+/// 10 the other — can be analysed after the fact without photographing the
+/// screen mid-rep.
+#[tauri::command]
+pub async fn trainer_log(app: tauri::AppHandle, text: String) -> R<()> {
+    use std::io::Write;
+    use tauri::Manager;
+
+    let dir = app.path().app_data_dir().map_err(map_err)?;
+    std::fs::create_dir_all(&dir).map_err(map_err)?;
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join("trainer_log.txt"))
+        .map_err(map_err)?;
+    file.write_all(text.as_bytes()).map_err(map_err)?;
+    Ok(())
+}
+
 /// Saved trainer angle calibration for the exercise (None — none).
 #[tauri::command]
 pub async fn get_pose_config(

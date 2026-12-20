@@ -37,6 +37,37 @@ pub fn load_drafts(list: Vec<SetDraftView>) -> Vec<SetEdit> {
         .collect()
 }
 
+/// "Done" early-exit path: when no draft set has reps, there is nothing to
+/// write into the workout, so clear the exercise's drafts and close the screen
+/// WITHOUT creating a (empty) workout. Returns `true` when the exit was taken.
+#[allow(clippy::too_many_arguments)]
+async fn finish_no_sets(
+    exercise_id: &str,
+    edits: &[SetEdit],
+    saving_set: RwSignal<bool>,
+    reviewing: RwSignal<bool>,
+    reps: RwSignal<u32>,
+    sets_saved: RwSignal<u32>,
+    reset_seq: RwSignal<u32>,
+    info: RwSignal<String>,
+) -> bool {
+    if edits.iter().any(|e| e.reps.get_untracked() > 0) {
+        return false;
+    }
+    let _ = ipc::call::<_, ()>(
+        "clear_set_drafts",
+        &serde_json::json!({ "exerciseId": exercise_id }),
+    )
+    .await;
+    saving_set.set(false);
+    reviewing.set(false);
+    reps.set(0);
+    sets_saved.set(0);
+    reset_seq.update(|s| *s += 1);
+    info.set("Упражнение завершено: подходов нет — тренировка не создавалась.".into());
+    true
+}
+
 /// "Done": write the draft sets into the active workout (or create one)
 /// and clear the exercise's drafts.
 #[allow(clippy::too_many_arguments)]
@@ -56,6 +87,22 @@ pub fn finish_review(
     }
     saving_set.set(true);
     spawn_local(async move {
+        // No sets with reps — do not create a workout at all (it would end up
+        // empty); the helper clears the drafts and closes the screen.
+        if finish_no_sets(
+            &exercise_id,
+            &edits,
+            saving_set,
+            reviewing,
+            reps,
+            sets_saved,
+            reset_seq,
+            info,
+        )
+        .await
+        {
+            return;
+        }
         // The active workout, or create a new one.
         let workout_id = match ipc::get::<Option<WorkoutView>>("get_active_workout").await {
             Ok(Some(w)) => Some(w.id),

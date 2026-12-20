@@ -7,7 +7,7 @@ use bandlog_core::model::{SetDraft, SetView};
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 
-use crate::components::set_fields::SetFields;
+use crate::components::set_fields::{RepStepper, SetFields};
 use crate::ipc;
 
 #[component]
@@ -32,7 +32,8 @@ pub fn SetEditor(
         .unwrap_or(60.0);
 
     // --- set state ---
-    let (reps, set_reps) = signal(10u16);
+    // `reps` is an RwSignal: the shared RepStepper edits it in place.
+    let reps = RwSignal::new(10u16);
     let weight = RwSignal::new(last_weight.unwrap_or(0.0));
     let rir = RwSignal::new(last_rir.unwrap_or(2));
     let use_band = RwSignal::new(!last_band_ids.is_empty());
@@ -88,15 +89,8 @@ pub fn SetEditor(
 
     view! {
         <section class="card set-editor">
-            // REP
-            <div class="row">
-                <div class="stepper">
-                    <button class="step-btn" on:click=move |_| set_reps.update(|v| *v = v.saturating_sub(1))>"−"</button>
-                    <span class="step-value">{move || reps.get().to_string()}</span>
-                    <button class="step-btn" on:click=move |_| set_reps.update(|v| *v = (*v + 1).min(999))>"+"</button>
-                    <span class="muted">"повт"</span>
-                </div>
-            </div>
+            // REP — the shared stepper control
+            <RepStepper reps=reps />
 
             // WEIGHT / RIR / BAND / STRETCH / PREVIEW — the shared component
             <SetFields weight=weight rir=rir use_band=use_band stretch=stretch picked=picked />
