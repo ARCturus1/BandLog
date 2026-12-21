@@ -793,6 +793,20 @@ optgroup {
   }
 }
 
+/* Non-blocking warning below the camera: the camera sits on the body's long
+   axis (head/feet-on view), where the joint angle no longer reflects the
+   movement. Amber plaque — reads as a warning, not an error. */
+.view-warning {
+  margin-top: var(--space-3);
+  padding: var(--space-2) var(--space-3);
+  font-size: 13px;
+  line-height: 1.4;
+  color: rgba(255, 255, 255, 0.95);
+  background: rgba(120, 53, 15, 0.45);
+  border: 1px solid rgba(251, 191, 36, 0.55);
+  border-radius: var(--radius-sm);
+}
+
 .error-text {
   color: var(--danger);
   font-size: 14px;

@@ -517,6 +517,32 @@ pub fn calibrate_thresholds(samples: &[f32], margin: f32) -> (f32, f32) {
     (down, up)
 }
 
+/// Robust observed amplitude of a calibration sample set: `p95 - p5`.
+///
+/// The amplitude guard must judge the SUSTAINED movement range, not the raw
+/// `max - min`: a single transient keypoint dip or spike (a garbage frame from
+/// a truncated limb or a perspective glitch) inflates the raw range and lets a
+/// session that never actually moved through its full range pass as adequate.
+/// Observed in the field (axial camera view): samples hovered at 135–164° with
+/// stray dips to 70° — raw amp 97° (would pass the guard) but p5/p95 amp 29°
+/// (far too shallow to calibrate against). Percentiles discard the strays and
+/// measure what the person actually held; [`calibrate_thresholds`] already
+/// places the thresholds from these same percentiles, so the guard and the
+/// thresholds now judge the same range.
+///
+/// Returns `None` for an empty sample set.
+pub fn robust_amplitude(samples: &[f32]) -> Option<f32> {
+    if samples.is_empty() {
+        return None;
+    }
+    let mut s: Vec<f32> = samples.to_vec();
+    s.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let n = s.len();
+    let lo = s[(n - 1) * 5 / 100];
+    let hi = s[(n - 1) * 95 / 100];
+    Some(hi - lo)
+}
+
 /// Fraction of the stroke offset applied to the `up` side. The `down` side
 /// takes the FULL fraction — that is the behaviour the manual offset was tuned
 /// with, so keeping it whole means existing tuning never regresses — while
@@ -847,6 +873,88 @@ impl ApproachGuard {
     /// Forget the history (side switch / camera flip / pose loss).
     pub fn reset(&mut self) {
         *self = Self::new();
+    }
+}
+
+/// Torso-openness values bounding the "camera on the body axis" warning.
+///
+/// `torso_openness` is the shoulder-line width divided by the torso length
+/// (shoulder midpoint → hip midpoint), in normalized frame units. For an
+/// UPRIGHT person facing the camera — the frontal view recommended for curls /
+/// face pulls — both segments lie in the image plane and the ratio sits near
+/// the body's real shoulder-to-torso proportion (~0.8–1.0). When the camera
+/// sits on the body's LONG axis — the head- or feet-on view of a prone
+/// exerciser — the torso foreshortens toward the camera while the shoulder line
+/// spans the frame, pushing the ratio well above 1. That geometry is exactly
+/// where the working joint's swing plane runs parallel to the optical axis: the
+/// 2D joint angle stops reflecting the movement and reps cannot be counted.
+/// The limits are deliberately generous so a legitimate frontal exercise never
+/// trips them.
+pub const AXIS_VIEW_WARN_OPENNESS: f32 = 1.5;
+pub const AXIS_VIEW_CLEAR_OPENNESS: f32 = 1.2;
+
+/// Consecutive frames above [`AXIS_VIEW_WARN_OPENNESS`] before warning, so the
+/// banner does not flicker on a single keypoint glitch (~1 s at the throttled
+/// detection rate).
+const AXIS_VIEW_WARN_FRAMES: u32 = 25;
+
+/// Non-blocking warning that the camera sits on the body's long axis (the
+/// head- or feet-on view) instead of the side. In that geometry the joint angle
+/// is measured in a plane parallel to the limb's swing and no longer reflects
+/// the movement, so counting is unreliable no matter the thresholds.
+///
+/// Fed once per frame with the `torso_openness` reading. Hysteresis: warns
+/// after [`AXIS_VIEW_WARN_FRAMES`] consecutive frames above
+/// [`AXIS_VIEW_WARN_OPENNESS`], clears below [`AXIS_VIEW_CLEAR_OPENNESS`]; a
+/// reading in the gap (or `None` when the pose is missing) holds the state.
+#[derive(Debug, Clone)]
+pub struct AxisViewGuard {
+    streak: u32,
+    warned: bool,
+}
+
+impl Default for AxisViewGuard {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl AxisViewGuard {
+    pub fn new() -> Self {
+        Self {
+            streak: 0,
+            warned: false,
+        }
+    }
+
+    /// Feed one frame's torso openness; returns whether the warning is active.
+    pub fn update(&mut self, openness: Option<f32>) -> bool {
+        match openness {
+            Some(o) if o > AXIS_VIEW_WARN_OPENNESS => {
+                self.streak = self.streak.saturating_add(1);
+                if self.streak >= AXIS_VIEW_WARN_FRAMES {
+                    self.warned = true;
+                }
+            }
+            Some(o) if o < AXIS_VIEW_CLEAR_OPENNESS => {
+                self.streak = 0;
+                self.warned = false;
+            }
+            // In the hysteresis gap, or no pose this frame: hold the state.
+            _ => {}
+        }
+        self.warned
+    }
+
+    /// Forget the history (camera flip / exercise change / pose loss).
+    pub fn reset(&mut self) {
+        self.streak = 0;
+        self.warned = false;
+    }
+
+    /// Whether the warning is currently active.
+    pub fn warned(&self) -> bool {
+        self.warned
     }
 }
 
@@ -1229,6 +1337,89 @@ mod tests {
     #[test]
     fn calibrate_thresholds_empty_samples() {
         assert_eq!(calibrate_thresholds(&[], 10.0), (0.0, 0.0));
+    }
+
+    /// The amplitude guard must judge the sustained range, not stray frames:
+    /// a session hovering at 135–164° with a few garbage dips to 70° has a raw
+    /// amp of ~97° but a robust (p5/p95) amp of ~29° — the guard must see the
+    /// latter and reject it as too shallow.
+    #[test]
+    fn robust_amplitude_ignores_transient_strays() {
+        let mut s: Vec<f32> = Vec::new();
+        // Sustained hover band.
+        for a in [135.0, 140.0, 145.0, 150.0, 155.0, 160.0, 164.0] {
+            for _ in 0..12 {
+                s.push(a);
+            }
+        }
+        // A handful of garbage frames far below the band.
+        for a in [70.0, 74.0, 68.0] {
+            s.push(a);
+        }
+        let robust = robust_amplitude(&s).unwrap();
+        let raw =
+            s.iter().cloned().fold(f32::MIN, f32::max) - s.iter().cloned().fold(f32::MAX, f32::min);
+        assert!(
+            robust < 35.0,
+            "robust amp {robust} should reflect the sustained band"
+        );
+        assert!(raw > 90.0, "raw amp {raw} is inflated by the strays");
+        assert!(robust < raw);
+    }
+
+    #[test]
+    fn robust_amplitude_empty_and_single() {
+        assert_eq!(robust_amplitude(&[]), None);
+        assert_eq!(robust_amplitude(&[120.0]), Some(0.0));
+    }
+
+    /// The axis-view guard warns only on SUSTAINED high openness (camera on the
+    /// body axis) and clears on sustained low openness (side view); a brief
+    /// glitch or a reading in the hysteresis gap must not flip it.
+    #[test]
+    fn axis_view_guard_hysteresis() {
+        let mut g = AxisViewGuard::new();
+        // Side view (low openness): never warns.
+        for _ in 0..50 {
+            assert!(!g.update(Some(0.3)));
+        }
+        // Upright frontal (openness ~0.9, below the clear limit): no warning.
+        for _ in 0..50 {
+            assert!(!g.update(Some(0.9)));
+        }
+        // Axial view: warns only after the sustained streak, not on one frame.
+        // The streak limit is frame #WARN_FRAMES: frames 1..24 stay silent, the
+        // 25th consecutive frame trips the warning.
+        for i in 0..AXIS_VIEW_WARN_FRAMES as usize {
+            let warned = g.update(Some(2.5));
+            if i + 1 < AXIS_VIEW_WARN_FRAMES as usize {
+                assert!(!warned, "frame {} must not warn yet", i + 1);
+            } else {
+                assert!(warned, "frame {} (streak limit) must warn", i + 1);
+            }
+        }
+        assert!(g.warned());
+        // A single dip into the gap holds the warning (no flicker).
+        assert!(g.update(Some(1.35)));
+        // Sustained side view clears it.
+        for _ in 0..5 {
+            assert!(!g.update(Some(0.4)));
+        }
+        assert!(!g.warned());
+    }
+
+    #[test]
+    fn axis_view_guard_reset_and_none() {
+        let mut g = AxisViewGuard::new();
+        for _ in 0..(AXIS_VIEW_WARN_FRAMES as usize + 5) {
+            g.update(Some(2.5));
+        }
+        assert!(g.warned());
+        // None (pose missing) holds the state.
+        assert!(g.update(None));
+        g.reset();
+        assert!(!g.warned());
+        assert!(!g.update(None));
     }
 
     #[test]

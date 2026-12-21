@@ -12,8 +12,9 @@ use web_sys::{HtmlCanvasElement, HtmlVideoElement, MediaStream};
 use bandlog_core::filters::{DEFAULT_CONFIRM_FRAMES, Ema};
 use bandlog_core::model::{PoseConfigArgs, PoseConfigView, SaveSetDraftArgs, SetDraftView};
 use bandlog_core::rep_counter::{
-    ApproachGuard, CycleCounter, Phase, RepConfig, RepDetector, Side, VectorGate,
-    active_side_locked, calibrate_thresholds, clamp_calib_margin, gate_ratio, stroke_offset_band,
+    ApproachGuard, AxisViewGuard, CycleCounter, Phase, RepConfig, RepDetector, Side, VectorGate,
+    active_side_locked, calibrate_thresholds, clamp_calib_margin, gate_ratio, robust_amplitude,
+    stroke_offset_band,
 };
 
 use super::camera::{
@@ -49,11 +50,11 @@ const AUTO_SAVE_MS: f64 = 5000.0;
 /// a 32° sample span with a 10° margin produced a 12° band, ~1.5° after the
 /// offset — reps stopped counting). Scaling by the exercise keeps the bar fair
 /// across exercises with different ranges.
-const CALIB_MIN_AMP_RATIO: f32 = 0.7;
+pub const CALIB_MIN_AMP_RATIO: f32 = 0.7;
 
 /// Floor for the minimum calibration amplitude, in degrees — exercises with a
 /// narrow default band still require at least this much observed movement.
-const CALIB_MIN_AMP_FLOOR: f32 = 15.0;
+pub const CALIB_MIN_AMP_FLOOR: f32 = 15.0;
 
 /// Consecutive frames without a usable joint angle (person out of frame, joint
 /// keypoints below MIN_SCORE) before the detector state is dropped.
@@ -145,6 +146,10 @@ pub struct LoopSignals {
     pub info: RwSignal<String>,
     pub facing_front: RwSignal<bool>,
     pub flip_seq: RwSignal<u32>,
+    /// True while the camera sits on the body's long axis (head/feet-on view),
+    /// where the joint angle is measured parallel to the limb's swing and stops
+    /// reflecting the movement — drives the over-camera warning banner.
+    pub view_warning: RwSignal<bool>,
 }
 
 /// Start the camera and run the detection loop until it is stopped.
@@ -185,6 +190,7 @@ pub async fn run_detection_loop(
         info,
         facing_front,
         flip_seq,
+        view_warning,
     } = sig;
 
     // 1. Camera (front or rear, per the signal).
@@ -283,6 +289,10 @@ pub async fn run_detection_loop(
     // usable — a repetition does not change the apparent bone length, walking
     // toward/away from the camera does (see `ApproachGuard`).
     let mut approach = ApproachGuard::new();
+    // Camera-on-body-axis guard: geometric detection of the head/feet-on view,
+    // where the joint angle is measured parallel to the limb's swing and no
+    // longer reflects the movement (see `AxisViewGuard`).
+    let mut axis_view = AxisViewGuard::new();
     // Non-paired exercises: the side the angle is tracked on. It stays
     // locked while visible so a confidence flip between the two sides
     // cannot make the angle jump (which the counter reads as movement).
@@ -333,6 +343,8 @@ pub async fn run_detection_loop(
             left_ema.reset();
             right_ema.reset();
             approach.reset();
+            axis_view.reset();
+            view_warning.set(false);
             last_side = None;
             side_motion_l = 0.0;
             side_motion_r = 0.0;
@@ -369,6 +381,8 @@ pub async fn run_detection_loop(
                     left_ema.reset();
                     right_ema.reset();
                     approach.reset();
+                    axis_view.reset();
+                    view_warning.set(false);
                     locked_side = None;
                     last_side = None;
                     if let Some(ctx) = ctx2d(&canvas) {
@@ -376,6 +390,22 @@ pub async fn run_detection_loop(
                     }
                 } else {
                     draw_skeleton(&canvas, &video, &kps);
+
+                    // Camera-on-body-axis warning: feed the geometric guard with
+                    // the torso openness every frame and mirror its state to the
+                    // UI. In the head/feet-on view the torso foreshortens toward
+                    // the camera while the shoulder line spans the frame, so the
+                    // 2D joint angle stops reflecting the movement.
+                    let warned = axis_view.update(torso_openness(&kps));
+                    if warned != view_warning.get_untracked() {
+                        view_warning.set(warned);
+                        if warned {
+                            log_buf.push(format!(
+                                "t={:.1} VIEW warning: camera on body axis — joint angle unreliable, move the camera to the side\n",
+                                js_now() / 1000.0
+                            ));
+                        }
+                    }
 
                     // Calibration transition: reset the counter when it starts.
                     let cal = calibrating.get_untracked();
@@ -590,7 +620,16 @@ pub async fn run_detection_loop(
                                         } else {
                                             0.0
                                         };
-                                        let observed_amp = calib_max - calib_min;
+                                        // Robust (p5/p95) amplitude, not raw min/max:
+                                        // transient keypoint strays inflate the raw range
+                                        // and let a session that never held its full range
+                                        // pass (observed in the field: raw 97° from stray
+                                        // 70° dips over a sustained 135–164° band — robust
+                                        // 29°). The thresholds are placed from these same
+                                        // percentiles, so the guard now judges the range
+                                        // the thresholds are actually built from.
+                                        let observed_amp = robust_amplitude(&calib_angles)
+                                            .unwrap_or(calib_max - calib_min);
                                         let expected_width =
                                             (def.default_up - def.default_down).abs();
                                         let min_amp = CALIB_MIN_AMP_FLOOR

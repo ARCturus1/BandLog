@@ -22,13 +22,15 @@ use web_sys::{HtmlCanvasElement, HtmlVideoElement, ShareData};
 use bandlog_core::model::{PoseConfigArgs, PoseConfigView, SetDraftView, SettingArgs};
 use bandlog_core::rep_counter::{
     CALIB_DEFAULT_MARGIN, CALIB_MARGIN_MAX, CALIB_MARGIN_MIN, CALIB_SANITY_DEG, Phase,
-    calibrate_thresholds, clamp_calib_margin,
+    calibrate_thresholds, clamp_calib_margin, robust_amplitude,
 };
 
 use camera::{ctx2d, el_by_id, run_countdown, scroll_camera_into_view, sleep_ms, stop_camera};
 use catalog::{EXERCISES, ExerciseDef, exercise_def};
 use components::{CalibIndicator, CamCountdown, RepFlash, ReviewScreen, StartModal};
-use detection::{CALIB_REPS_NEEDED, LoopSignals, run_detection_loop};
+use detection::{
+    CALIB_MIN_AMP_FLOOR, CALIB_MIN_AMP_RATIO, CALIB_REPS_NEEDED, LoopSignals, run_detection_loop,
+};
 use enums::Status;
 use review::{SetEdit, load_drafts};
 
@@ -98,6 +100,11 @@ pub fn TrainerView() -> impl IntoView {
     // Camera mode: true — front, false — rear (persisted in the DB).
     let facing_front = RwSignal::new(false);
     let flip_seq = RwSignal::new(0u32);
+    // Camera-on-body-axis warning (head/feet-on view): the joint angle is
+    // measured parallel to the limb's swing there and stops reflecting the
+    // movement, so counting is unreliable. Mirrored from the detection loop's
+    // AxisViewGuard; rendered as a non-blocking warning banner.
+    let view_warning = RwSignal::new(false);
 
     // "Exercise summary" screen: the editable list of draft sets.
     let reviewing = RwSignal::new(false);
@@ -248,13 +255,24 @@ pub fn TrainerView() -> impl IntoView {
         let Some((min, max)) = calib_range.get_untracked() else {
             return;
         };
-        if samples.len() < 10 || max - min < 15.0 {
-            info.set("Амплитуда слишком мала — калибровка не сохранена".into());
+        let ex = exercise.get_untracked();
+        // Same robust-amplitude gate as the auto-finish (see detection.rs):
+        // judge the sustained (p5/p95) range, not the raw min/max that
+        // transient keypoint strays inflate — otherwise a session that never
+        // held its full range saves a band stranded in the hover zone.
+        let def = exercise_def(&ex);
+        let expected_width = (def.default_up - def.default_down).abs();
+        let min_amp = CALIB_MIN_AMP_FLOOR.max(expected_width * CALIB_MIN_AMP_RATIO);
+        let amp = robust_amplitude(&samples).unwrap_or(max - min);
+        if samples.len() < 10 || amp < min_amp {
+            info.set(format!(
+                "Амплитуда слишком мала ({:.0}° < {:.0}°) — калибровка не сохранена; выполняйте повторения с полной амплитудой, до верхнего и нижнего конца.",
+                amp, min_amp
+            ));
             return;
         }
         let margin = clamp_calib_margin(calib_margin.get_untracked());
         let (down, up) = calibrate_thresholds(&samples, margin);
-        let ex = exercise.get_untracked();
         // Truncation gate (same as the auto-finish, see detection.rs): if the
         // working limb was outside the frame in a significant share of frames,
         // the observed range is compressed and the thresholds would strand the
@@ -545,6 +563,7 @@ pub fn TrainerView() -> impl IntoView {
             info,
             facing_front,
             flip_seq,
+            view_warning,
         };
         spawn_local(async move {
             run_detection_loop(sig, video, canvas, capture, exercise_id, task_alive).await;
@@ -696,6 +715,11 @@ pub fn TrainerView() -> impl IntoView {
             </div>
 
             <Show when=move || running.get()>
+                <Show when=move || view_warning.get()>
+                    <div class="view-warning">
+                        "⚠ Камера стоит на оси тела — угол сгибания искажён, счёт ненадёжен. Разверните камеру сбоку (перпендикулярно телу), отойдите на 2–3 метра и откалибруйте упражнение заново."
+                    </div>
+                </Show>
                 <button
                     class="btn btn-primary btn-big"
                     style="width:100%"
