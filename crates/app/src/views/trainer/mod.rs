@@ -105,6 +105,13 @@ pub fn TrainerView() -> impl IntoView {
     // movement, so counting is unreliable. Mirrored from the detection loop's
     // AxisViewGuard; rendered as a non-blocking warning banner.
     let view_warning = RwSignal::new(false);
+    // NNAPI (NPU/GPU) inference toggle, persisted in the DB. Off by default:
+    // some device NNAPI drivers crash natively during graph compilation, so
+    // the accelerated path is opt-in per device.
+    let nnapi_on = RwSignal::new(false);
+    // Inference thread pool: 0 = ORT default (all cores), 2/4 = small pool;
+    // on big.LITTLE phones a small pool is often steadier than all cores.
+    let pose_threads = RwSignal::new(0u8);
 
     // "Exercise summary" screen: the editable list of draft sets.
     let reviewing = RwSignal::new(false);
@@ -188,6 +195,20 @@ pub fn TrainerView() -> impl IntoView {
             .await
             {
                 facing_front.set(v == "front");
+            }
+            // Show the EFFECTIVE NNAPI state (backend decision), not the raw
+            // persisted toggle: a stale "on" must not claim NPU while the
+            // crash guard or missing consent keeps inference on CPU.
+            if let Ok(on) = ipc::call::<_, bool>("nnapi_state", &serde_json::json!({})).await {
+                nnapi_on.set(on);
+            }
+            if let Ok(Some(v)) = ipc::call::<_, Option<String>>(
+                "get_setting",
+                &serde_json::json!({ "key": "pose_threads" }),
+            )
+            .await
+            {
+                pose_threads.set(v.trim().parse().unwrap_or(0));
             }
         });
     });
@@ -396,6 +417,56 @@ pub fn TrainerView() -> impl IntoView {
                     "args": SettingArgs {
                         key: "camera_facing".to_string(),
                         value: value.to_string(),
+                    }
+                }),
+            )
+            .await;
+        });
+    });
+
+    // Toggle NNAPI (NPU/GPU) inference and persist the choice. The pose slot
+    // rebuilds the detector when the flag changes, so it applies from the next
+    // session without an app restart.
+    let toggle_nnapi = Callback::new(move |_: ()| {
+        nnapi_on.update(|v| *v = !*v);
+        let value = if nnapi_on.get() { "1" } else { "0" };
+        spawn_local(async move {
+            // Re-enabling: clear the crash-guard marker so the device gets a
+            // fresh NNAPI attempt instead of being forced back to CPU.
+            if value == "1" {
+                let _ = ipc::call::<_, ()>("clear_nnapi_crash_guard", &serde_json::json!({})).await;
+            }
+            let _ = ipc::call::<_, ()>(
+                "set_setting",
+                &serde_json::json!({
+                    "args": SettingArgs {
+                        key: "nnapi_enabled".to_string(),
+                        value: value.to_string(),
+                    }
+                }),
+            )
+            .await;
+        });
+    });
+
+    // Cycle the inference thread pool (auto → 2 → 4) and persist the choice;
+    // the pose slot rebuilds when it changes, so it applies live.
+    let cycle_threads = Callback::new(move |_: ()| {
+        pose_threads.update(|v| {
+            *v = match *v {
+                0 => 2,
+                2 => 4,
+                _ => 0,
+            }
+        });
+        let value = pose_threads.get().to_string();
+        spawn_local(async move {
+            let _ = ipc::call::<_, ()>(
+                "set_setting",
+                &serde_json::json!({
+                    "args": SettingArgs {
+                        key: "pose_threads".to_string(),
+                        value,
                     }
                 }),
             )
@@ -691,6 +762,15 @@ pub fn TrainerView() -> impl IntoView {
                 <Show when=move || running.get()>
                     <button class="cam-flip" on:click=move |_| flip_camera.run(())>
                         {move || if facing_front.get() { "Фронтальная" } else { "Задняя" }}
+                    </button>
+                    <button class="cam-npu" on:click=move |_| toggle_nnapi.run(())>
+                        {move || if nnapi_on.get() { "NPU/GPU: вкл" } else { "NPU/GPU: выкл" }}
+                    </button>
+                    <button class="cam-threads" on:click=move |_| cycle_threads.run(())>
+                        {move || match pose_threads.get() {
+                            0 => "потоки: авто".to_string(),
+                            n => format!("потоки: {n}"),
+                        }}
                     </button>
                     <div class="cam-stats">
                         <span class="cs"><b>{move || reps.get()}</b> повт</span>

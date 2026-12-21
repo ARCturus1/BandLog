@@ -21,26 +21,50 @@ pub struct AppState {
 /// do not retry ONNX initialization on every camera frame.
 pub enum PoseSlot {
     Uninit,
-    Failed(String),
-    Ready(bandlog_pose::PoseDetector),
+    /// Failure plus the (nnapi, threads) config it was attempted with: a later
+    /// change must retry, so the config is remembered instead of caching a
+    /// permanent failure.
+    Failed(String, (bool, usize)),
+    /// Detector plus the (nnapi, threads) config it was built with; a mismatch
+    /// with the current setting triggers a rebuild so the changes take effect
+    /// without an app restart.
+    Ready(bandlog_pose::PoseDetector, (bool, usize)),
 }
 
 impl PoseSlot {
-    /// Get the detector, building it on first use. The error string reaches the
-    /// trainer UI, which reports detection as unavailable.
-    pub fn detector(&mut self) -> Result<&mut bandlog_pose::PoseDetector, String> {
-        if matches!(self, Self::Uninit) {
-            match bandlog_pose::PoseDetector::new() {
-                Ok(d) => *self = Self::Ready(d),
+    /// The (nnapi, threads) config the current slot state was built (or failed)
+    /// with.
+    pub fn flag(&self) -> Option<(bool, usize)> {
+        match self {
+            Self::Ready(_, f) | Self::Failed(_, f) => Some(*f),
+            Self::Uninit => None,
+        }
+    }
+
+    /// Get the detector, building it on first use (or when the config changed).
+    /// The error string reaches the trainer UI, which reports detection as
+    /// unavailable.
+    pub fn detector(
+        &mut self,
+        nnapi: bool,
+        threads: usize,
+    ) -> Result<&mut bandlog_pose::PoseDetector, String> {
+        let rebuild = match self {
+            Self::Uninit => true,
+            Self::Ready(_, used) | Self::Failed(_, used) => *used != (nnapi, threads),
+        };
+        if rebuild {
+            match bandlog_pose::PoseDetector::new(nnapi, threads) {
+                Ok(d) => *self = Self::Ready(d, (nnapi, threads)),
                 Err(e) => {
                     eprintln!("pose: init failed: {e}");
-                    *self = Self::Failed(e.to_string());
+                    *self = Self::Failed(e.to_string(), (nnapi, threads));
                 }
             }
         }
         match self {
-            Self::Ready(d) => Ok(d),
-            Self::Failed(e) => Err(format!("pose detector unavailable: {e}")),
+            Self::Ready(d, _) => Ok(d),
+            Self::Failed(e, _) => Err(format!("pose detector unavailable: {e}")),
             Self::Uninit => Err("pose detector unavailable".to_string()),
         }
     }
@@ -96,6 +120,8 @@ pub fn run() {
             commands::clear_set_drafts,
             commands::get_setting,
             commands::set_setting,
+            commands::clear_nnapi_crash_guard,
+            commands::nnapi_state,
         ])
         .run(tauri::generate_context!())
         .expect("ошибка запуска tauri");

@@ -23,13 +23,23 @@ use super::camera::{
 };
 use super::catalog::{
     MIN_MOTION, exercise_def, gate_measurement, joint_angle_locked, joint_angles_both,
-    side_out_of_frame, too_close, torso_openness,
+    side_out_of_frame, too_close, torso_length, torso_openness,
 };
 use super::enums::Status;
 use crate::ipc;
 
 /// How many repetitions we ask for during guided calibration.
 pub const CALIB_REPS_NEEDED: u32 = 3;
+
+/// EMA for pipeline timings: the first sample passes through so the log shows
+/// a real value immediately; later ones blend 80/20 to stay stable.
+fn timing_ema(prev: f64, sample: f64) -> f64 {
+    if prev <= 0.0 {
+        sample
+    } else {
+        0.8 * prev + 0.2 * sample
+    }
+}
 
 /// Minimum interval between two inferences, ms (~28 FPS at most).
 ///
@@ -285,6 +295,11 @@ pub async fn run_detection_loop(
     let mut log_buf: Vec<String> = Vec::new();
     let mut last_flush = js_now();
     let mut last_frame_log = 0.0f64;
+    // Pipeline timings (ms) as EMAs: capture (canvas draw + JPEG encode) and
+    // the IPC round trip (base64 in, backend decode + inference out). Shows on
+    // a slow device which stage owns the frame budget before we optimise it.
+    let mut cap_ms_ema = 0.0f64;
+    let mut ipc_ms_ema = 0.0f64;
     // Approach guard: bone-length stability decides whether the angle is
     // usable — a repetition does not change the apparent bone length, walking
     // toward/away from the camera does (see `ApproachGuard`).
@@ -367,9 +382,12 @@ pub async fn run_detection_loop(
         }
         last_infer_ts = now;
 
+        let t_cap0 = js_now();
         let Some(b64) = capture_jpeg_b64(&video, &capture) else {
             continue;
         };
+        cap_ms_ema = timing_ema(cap_ms_ema, js_now() - t_cap0);
+        let t_ipc0 = js_now();
         match ipc::call::<PoseFrameArgs, Vec<KeyPoint>>("pose_frame", &PoseFrameArgs { image: b64 })
             .await
         {
@@ -749,7 +767,7 @@ pub async fn run_detection_loop(
                                 .map(|o| format!("{:.2}", o))
                                 .unwrap_or_else(|| "—".to_string());
                             log_buf.push(format!(
-                                "t={:.1} L {} m{:.2} | P {} m{:.2} | act {} lock {} | ph {} reps {} | thr {}/{} eff {}/{} torso {}\n",
+                                "t={:.1} L {} m{:.2} | P {} m{:.2} | act {} lock {} | ph {} reps {} | thr {}/{} eff {}/{} torso {} cap{:.0} ipc{:.0}\n",
                                 t_log / 1000.0,
                                 arm_dbg(&l_raw, l_sm),
                                 side_motion_l,
@@ -767,6 +785,8 @@ pub async fn run_detection_loop(
                                 eff_d as i32,
                                 eff_u as i32,
                                 openness,
+                                cap_ms_ema,
+                                ipc_ms_ema,
                             ));
                         }
                         // Person out of frame (both sides' keypoints lost):
@@ -796,16 +816,21 @@ pub async fn run_detection_loop(
                         } else {
                             miss_streak = 0;
                         }
-                        // Feed the approach guard every frame with the best
-                        // available bone length (the active side's, else any
-                        // visible side's) so its drift window stays continuous —
-                        // a frozen window could false-flag on resumption.
-                        let guard_scale = active
-                            .and_then(|side| match side {
-                                Side::Left => l_raw.map(|(_, s)| s),
-                                Side::Right => r_raw.map(|(_, s)| s),
-                            })
-                            .or_else(|| l_raw.map(|(_, s)| s).or_else(|| r_raw.map(|(_, s)| s)));
+                        // Feed the approach guard every frame so its drift window
+                        // stays continuous — a frozen window could false-flag on
+                        // resumption. Torso length preferred (see below), the
+                        // active side's bone length as fallback.
+                        // Torso length first: the trunk is rigid, so the guard
+                        // sees only camera-distance changes, never the exercise
+                        // itself (a frontal-view limb foreshortens WITH the rep).
+                        let guard_scale = torso_length(&kps).or_else(|| {
+                            active
+                                .and_then(|side| match side {
+                                    Side::Left => l_raw.map(|(_, s)| s),
+                                    Side::Right => r_raw.map(|(_, s)| s),
+                                })
+                                .or_else(|| l_raw.map(|(_, s)| s).or_else(|| r_raw.map(|(_, s)| s)))
+                        });
                         let stable = guard_scale.is_some_and(|s| approach.update(s));
                         if let Some(side) = active {
                             if Some(side) != last_side {
@@ -928,7 +953,7 @@ pub async fn run_detection_loop(
                                     stroke_offset.get_untracked(),
                                 );
                                 log_buf.push(format!(
-                                    "t={:.1} side {} {:.0}→{:.0}° sc{:.3} | ph {} reps {} | thr {}/{} eff {}/{}\n",
+                                    "t={:.1} side {} {:.0}→{:.0}° sc{:.3} | ph {} reps {} | thr {}/{} eff {}/{} cap{:.0} ipc{:.0}\n",
                                     t_log / 1000.0,
                                     side_label(side),
                                     angle,
@@ -943,6 +968,8 @@ pub async fn run_detection_loop(
                                     up_thr.get_untracked() as i32,
                                     eff_d as i32,
                                     eff_u as i32,
+                                    cap_ms_ema,
+                                    ipc_ms_ema,
                                 ));
                             }
                             let rs = reset_seq.get_untracked();
@@ -956,7 +983,10 @@ pub async fn run_detection_loop(
                             // sustained drift — it must stay unstable until the
                             // scale stabilizes, otherwise the feed resumes
                             // mid-walk.
-                            if !approach.update(scale) {
+                            // Torso length first (rigid trunk = distance-only
+                            // scale); the limb's own scale foreshortens with a
+                            // frontal-view rep and would read as camera drift.
+                            if !approach.update(torso_length(&kps).unwrap_or(scale)) {
                                 if approach.resetting() {
                                     detector.reset();
                                     angle_ema.reset();
@@ -1018,6 +1048,7 @@ pub async fn run_detection_loop(
                 }
             }
         }
+        ipc_ms_ema = timing_ema(ipc_ms_ema, js_now() - t_ipc0);
 
         // Set auto-save: 5 seconds without new reps →
         // a draft set in the DB and a new set starts (the count resets).

@@ -11,3 +11,10 @@ ndarray = "0.17"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 serde = { workspace = true }
 thiserror = { workspace = true }
+
+[target.'cfg(target_os = "android")'.dependencies]
+# Android: enable the NNAPI execution provider. The pyke.io prebuilt for
+# aarch64-linux-android already contains NnapiExecutionProvider (the feature
+# only exposes the Rust-side registration); NNAPI lets the system driver route
+# inference to the NPU (Hexagon HTP on Snapdragon) or GPU instead of the CPU.
+ort = { version = "2.0.0-rc.15", features = ["nnapi"] }

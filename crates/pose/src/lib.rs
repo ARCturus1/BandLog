@@ -4,6 +4,8 @@
 //! normalized to the frame ([0..1]) plus a confidence score. The model is
 //! embedded with `include_bytes!` and inference runs on the CPU.
 
+use std::sync::{Mutex, OnceLock};
+
 use ort::session::Session;
 use ort::value::TensorRef;
 use serde::Serialize;
@@ -33,13 +35,44 @@ pub enum PoseError {
     Infer(String),
 }
 
-/// Owns the ONNX Runtime environment and the MoveNet session.
+/// Process-wide ONNX Runtime environment.
 ///
-/// Construct one instance for the lifetime of the app and reuse it per frame.
+/// ORT allows exactly ONE `Environment` per process ("only one environment is
+/// allowed per process"), so the trainer's NNAPI toggle — which rebuilds the
+/// detector to swap execution providers — must not init a second one. Kept for
+/// the process lifetime via `OnceLock`; every `PoseDetector` session borrows it.
+fn shared_env() -> Result<&'static ort::environment::Environment, PoseError> {
+    static ENV: OnceLock<ort::environment::Environment> = OnceLock::new();
+    static INIT_LOCK: Mutex<()> = Mutex::new(());
+    if let Some(env) = ENV.get() {
+        return Ok(env);
+    }
+    // Serialise init so two concurrent detector builds cannot each call
+    // `ort::init()` (the second call would fail: one environment per process).
+    let _guard = INIT_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some(env) = ENV.get() {
+        return Ok(env);
+    }
+    let env = ort::init()
+        .build()
+        .map_err(|e| PoseError::Model(e.to_string()))?;
+    // A racing thread may have installed theirs while we waited on the lock;
+    // keep theirs and drop ours.
+    if ENV.set(env).is_err() {
+        return Ok(ENV.get().expect("env installed by racing thread"));
+    }
+    Ok(ENV.get().expect("just installed"))
+}
+
+/// Owns the MoveNet session on the shared ONNX Runtime environment.
+///
+/// Construct one instance for the lifetime of a session and reuse it per frame.
 pub struct PoseDetector {
-    /// Kept alive for the session's lifetime (one environment per process).
-    _env: ort::environment::Environment,
     session: Session,
+    /// Whether this session was built with the NNAPI execution provider;
+    /// the crash guard in the command layer needs it to disarm the marker
+    /// after the first successful frame.
+    uses_nnapi: bool,
     /// Reusable input tensor, refilled on every frame (avoids a ~0.4 MB
     /// allocation per call).
     tensor: ndarray::Array4<i32>,
@@ -47,20 +80,107 @@ pub struct PoseDetector {
 
 impl PoseDetector {
     /// Initialize ONNX Runtime and load the embedded model.
-    pub fn new() -> Result<Self, PoseError> {
-        let env = ort::init()
-            .build()
-            .map_err(|e| PoseError::Model(e.to_string()))?;
-        let session = Session::builder(&env)
-            .map_err(|e| PoseError::Model(e.to_string()))?
-            .commit_from_memory(MODEL_BYTES)
-            .map_err(|e| PoseError::Model(e.to_string()))?;
+    ///
+    /// `nnapi` (Android only) asks for the NNAPI execution provider, which lets
+    /// the system driver route the graph to the NPU (Hexagon HTP on Snapdragon)
+    /// or GPU instead of the CPU. It is opt-in because some device NNAPI drivers
+    /// crash natively during graph compilation — a segfault the `Result` chain
+    /// cannot catch — so the caller decides per session. When enabled and the
+    /// NNAPI session fails to commit, we fall back to a plain CPU session.
+    pub fn new(nnapi: bool, threads: usize) -> Result<Self, PoseError> {
+        let env = shared_env()?;
+        // Candidate EP configurations, in preference order: NNAPI first when
+        // requested and available, CPU as the guaranteed fallback.
+        #[cfg(target_os = "android")]
+        let candidates: &[bool] = if nnapi { &[true, false] } else { &[false] };
+        #[cfg(not(target_os = "android"))]
+        let candidates: &[bool] = &[false];
+        // Every failed attempt is recorded with its EP label so the error that
+        // reaches the UI (and logcat) says WHICH provider failed and why,
+        // instead of only the last one.
+        let mut errors: Vec<String> = Vec::new();
+        let mut session = None;
+        let mut used_nnapi = false;
+        for &use_nnapi in candidates {
+            let label = if use_nnapi { "NNAPI" } else { "CPU" };
+            let mut builder = match Session::builder(env) {
+                Ok(b) => b,
+                Err(e) => {
+                    errors.push(format!("{label} builder: {e}"));
+                    continue;
+                }
+            };
+            if threads > 0 {
+                // big.LITTLE: ORT's default pool may spin-wait on the weak
+                // cores; a small pool is often faster and steadier for light
+                // models. 0 keeps the ORT default (all cores).
+                builder = match builder.with_intra_threads(threads) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        errors.push(format!("{label} threads: {e}"));
+                        continue;
+                    }
+                };
+            }
+            // The NNAPI EP type only exists with the android-only `nnapi` feature;
+            // off Android the candidates are CPU-only, so keep this cfg-gated to
+            // keep host builds (and analyzers) compiling.
+            #[cfg(target_os = "android")]
+            if use_nnapi {
+                // FP16 relaxation roughly halves memory bandwidth on GPU/NPU
+                // with negligible pose-accuracy impact.
+                builder = match builder
+                    .with_execution_providers([ort::ep::NNAPI::default().with_fp16(true).build()])
+                {
+                    Ok(b) => b,
+                    Err(e) => {
+                        errors.push(format!("{label} EP register: {e}"));
+                        continue;
+                    }
+                };
+            }
+            #[cfg(not(target_os = "android"))]
+            if use_nnapi {
+                // Unreachable: candidates are CPU-only off Android.
+                errors.push(format!("{label}: NNAPI EP unavailable on this target"));
+                continue;
+            }
+            match builder.commit_from_memory(MODEL_BYTES) {
+                Ok(s) => {
+                    if !use_nnapi && !errors.is_empty() {
+                        // Fell back: say so in logcat so a silent NNAPI failure
+                        // is still visible when debugging on device.
+                        eprintln!("pose: CPU fallback after: {}", errors.join("; "));
+                    }
+                    session = Some(s);
+                    used_nnapi = use_nnapi;
+                    break;
+                }
+                Err(e) => errors.push(format!("{label}: {e}")),
+            }
+        }
+        let session = match session {
+            Some(s) => s,
+            None => {
+                let detail = if errors.is_empty() {
+                    "no execution provider candidate".to_string()
+                } else {
+                    errors.join("; ")
+                };
+                return Err(PoseError::Model(detail));
+            }
+        };
         let tensor = ndarray::Array4::from_elem((1, INPUT_SIZE, INPUT_SIZE, 3), 0);
         Ok(Self {
-            _env: env,
             session,
+            uses_nnapi: used_nnapi,
             tensor,
         })
+    }
+
+    /// Whether the session runs on the NNAPI execution provider (NPU/GPU).
+    pub fn uses_nnapi(&self) -> bool {
+        self.uses_nnapi
     }
 
     /// Detect the 17 MoveNet keypoints in a JPEG frame.

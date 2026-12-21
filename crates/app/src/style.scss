@@ -717,11 +717,14 @@ optgroup {
   color: rgba(255, 255, 255, 0.92);
 }
 
-/* Front/rear camera toggle button (bottom-left, over the video). */
-.cam-flip {
+/* Front/rear camera toggle (bottom-left) and the NNAPI (NPU/GPU) toggle
+   (bottom-right), both over the video. They share the plaque look but sit in
+   opposite corners so neither hides the other. */
+.cam-flip,
+.cam-npu,
+.cam-threads {
   @include over-camera(rgba(0, 0, 0, 0.45));
   position: absolute;
-  left: var(--space-3);
   bottom: var(--space-3);
   z-index: 2;
   padding: 6px var(--space-3);
@@ -732,7 +735,22 @@ optgroup {
   cursor: pointer;
 }
 
-.cam-flip:active {
+.cam-flip {
+  left: var(--space-3);
+}
+
+.cam-npu {
+  right: var(--space-3);
+}
+
+/* Thread-pool toggle stacked above the NNAPI plaque (bottom-right). */
+.cam-threads {
+  right: var(--space-3);
+  bottom: calc(var(--space-3) + 34px);
+}
+
+.cam-flip:active,
+.cam-npu:active {
   background: rgba(0, 0, 0, 0.65);
 }
 

@@ -199,9 +199,73 @@ pub async fn pose_frame(app: tauri::AppHandle, image: String) -> R<Vec<bandlog_p
             .decode(image.trim().as_bytes())
             .map_err(|e| format!("base64 decode: {e}"))?;
         let state = app.state::<AppState>();
+        // NNAPI (NPU/GPU) inference is opt-in: some device NNAPI drivers crash
+        // natively during graph compilation or session commit — a segfault no
+        // in-process fallback can catch — so an unproven device must never
+        // start it automatically.
+        let dir = app.path().app_data_dir().map_err(map_err)?;
+        // Crash marker: armed BEFORE session creation, disarmed after the
+        // first successful frame; survives a crash to force CPU next launch.
+        let attempt = dir.join("nnapi_attempt.flag");
+        // Proof marker: written after the first successful NNAPI frame, so a
+        // proven device may start NNAPI automatically on later launches.
+        let proven = dir.join("nnapi_ok.flag");
+        let (nnapi_enabled, consent, threads) = {
+            let db = lock(&state).map_err(map_err)?;
+            let read = |key: &str| {
+                repo::settings::get_setting(db.conn(), key)
+                    .map_err(map_err)
+                    .map(|v| v.is_some_and(|s| s == "1" || s.eq_ignore_ascii_case("true")))
+            };
+            // 0 = ORT default pool (all cores); 2/4 = small pool for big.LITTLE.
+            let threads = repo::settings::get_setting(db.conn(), "pose_threads")
+                .map_err(map_err)?
+                .and_then(|v| v.trim().parse::<usize>().ok())
+                .unwrap_or(0);
+            (read("nnapi_enabled")?, read("nnapi_consent")?, threads)
+        };
+        let mut nnapi = false;
+        if attempt.exists() {
+            // The previous NNAPI attempt killed the process: force CPU and
+            // reset both settings so the UI matches what runs.
+            if nnapi_enabled || consent {
+                eprintln!(
+                    "pose: NNAPI attempt crashed last session; forcing CPU (toggle off/on to retry)"
+                );
+            }
+            if let Ok(db) = lock(&state) {
+                let _ = repo::settings::set_setting(db.conn(), "nnapi_enabled", "0");
+                let _ = repo::settings::set_setting(db.conn(), "nnapi_consent", "0");
+            }
+        } else {
+            // Start NNAPI only with an explicit consent (toggle flipped in this
+            // install) or on a device where NNAPI already proved itself; a
+            // persisted toggle from an older build must not crash-loop.
+            nnapi = nnapi_enabled && (consent || proven.exists());
+            if nnapi {
+                // Arm the crash guard BEFORE the detector is built: the crash
+                // can happen during session commit, not just on first frame.
+                if let Err(e) = std::fs::write(&attempt, b"1") {
+                    eprintln!("pose: cannot arm NNAPI crash guard: {e}");
+                }
+            } else if nnapi_enabled && !proven.exists() {
+                // Unproven persisted toggle: demote to off so the UI is honest.
+                if let Ok(db) = lock(&state) {
+                    let _ = repo::settings::set_setting(db.conn(), "nnapi_enabled", "0");
+                }
+            }
+        }
         let mut guard = state.pose.lock().map_err(map_err)?;
-        let detector = guard.detector()?;
-        detector.detect(&bytes).map_err(map_err)
+        let detector = guard.detector(nnapi, threads)?;
+        let out = detector.detect(&bytes).map_err(map_err)?;
+        if nnapi {
+            // Attempt survived: disarm the crash guard and record the proof.
+            let _ = std::fs::remove_file(&attempt);
+            if !proven.exists() {
+                let _ = std::fs::write(&proven, b"1");
+            }
+        }
+        Ok(out)
     })
     .await
     .map_err(map_err)?
@@ -281,6 +345,43 @@ pub async fn get_setting(state: State<'_, AppState>, key: String) -> R<Option<St
 }
 
 /// Write (upsert) an application setting.
+/// Whether NNAPI (NPU/GPU) inference will actually run on the next frame:
+/// enabled + (explicit consent or proven device) and no live crash guard.
+/// The trainer toggle reads this so the button never claims NPU while the
+/// detector is really on CPU.
+#[tauri::command]
+pub async fn nnapi_state(app: tauri::AppHandle, state: State<'_, AppState>) -> R<bool> {
+    use tauri::Manager;
+    let dir = app.path().app_data_dir().map_err(map_err)?;
+    if dir.join("nnapi_attempt.flag").exists() {
+        return Ok(false); // crash guard active: CPU is forced
+    }
+    let proven = dir.join("nnapi_ok.flag").exists();
+    let db = lock(&state).map_err(map_err)?;
+    let read = |key: &str| {
+        repo::settings::get_setting(db.conn(), key)
+            .map_err(map_err)
+            .map(|v| v.is_some_and(|s| s == "1" || s.eq_ignore_ascii_case("true")))
+    };
+    let enabled = read("nnapi_enabled")?;
+    let consent = read("nnapi_consent")?;
+    Ok(enabled && (consent || proven))
+}
+
+/// Clear the NNAPI crash-guard marker so the next session retries the NPU/GPU
+/// path (called when the user re-enables the toggle).
+#[tauri::command]
+pub async fn clear_nnapi_crash_guard(app: tauri::AppHandle, state: State<'_, AppState>) -> R<()> {
+    use tauri::Manager;
+    let dir = app.path().app_data_dir().map_err(map_err)?;
+    let _ = std::fs::remove_file(dir.join("nnapi_attempt.flag"));
+    // Flipping the toggle on is an explicit consent to retry NNAPI on this
+    // install, even without the proof marker.
+    let db = lock(&state).map_err(map_err)?;
+    repo::settings::set_setting(db.conn(), "nnapi_consent", "1").map_err(map_err)?;
+    Ok(())
+}
+
 #[tauri::command]
 pub async fn set_setting(state: State<'_, AppState>, args: SettingArgs) -> R<()> {
     let db = lock(&state).map_err(map_err)?;
