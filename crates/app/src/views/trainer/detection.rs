@@ -22,8 +22,8 @@ use super::camera::{
     open_camera, wait_video_ready,
 };
 use super::catalog::{
-    MIN_MOTION, exercise_def, gate_measurement, joint_angle_locked, joint_angles_both,
-    side_out_of_frame, too_close, torso_length, torso_openness,
+    MIN_MOTION, body_scale, exercise_def, gate_measurement, joint_angle_locked, joint_angles_both,
+    side_out_of_frame, too_close, torso_openness,
 };
 use super::enums::Status;
 use crate::ipc;
@@ -393,6 +393,12 @@ pub async fn run_detection_loop(
         {
             Ok(kps) => {
                 err_count = 0;
+                // Invariant body scale for the approach guard (see `body_scale`);
+                // also surfaced as `gs` in the state line to verify stability.
+                let guard_scale_now = body_scale(&kps);
+                let gs_dbg = guard_scale_now
+                    .map(|v| format!("{:.2}", v))
+                    .unwrap_or_else(|| "—".to_string());
                 if kps.is_empty() {
                     detector.reset();
                     angle_ema.reset();
@@ -767,7 +773,7 @@ pub async fn run_detection_loop(
                                 .map(|o| format!("{:.2}", o))
                                 .unwrap_or_else(|| "—".to_string());
                             log_buf.push(format!(
-                                "t={:.1} L {} m{:.2} | P {} m{:.2} | act {} lock {} | ph {} reps {} | thr {}/{} eff {}/{} torso {} cap{:.0} ipc{:.0}\n",
+                                "t={:.1} L {} m{:.2} | P {} m{:.2} | act {} lock {} | ph {} reps {} | thr {}/{} eff {}/{} torso {} gs{} cap{:.0} ipc{:.0}\n",
                                 t_log / 1000.0,
                                 arm_dbg(&l_raw, l_sm),
                                 side_motion_l,
@@ -785,6 +791,7 @@ pub async fn run_detection_loop(
                                 eff_d as i32,
                                 eff_u as i32,
                                 openness,
+                                gs_dbg,
                                 cap_ms_ema,
                                 ipc_ms_ema,
                             ));
@@ -820,10 +827,10 @@ pub async fn run_detection_loop(
                         // stays continuous — a frozen window could false-flag on
                         // resumption. Torso length preferred (see below), the
                         // active side's bone length as fallback.
-                        // Torso length first: the trunk is rigid, so the guard
+                        // Invariant body scale first (see `body_scale`): the guard
                         // sees only camera-distance changes, never the exercise
                         // itself (a frontal-view limb foreshortens WITH the rep).
-                        let guard_scale = torso_length(&kps).or_else(|| {
+                        let guard_scale = guard_scale_now.or_else(|| {
                             active
                                 .and_then(|side| match side {
                                     Side::Left => l_raw.map(|(_, s)| s),
@@ -953,7 +960,7 @@ pub async fn run_detection_loop(
                                     stroke_offset.get_untracked(),
                                 );
                                 log_buf.push(format!(
-                                    "t={:.1} side {} {:.0}→{:.0}° sc{:.3} | ph {} reps {} | thr {}/{} eff {}/{} cap{:.0} ipc{:.0}\n",
+                                    "t={:.1} side {} {:.0}→{:.0}° sc{:.3} | ph {} reps {} | thr {}/{} eff {}/{} gs{} cap{:.0} ipc{:.0}\n",
                                     t_log / 1000.0,
                                     side_label(side),
                                     angle,
@@ -968,6 +975,7 @@ pub async fn run_detection_loop(
                                     up_thr.get_untracked() as i32,
                                     eff_d as i32,
                                     eff_u as i32,
+                                    gs_dbg,
                                     cap_ms_ema,
                                     ipc_ms_ema,
                                 ));
@@ -983,10 +991,10 @@ pub async fn run_detection_loop(
                             // sustained drift — it must stay unstable until the
                             // scale stabilizes, otherwise the feed resumes
                             // mid-walk.
-                            // Torso length first (rigid trunk = distance-only
-                            // scale); the limb's own scale foreshortens with a
-                            // frontal-view rep and would read as camera drift.
-                            if !approach.update(torso_length(&kps).unwrap_or(scale)) {
+                            // Invariant body scale first (see `body_scale`); the
+                            // limb's own scale foreshortens with a frontal-view
+                            // rep and would read as camera drift.
+                            if !approach.update(guard_scale_now.unwrap_or(scale)) {
                                 if approach.resetting() {
                                     detector.reset();
                                     angle_ema.reset();

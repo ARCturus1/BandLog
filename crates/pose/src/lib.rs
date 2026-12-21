@@ -1,20 +1,24 @@
-//! Native pose inference for BandLog: MoveNet SinglePose Lightning via ONNX Runtime.
+//! Native pose inference for BandLog: MoveNet SinglePose via ONNX Runtime.
 //!
 //! A JPEG camera frame goes in; 17 body keypoints come out as coordinates
-//! normalized to the frame ([0..1]) plus a confidence score. The model is
-//! embedded with `include_bytes!` and inference runs on the CPU.
+//! normalized to the frame ([0..1]) plus a confidence score. Two models are
+//! embedded (Lightning 192×192 INT32, Thunder 256×256 INT8); the input
+//! tensor dtype and size are read from the model at init, so both share one
+//! pipeline. Inference runs on the CPU by default.
 
 use std::sync::{Mutex, OnceLock};
 
 use ort::session::Session;
-use ort::value::TensorRef;
+use ort::value::{TensorElementType, TensorRef, ValueType};
 use serde::Serialize;
 
-/// Embedded MoveNet SinglePose Lightning model.
-/// Input `input`: [1, 192, 192, 3] INT32 (NHWC, values 0..255).
+/// Embedded MoveNet SinglePose Lightning model (192×192, INT32 input 0..255).
 const MODEL_BYTES: &[u8] = include_bytes!("../models/movenet.onnx");
-/// Square input resolution expected by the model.
-const INPUT_SIZE: usize = 192;
+/// Embedded MoveNet SinglePose Thunder model (256×256, INT8 quantized).
+/// Higher resolution steadies the keypoints from frontal views (the skeleton
+/// no longer jitters during frontal squats); the old model stays embedded as
+/// the fallback / A-B option.
+const MODEL_THUNDER_BYTES: &[u8] = include_bytes!("../models/movenet_thunder_int8.onnx");
 
 /// One detected keypoint. `x`/`y` are normalized to the source frame ([0..1]).
 #[derive(Serialize, Clone, Copy, Debug)]
@@ -33,6 +37,14 @@ pub enum PoseError {
     Model(String),
     #[error("inference: {0}")]
     Infer(String),
+}
+
+/// Reusable input tensor, one variant per dtype the embedded models declare.
+/// Refilled on every frame (avoids a per-call allocation).
+enum InputBuf {
+    U8(ndarray::Array4<u8>),
+    I32(ndarray::Array4<i32>),
+    F32(ndarray::Array4<f32>),
 }
 
 /// Process-wide ONNX Runtime environment.
@@ -73,9 +85,10 @@ pub struct PoseDetector {
     /// the crash guard in the command layer needs it to disarm the marker
     /// after the first successful frame.
     uses_nnapi: bool,
-    /// Reusable input tensor, refilled on every frame (avoids a ~0.4 MB
-    /// allocation per call).
-    tensor: ndarray::Array4<i32>,
+    /// Square input resolution of the loaded model (192 or 256).
+    input_size: usize,
+    /// Reusable input tensor, refilled on every frame.
+    buf: InputBuf,
 }
 
 impl PoseDetector {
@@ -87,8 +100,18 @@ impl PoseDetector {
     /// crash natively during graph compilation — a segfault the `Result` chain
     /// cannot catch — so the caller decides per session. When enabled and the
     /// NNAPI session fails to commit, we fall back to a plain CPU session.
-    pub fn new(nnapi: bool, threads: usize) -> Result<Self, PoseError> {
+    ///
+    /// `thunder` selects the 256×256 INT8 model instead of the 192×192 one.
+    pub fn new(nnapi: bool, threads: usize, thunder: bool) -> Result<Self, PoseError> {
+        // Off Android there is no NNAPI candidate; silence the unused param.
+        #[cfg(not(target_os = "android"))]
+        let _ = nnapi;
         let env = shared_env()?;
+        let model = if thunder {
+            MODEL_THUNDER_BYTES
+        } else {
+            MODEL_BYTES
+        };
         // Candidate EP configurations, in preference order: NNAPI first when
         // requested and available, CPU as the guaranteed fallback.
         #[cfg(target_os = "android")]
@@ -145,7 +168,7 @@ impl PoseDetector {
                 errors.push(format!("{label}: NNAPI EP unavailable on this target"));
                 continue;
             }
-            match builder.commit_from_memory(MODEL_BYTES) {
+            match builder.commit_from_memory(model) {
                 Ok(s) => {
                     if !use_nnapi && !errors.is_empty() {
                         // Fell back: say so in logcat so a silent NNAPI failure
@@ -170,11 +193,43 @@ impl PoseDetector {
                 return Err(PoseError::Model(detail));
             }
         };
-        let tensor = ndarray::Array4::from_elem((1, INPUT_SIZE, INPUT_SIZE, 3), 0);
+        // The input dtype and square size belong to the model: read them from
+        // the session so the Lightning (INT32 192) and Thunder (INT8 256)
+        // models share one pipeline without hardcoded assumptions.
+        let (ty, size) = session
+            .inputs()
+            .first()
+            .and_then(|o| match o.dtype() {
+                ValueType::Tensor { ty, shape, .. } => Some((*ty, shape[1] as usize)),
+                _ => None,
+            })
+            .ok_or_else(|| PoseError::Model("model exposes no tensor input".to_string()))?;
+        if size < 8 {
+            return Err(PoseError::Model(format!(
+                "model input size {size} is not a square image dimension"
+            )));
+        }
+        let buf = match ty {
+            TensorElementType::Uint8 => {
+                InputBuf::U8(ndarray::Array4::from_elem((1, size, size, 3), 127u8))
+            }
+            TensorElementType::Int32 => {
+                InputBuf::I32(ndarray::Array4::from_elem((1, size, size, 3), 0))
+            }
+            TensorElementType::Float32 => {
+                InputBuf::F32(ndarray::Array4::from_elem((1, size, size, 3), 127.0f32))
+            }
+            other => {
+                return Err(PoseError::Model(format!(
+                    "unsupported model input dtype: {other:?}"
+                )));
+            }
+        };
         Ok(Self {
             session,
             uses_nnapi: used_nnapi,
-            tensor,
+            input_size: size,
+            buf,
         })
     }
 
@@ -197,29 +252,64 @@ impl PoseDetector {
         // the decoder already filled. `to_rgb8()` would allocate a second
         // full-frame copy on every camera frame.
         let rgb = img.into_rgb8();
-        let (scale, pad_h, pad_w) = letterbox_into(&rgb, &mut self.tensor);
+        let (scale, pad_h, pad_w) = match &mut self.buf {
+            InputBuf::U8(t) => letterbox_into(&rgb, t),
+            InputBuf::I32(t) => letterbox_into(&rgb, t),
+            InputBuf::F32(t) => letterbox_into(&rgb, t),
+        };
 
         // Borrowed view of the reused tensor — no per-frame allocation or copy.
-        let input = TensorRef::from_array_view(self.tensor.view())
-            .map_err(|e| PoseError::Infer(e.to_string()))?;
-        let outputs = self
-            .session
-            .run(ort::inputs![input])
-            .map_err(|e| PoseError::Infer(e.to_string()))?;
+        // Each dtype branch runs its own session call: `ValueRef` is typed per
+        // tensor element type, so the views cannot unify into one variable.
+        let outputs = match &self.buf {
+            InputBuf::U8(t) => self
+                .session
+                .run(ort::inputs![
+                    TensorRef::from_array_view(t.view())
+                        .map_err(|e| PoseError::Infer(e.to_string()))?
+                ])
+                .map_err(|e| PoseError::Infer(e.to_string()))?,
+            InputBuf::I32(t) => self
+                .session
+                .run(ort::inputs![
+                    TensorRef::from_array_view(t.view())
+                        .map_err(|e| PoseError::Infer(e.to_string()))?
+                ])
+                .map_err(|e| PoseError::Infer(e.to_string()))?,
+            InputBuf::F32(t) => self
+                .session
+                .run(ort::inputs![
+                    TensorRef::from_array_view(t.view())
+                        .map_err(|e| PoseError::Infer(e.to_string()))?
+                ])
+                .map_err(|e| PoseError::Infer(e.to_string()))?,
+        };
         let out = outputs[0]
             .try_extract_array::<f32>()
-            .map_err(|e| PoseError::Infer(e.to_string()))?;
+            .map_err(|e| PoseError::Infer(format!("output extract: {e}")))?;
 
-        Ok(decode(&out, scale, pad_h, pad_w, w as f32, h as f32))
+        Ok(decode(
+            &out,
+            self.input_size,
+            scale,
+            pad_h,
+            pad_w,
+            w as f32,
+            h as f32,
+        ))
     }
 }
 
-/// Letterbox an RGB image into the reusable square `size x size` INT32 NHWC
-/// tensor (values 0..255), padding the shorter edge with neutral gray (127).
+/// Letterbox an RGB image into the reusable square `size x size` NHWC tensor
+/// (pixel values 0..255 in the tensor's dtype), padding the shorter edge with
+/// neutral gray (127).
 ///
 /// Returns the parameters needed to map coordinates back: `scale` (resize
 /// factor) and `pad_h`/`pad_w` (top/left padding in the tensor).
-fn letterbox_into(img: &image::RgbImage, tensor: &mut ndarray::Array4<i32>) -> (f32, f32, f32) {
+fn letterbox_into<T: From<u8> + Copy>(
+    img: &image::RgbImage,
+    tensor: &mut ndarray::Array4<T>,
+) -> (f32, f32, f32) {
     let size = tensor.shape()[1];
     let (w, h) = (img.width() as usize, img.height() as usize);
     let scale = (size as f32 / w as f32).min(size as f32 / h as f32);
@@ -236,7 +326,7 @@ fn letterbox_into(img: &image::RgbImage, tensor: &mut ndarray::Array4<i32>) -> (
     );
 
     let buf = tensor.as_slice_mut().expect("input tensor is contiguous");
-    buf.fill(127);
+    buf.fill(T::from(127u8));
     let pad_h = (size - new_h) / 2;
     let pad_w = (size - new_w) / 2;
 
@@ -248,9 +338,9 @@ fn letterbox_into(img: &image::RgbImage, tensor: &mut ndarray::Array4<i32>) -> (
     let mut dst = (pad_h * size + pad_w) * 3;
     let mut col = 0usize;
     for px in small.pixels() {
-        buf[dst] = px[0] as i32;
-        buf[dst + 1] = px[1] as i32;
-        buf[dst + 2] = px[2] as i32;
+        buf[dst] = T::from(px[0]);
+        buf[dst + 1] = T::from(px[1]);
+        buf[dst + 2] = T::from(px[2]);
         col += 1;
         if col == new_w {
             col = 0;
@@ -270,6 +360,7 @@ fn letterbox_into(img: &image::RgbImage, tensor: &mut ndarray::Array4<i32>) -> (
 /// tuple vector that then gets rebuilt as `KeyPoint`s.
 fn decode(
     out: &ndarray::ArrayViewD<'_, f32>,
+    input_size: usize,
     scale: f32,
     pad_h: f32,
     pad_w: f32,
@@ -283,8 +374,8 @@ fn decode(
         let ny = out[[0, 0, k, 0]];
         let nx = out[[0, 0, k, 1]];
         let score = out[[0, 0, k, 2]];
-        let x = (nx * INPUT_SIZE as f32 - pad_w) * inv;
-        let y = (ny * INPUT_SIZE as f32 - pad_h) * inv;
+        let x = (nx * input_size as f32 - pad_w) * inv;
+        let y = (ny * input_size as f32 - pad_h) * inv;
         points.push(KeyPoint {
             x: x / frame_w,
             y: y / frame_h,

@@ -722,7 +722,8 @@ optgroup {
    opposite corners so neither hides the other. */
 .cam-flip,
 .cam-npu,
-.cam-threads {
+.cam-threads,
+.cam-model {
   @include over-camera(rgba(0, 0, 0, 0.45));
   position: absolute;
   bottom: var(--space-3);
@@ -743,10 +744,15 @@ optgroup {
   right: var(--space-3);
 }
 
-/* Thread-pool toggle stacked above the NNAPI plaque (bottom-right). */
+/* Thread-pool and model toggles stacked above the NNAPI plaque (bottom-right). */
 .cam-threads {
   right: var(--space-3);
   bottom: calc(var(--space-3) + 34px);
+}
+
+.cam-model {
+  right: var(--space-3);
+  bottom: calc(var(--space-3) + 68px);
 }
 
 .cam-flip:active,

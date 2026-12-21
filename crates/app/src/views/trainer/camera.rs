@@ -48,12 +48,11 @@ const CONNECTIONS: &[(usize, usize)] = &[
 
 /// Minimum point confidence to draw it / use it in the count.
 pub const MIN_SCORE: f32 = 0.3;
-/// Maximum width of the captured frame. MoveNet eats 192×192, so a wider
-/// frame gives the model nothing extra and is expensive: base64 (+33% of
-/// bytes), the JSON string over IPC and the JPEG decode all scale with frame
-/// area. 192 matches the model input exactly: the letterbox downscale is a
-/// no-op and the decode is ~2× cheaper than at 256.
-const CAPTURE_W: u32 = 192;
+/// Maximum width of the captured frame. The Thunder model eats 256×256 natively
+/// (Lightning letterboxes 256→192 as before), so 256 feeds both models at their
+/// native resolution; the extra decode cost (~2 ms) is acceptable and frontal
+/// views keep the keypoint detail they had with 256.
+const CAPTURE_W: u32 = 256;
 /// JPEG quality for the frame sent to inference. The browser default is ~0.92,
 /// for a 192×192 input that is wasted transport bytes with no benefit for the angles.
 const JPEG_QUALITY: f64 = 0.7;

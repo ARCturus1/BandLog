@@ -210,7 +210,7 @@ pub async fn pose_frame(app: tauri::AppHandle, image: String) -> R<Vec<bandlog_p
         // Proof marker: written after the first successful NNAPI frame, so a
         // proven device may start NNAPI automatically on later launches.
         let proven = dir.join("nnapi_ok.flag");
-        let (nnapi_enabled, consent, threads) = {
+        let (nnapi_enabled, consent, threads, thunder) = {
             let db = lock(&state).map_err(map_err)?;
             let read = |key: &str| {
                 repo::settings::get_setting(db.conn(), key)
@@ -222,7 +222,16 @@ pub async fn pose_frame(app: tauri::AppHandle, image: String) -> R<Vec<bandlog_p
                 .map_err(map_err)?
                 .and_then(|v| v.trim().parse::<usize>().ok())
                 .unwrap_or(0);
-            (read("nnapi_enabled")?, read("nnapi_consent")?, threads)
+            // "thunder" = 256×256 INT8 model; anything else = 192×192 Lightning.
+            let thunder = repo::settings::get_setting(db.conn(), "pose_model")
+                .map_err(map_err)?
+                .is_some_and(|v| v == "thunder");
+            (
+                read("nnapi_enabled")?,
+                read("nnapi_consent")?,
+                threads,
+                thunder,
+            )
         };
         let mut nnapi = false;
         if attempt.exists() {
@@ -256,7 +265,7 @@ pub async fn pose_frame(app: tauri::AppHandle, image: String) -> R<Vec<bandlog_p
             }
         }
         let mut guard = state.pose.lock().map_err(map_err)?;
-        let detector = guard.detector(nnapi, threads)?;
+        let detector = guard.detector(nnapi, threads, thunder)?;
         let out = detector.detect(&bytes).map_err(map_err)?;
         if nnapi {
             // Attempt survived: disarm the crash guard and record the proof.

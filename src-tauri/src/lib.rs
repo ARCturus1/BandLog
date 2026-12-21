@@ -24,17 +24,17 @@ pub enum PoseSlot {
     /// Failure plus the (nnapi, threads) config it was attempted with: a later
     /// change must retry, so the config is remembered instead of caching a
     /// permanent failure.
-    Failed(String, (bool, usize)),
-    /// Detector plus the (nnapi, threads) config it was built with; a mismatch
-    /// with the current setting triggers a rebuild so the changes take effect
-    /// without an app restart.
-    Ready(bandlog_pose::PoseDetector, (bool, usize)),
+    Failed(String, (bool, usize, bool)),
+    /// Detector plus the (nnapi, threads, thunder) config it was built with;
+    /// a mismatch with the current setting triggers a rebuild so the changes
+    /// take effect without an app restart.
+    Ready(bandlog_pose::PoseDetector, (bool, usize, bool)),
 }
 
 impl PoseSlot {
-    /// The (nnapi, threads) config the current slot state was built (or failed)
-    /// with.
-    pub fn flag(&self) -> Option<(bool, usize)> {
+    /// The (nnapi, threads, thunder) config the current slot state was built
+    /// (or failed) with.
+    pub fn flag(&self) -> Option<(bool, usize, bool)> {
         match self {
             Self::Ready(_, f) | Self::Failed(_, f) => Some(*f),
             Self::Uninit => None,
@@ -48,17 +48,18 @@ impl PoseSlot {
         &mut self,
         nnapi: bool,
         threads: usize,
+        thunder: bool,
     ) -> Result<&mut bandlog_pose::PoseDetector, String> {
         let rebuild = match self {
             Self::Uninit => true,
-            Self::Ready(_, used) | Self::Failed(_, used) => *used != (nnapi, threads),
+            Self::Ready(_, used) | Self::Failed(_, used) => *used != (nnapi, threads, thunder),
         };
         if rebuild {
-            match bandlog_pose::PoseDetector::new(nnapi, threads) {
-                Ok(d) => *self = Self::Ready(d, (nnapi, threads)),
+            match bandlog_pose::PoseDetector::new(nnapi, threads, thunder) {
+                Ok(d) => *self = Self::Ready(d, (nnapi, threads, thunder)),
                 Err(e) => {
                     eprintln!("pose: init failed: {e}");
-                    *self = Self::Failed(e.to_string(), (nnapi, threads));
+                    *self = Self::Failed(e.to_string(), (nnapi, threads, thunder));
                 }
             }
         }

@@ -112,6 +112,9 @@ pub fn TrainerView() -> impl IntoView {
     // Inference thread pool: 0 = ORT default (all cores), 2/4 = small pool;
     // on big.LITTLE phones a small pool is often steadier than all cores.
     let pose_threads = RwSignal::new(0u8);
+    // Model choice: false = 192×192 Lightning (INT32), true = 256×256 Thunder
+    // (INT8). Persisted; the pose slot rebuilds on change.
+    let pose_thunder = RwSignal::new(false);
 
     // "Exercise summary" screen: the editable list of draft sets.
     let reviewing = RwSignal::new(false);
@@ -209,6 +212,14 @@ pub fn TrainerView() -> impl IntoView {
             .await
             {
                 pose_threads.set(v.trim().parse().unwrap_or(0));
+            }
+            if let Ok(Some(v)) = ipc::call::<_, Option<String>>(
+                "get_setting",
+                &serde_json::json!({ "key": "pose_model" }),
+            )
+            .await
+            {
+                pose_thunder.set(v == "thunder");
             }
         });
     });
@@ -467,6 +478,29 @@ pub fn TrainerView() -> impl IntoView {
                     "args": SettingArgs {
                         key: "pose_threads".to_string(),
                         value,
+                    }
+                }),
+            )
+            .await;
+        });
+    });
+
+    // Toggle the pose model (Lightning 192 ↔ Thunder 256 INT8) and persist the
+    // choice; the pose slot rebuilds when it changes, so it applies live.
+    let cycle_model = Callback::new(move |_: ()| {
+        pose_thunder.update(|v| *v = !*v);
+        let value = if pose_thunder.get() {
+            "thunder"
+        } else {
+            "lightning"
+        };
+        spawn_local(async move {
+            let _ = ipc::call::<_, ()>(
+                "set_setting",
+                &serde_json::json!({
+                    "args": SettingArgs {
+                        key: "pose_model".to_string(),
+                        value: value.to_string(),
                     }
                 }),
             )
@@ -771,6 +805,9 @@ pub fn TrainerView() -> impl IntoView {
                             0 => "потоки: авто".to_string(),
                             n => format!("потоки: {n}"),
                         }}
+                    </button>
+                    <button class="cam-model" on:click=move |_| cycle_model.run(())>
+                        {move || if pose_thunder.get() { "модель: 256" } else { "модель: 192" }}
                     </button>
                     <div class="cam-stats">
                         <span class="cs"><b>{move || reps.get()}</b> повт</span>

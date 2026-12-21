@@ -397,28 +397,35 @@ pub fn torso_openness(kps: &[KeyPoint]) -> Option<f32> {
     Some(shoulder_w / torso_len)
 }
 
-/// Torso length (shoulder midpoint → hip midpoint) in normalized frame units.
+/// Movement-invariant body scale for the approach guard: the LARGER of the
+/// torso length and the shoulder-line width, in normalized frame units.
 ///
-/// The movement-invariant body-scale proxy for the approach guard: the trunk
-/// is rigid, so squats / presses / curls do NOT change it in any camera view,
-/// while walking toward or away from the camera does. The working limb's own
-/// length is unusable here — from a frontal view the thigh / shin foreshortens
-/// WITH the repetition, and the guard reads the exercise itself as "walking
-/// toward the camera" and discards every attempt.
-///
-/// `None` when a shoulder or hip keypoint is missing or below [`MIN_SCORE`].
-pub fn torso_length(kps: &[KeyPoint]) -> Option<f32> {
+/// Neither segment alone is invariant in every view: a frontal squat leans the
+/// trunk TOWARD the camera (torso foreshortens) while the shoulder line stays
+/// in the image plane; a side squat leans IN the image plane (torso length
+/// survives in-plane rotation) while the shoulder line collapses out of plane.
+/// Taking the larger keeps one in-plane segment alive in both views, and both
+/// grow when the person walks toward the camera — exactly the signal the guard
+/// must see.
+pub fn body_scale(kps: &[KeyPoint]) -> Option<f32> {
     let kp = |i: usize| kps.get(i).filter(|k| k.score >= MIN_SCORE);
-    let ls = kp(L_SHOULDER)?;
-    let rs = kp(R_SHOULDER)?;
-    let lh = kp(L_HIP)?;
-    let rh = kp(R_HIP)?;
-    let torso_len = ((ls.x + rs.x) / 2.0 - (lh.x + rh.x) / 2.0)
-        .hypot((ls.y + rs.y) / 2.0 - (lh.y + rh.y) / 2.0);
-    if torso_len < 1e-6 {
-        return None;
+    let ls = kp(L_SHOULDER);
+    let rs = kp(R_SHOULDER);
+    let lh = kp(L_HIP);
+    let rh = kp(R_HIP);
+    let mut best: Option<f32> = None;
+    if let (Some(ls), Some(rs)) = (ls, rs) {
+        best = Some((rs.x - ls.x).hypot(rs.y - ls.y));
     }
-    Some(torso_len)
+    if let (Some(ls), Some(rs), Some(lh), Some(rh)) = (ls, rs, lh, rh) {
+        let torso_len = ((ls.x + rs.x) / 2.0 - (lh.x + rh.x) / 2.0)
+            .hypot((ls.y + rs.y) / 2.0 - (lh.y + rh.y) / 2.0);
+        best = Some(match best {
+            Some(b) => b.max(torso_len),
+            None => torso_len,
+        });
+    }
+    best.filter(|v| *v > 1e-6)
 }
 
 /// Auxiliary-gate measurement for one side: (wrist-anchor distance, body
