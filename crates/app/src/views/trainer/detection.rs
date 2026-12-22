@@ -75,7 +75,9 @@ pub const CALIB_MIN_AMP_FLOOR: f32 = 15.0;
 /// body scale can change during a valid rep and must not discard the rep or the
 /// calibration samples. Elbow exercises retain the guard.
 pub fn approach_guard_enabled(def: &ExerciseDef) -> bool {
-    !matches!(def.joint, Joint::Knee)
+    // OHP one also rotates the torso between arms; its projected body scale
+    // can drift during a valid rep and must not discard the attempt.
+    !matches!(def.joint, Joint::Knee) && def.id != "ex-ohp-one"
 }
 
 /// Minimum robust amplitude for calibration. Knee exercises use the absolute
@@ -1330,6 +1332,12 @@ mod tests {
             assert!(!approach_guard_enabled(def), "{id}");
             assert_eq!(calibration_min_amplitude(def), CALIB_MIN_AMP_FLOOR, "{id}");
         }
+    }
+
+    #[test]
+    fn ohp_one_disables_guard_without_affecting_other_elbows() {
+        assert!(!approach_guard_enabled(exercise_def("ex-ohp-one")));
+        assert!(approach_guard_enabled(exercise_def("ex-press")));
     }
 
     #[test]
