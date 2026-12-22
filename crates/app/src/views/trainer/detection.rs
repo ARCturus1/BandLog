@@ -22,10 +22,10 @@ use super::camera::{
     open_camera, wait_video_ready,
 };
 use super::catalog::{
-    MIN_MOTION, body_scale, exercise_def, gate_measurement, joint_angle_locked, joint_angles_both,
-    side_out_of_frame, too_close, torso_openness,
+    ExerciseDef, MIN_MOTION, body_scale, exercise_def, gate_measurement, joint_angle_locked,
+    joint_angles_both, side_out_of_frame, too_close, torso_openness,
 };
-use super::enums::Status;
+use super::enums::{Joint, Status};
 use crate::ipc;
 
 /// How many repetitions we ask for during guided calibration.
@@ -69,6 +69,27 @@ pub const CALIB_MIN_AMP_RATIO: f32 = 0.7;
 /// Floor for the minimum calibration amplitude, in degrees — exercises with a
 /// narrow default band still require at least this much observed movement.
 pub const CALIB_MIN_AMP_FLOOR: f32 = 15.0;
+
+/// The approach guard needs a scale that is invariant to the exercise itself.
+/// Whole-body knee movements also move/foreshorten the torso, so their projected
+/// body scale can change during a valid rep and must not discard the rep or the
+/// calibration samples. Elbow exercises retain the guard.
+pub fn approach_guard_enabled(def: &ExerciseDef) -> bool {
+    !matches!(def.joint, Joint::Knee)
+}
+
+/// Minimum robust amplitude for calibration. Knee exercises use the absolute
+/// floor: their default band is not a reliable measure of the projected angle
+/// range, and a genuine deep squat may produce a smaller 2D range.
+pub fn calibration_min_amplitude(def: &ExerciseDef) -> f32 {
+    match def.joint {
+        Joint::Knee => CALIB_MIN_AMP_FLOOR,
+        Joint::Elbow => {
+            let expected_width = (def.default_up - def.default_down).abs();
+            CALIB_MIN_AMP_FLOOR.max(expected_width * CALIB_MIN_AMP_RATIO)
+        }
+    }
+}
 
 /// Consecutive frames without a usable joint angle (person out of frame, joint
 /// keypoints below MIN_SCORE) before the detector state is dropped.
@@ -240,6 +261,7 @@ pub async fn run_detection_loop(
     status.set(Status::Running);
 
     let def = exercise_def(&exercise_id);
+    let use_approach_guard = approach_guard_enabled(def);
     // 3. Loop: frame capture → IPC pose_frame → skeleton + counter.
     let mut detector = RepDetector::new(RepConfig {
         down_threshold: down_thr.get_untracked(),
@@ -528,9 +550,12 @@ pub async fn run_detection_loop(
                             last_rep_count = 0;
                             last_rep_time = js_now();
                             reps.set(0);
-                            approach.reset();
                             reset_calibration_session!();
                         }
+                        angle_ema.reset();
+                        left_ema.reset();
+                        right_ema.reset();
+                        approach.reset();
                         was_calibrating = cal;
                     }
 
@@ -606,13 +631,7 @@ pub async fn run_detection_loop(
                                 None => (None, None),
                             }
                         } else {
-                            let previous_side = locked_side;
                             let (reading, side) = joint_angle_locked(def, &kps, locked_side);
-                            if side != previous_side {
-                                reset_calibration_session!();
-                                angle_ema.reset();
-                                approach.reset();
-                            }
                             locked_side = side;
                             if let Some(s) = side {
                                 calib_frames += 1;
@@ -621,7 +640,7 @@ pub async fn run_detection_loop(
                                 }
                             }
                             let scale = reading.map(|(_, s)| s);
-                            (reading.map(|(a, _)| angle_ema.update(a)), scale)
+                            (reading.map(|(a, _)| a), scale)
                         };
                         calib_trunc_frac.set(if calib_frames > 0 {
                             calib_oof as f32 / calib_frames as f32
@@ -638,21 +657,25 @@ pub async fn run_detection_loop(
                         });
                         if let Some(angle) = angle {
                             miss_streak = 0;
-                            // Only collect samples while the person is NOT walking
-                            // toward/away from the camera: perspective drift would
-                            // pollute the calibrated range.
-                            let stable = guard_scale_now
-                                .or(calib_scale)
-                                .is_some_and(|s| approach.update(s));
-                            if !stable {
-                                cycle.reset();
-                                angle_ema.reset();
-                                left_ema.reset();
-                                right_ema.reset();
-                                if !calib_angles.is_empty() {
-                                    reset_calibration_samples!();
-                                }
+                            // For knee exercises the body scale changes with the
+                            // movement itself, so it cannot decide whether this is
+                            // a valid sample. Collect every valid angle; the
+                            // truncation/too-close gates still reject bad sessions.
+                            // Elbow calibration retains the approach guard.
+                            let stable = if use_approach_guard {
+                                calib_scale.is_some_and(|s| approach.update(s))
                             } else {
+                                true
+                            };
+                            if stable {
+                                // Non-paired readings are raw here; smooth only
+                                // after the drift check. Paired readings are
+                                // already smoothed by the side filters.
+                                let angle = if def.pair {
+                                    angle
+                                } else {
+                                    angle_ema.update(angle)
+                                };
                                 calib_min = calib_min.min(angle);
                                 calib_max = calib_max.max(angle);
                                 calib_range.set(Some((calib_min, calib_max)));
@@ -725,10 +748,7 @@ pub async fn run_detection_loop(
                                         // the thresholds are actually built from.
                                         let observed_amp = robust_amplitude(&calib_angles)
                                             .unwrap_or(calib_max - calib_min);
-                                        let expected_width =
-                                            (def.default_up - def.default_down).abs();
-                                        let min_amp = CALIB_MIN_AMP_FLOOR
-                                            .max(expected_width * CALIB_MIN_AMP_RATIO);
+                                        let min_amp = calibration_min_amplitude(def);
                                         let amplitude_ok = observed_amp >= min_amp;
                                         if amplitude_ok && trunc_frac <= 0.25 && close_frac <= 0.25
                                         {
@@ -935,7 +955,11 @@ pub async fn run_detection_loop(
                                 })
                                 .or_else(|| l_raw.map(|(_, s)| s).or_else(|| r_raw.map(|(_, s)| s)))
                         });
-                        let stable = guard_scale.is_some_and(|s| approach.update(s));
+                        let stable = if use_approach_guard {
+                            guard_scale.is_some_and(|s| approach.update(s))
+                        } else {
+                            true
+                        };
                         if let Some(side) = active {
                             if Some(side) != last_side {
                                 log_buf.push(format!(
@@ -1055,7 +1079,10 @@ pub async fn run_detection_loop(
                         let previous_side = locked_side;
                         let (reading, side) = joint_angle_locked(def, &kps, locked_side);
                         if side != previous_side {
-                            detector.reset();
+                            // Keep phase/reps on a non-paired side switch, but
+                            // do not carry confirmation across different legs.
+                            detector.break_confirmation();
+                            detector.invalidate_gate();
                             angle_ema.reset();
                             approach.reset();
                         }
@@ -1108,7 +1135,12 @@ pub async fn run_detection_loop(
                             // Invariant body scale first (see `body_scale`); the
                             // limb's own scale foreshortens with a frontal-view
                             // rep and would read as camera drift.
-                            if !approach.update(guard_scale_now.unwrap_or(scale)) {
+                            let stable = if use_approach_guard {
+                                approach.update(guard_scale_now.unwrap_or(scale))
+                            } else {
+                                true
+                            };
+                            if !stable {
                                 detector.break_confirmation();
                                 detector.invalidate_gate();
                                 if approach.resetting() {
@@ -1285,4 +1317,29 @@ pub async fn run_detection_loop(
     running.set(false);
     calibrating.set(false);
     task_alive.set(false);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn knee_disables_approach_guard_and_uses_absolute_amplitude_floor() {
+        for id in ["ex-squat", "ex-lunge", "ex-band-squat", "ex-rdl"] {
+            let def = exercise_def(id);
+            assert!(!approach_guard_enabled(def), "{id}");
+            assert_eq!(calibration_min_amplitude(def), CALIB_MIN_AMP_FLOOR, "{id}");
+        }
+    }
+
+    #[test]
+    fn elbow_retains_approach_guard_and_default_band_ratio() {
+        for id in ["ex-pushup", "ex-curl", "ex-row"] {
+            let def = exercise_def(id);
+            assert!(approach_guard_enabled(def), "{id}");
+            let expected = CALIB_MIN_AMP_FLOOR
+                .max((def.default_up - def.default_down).abs() * CALIB_MIN_AMP_RATIO);
+            assert_eq!(calibration_min_amplitude(def), expected, "{id}");
+        }
+    }
 }

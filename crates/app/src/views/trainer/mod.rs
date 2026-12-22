@@ -28,9 +28,7 @@ use bandlog_core::rep_counter::{
 use camera::{ctx2d, el_by_id, run_countdown, scroll_camera_into_view, sleep_ms, stop_camera};
 use catalog::{EXERCISES, ExerciseDef, exercise_def};
 use components::{CalibIndicator, CamCountdown, RepFlash, ReviewScreen, StartModal};
-use detection::{
-    CALIB_MIN_AMP_FLOOR, CALIB_MIN_AMP_RATIO, CALIB_REPS_NEEDED, LoopSignals, run_detection_loop,
-};
+use detection::{CALIB_REPS_NEEDED, LoopSignals, calibration_min_amplitude, run_detection_loop};
 use enums::Status;
 use review::{SetEdit, load_drafts};
 
@@ -295,12 +293,11 @@ pub fn TrainerView() -> impl IntoView {
         // transient keypoint strays inflate — otherwise a session that never
         // held its full range saves a band stranded in the hover zone.
         let def = exercise_def(&ex);
-        let expected_width = (def.default_up - def.default_down).abs();
-        let min_amp = CALIB_MIN_AMP_FLOOR.max(expected_width * CALIB_MIN_AMP_RATIO);
+        let min_amp = calibration_min_amplitude(def);
         let amp = robust_amplitude(&samples).unwrap_or(max - min);
         if samples.len() < 10 || amp < min_amp {
             info.set(format!(
-                "Амплитуда слишком мала ({:.0}° < {:.0}°) — калибровка не сохранена; выполняйте повторения с полной амплитудой, до верхнего и нижнего конца.",
+                "Амплитуда слишком мала ({:.0}° < {:.0}°) — калибровка не сохранена; выполняйте повторения с достаточной амплитудой.",
                 amp, min_amp
             ));
             calibrating.set(false);
