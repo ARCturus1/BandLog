@@ -15,12 +15,15 @@ pub fn angle_deg(a: (f32, f32), b: (f32, f32), c: (f32, f32)) -> f32 {
     let dot = v1.0 * v2.0 + v1.1 * v2.1;
     let n1 = (v1.0 * v1.0 + v1.1 * v1.1).sqrt();
     let n2 = (v2.0 * v2.0 + v2.1 * v2.1).sqrt();
-    if n1 == 0.0 || n2 == 0.0 {
-        return 0.0;
+    if !n1.is_finite() || !n2.is_finite() || n1 <= 1e-6 || n2 <= 1e-6 {
+        return f32::NAN;
+    }
+    let cos = dot / (n1 * n2);
+    if !cos.is_finite() {
+        return f32::NAN;
     }
     // cos clamped to [-1, 1] against floating point errors
-    let cos = (dot / (n1 * n2)).clamp(-1.0, 1.0);
-    cos.acos().to_degrees()
+    cos.clamp(-1.0, 1.0).acos().to_degrees()
 }
 
 /// Keypoints outside the frame (plus a margin) are unreliable: the model
@@ -153,6 +156,10 @@ impl VectorGate {
 
     /// Arm the gate with the starting distance (joint at the top).
     pub fn arm(&mut self, distance: f32) {
+        if !distance.is_finite() {
+            self.reset();
+            return;
+        }
         self.start = Some(distance);
         self.confirmed = false;
         self.confirm.reset();
@@ -160,6 +167,10 @@ impl VectorGate {
 
     /// Feed one sample; returns whether the travel is confirmed (sticky).
     pub fn update(&mut self, distance: f32, scale: f32) -> bool {
+        if !distance.is_finite() || !scale.is_finite() {
+            self.break_confirmation();
+            return self.confirmed;
+        }
         if let Some(start) = self.start {
             // `scale.max(GATE_MIN_SCALE)`: a degenerate body scale must not
             // shrink the required travel to zero. The scale is in the same
@@ -188,9 +199,23 @@ impl VectorGate {
         self.confirm.reset();
     }
 
+    /// Break the current confirmation streak without forgetting a valid cycle.
+    pub fn break_confirmation(&mut self) {
+        self.confirm.reset();
+    }
+
     pub fn anchor(&self) -> GateAnchor {
         self.anchor
     }
+}
+
+/// Whether a threshold band is finite, physically bounded and ordered.
+pub fn thresholds_are_valid(down: f32, up: f32) -> bool {
+    down.is_finite()
+        && up.is_finite()
+        && (0.0..=180.0).contains(&down)
+        && (0.0..=180.0).contains(&up)
+        && down < up
 }
 
 /// Detector settings.
@@ -252,6 +277,12 @@ pub struct RepDetector {
 
 impl RepDetector {
     pub fn new(cfg: RepConfig) -> Self {
+        let mut cfg = cfg;
+        if !thresholds_are_valid(cfg.down_threshold, cfg.up_threshold) {
+            // Invalid persisted/UI state must never reach the state machine.
+            cfg.down_threshold = 100.0;
+            cfg.up_threshold = 160.0;
+        }
         let confirm = cfg.confirm_frames;
         Self {
             cfg,
@@ -287,19 +318,47 @@ impl RepDetector {
         }
     }
 
+    /// Break confirmation streaks across a missing/invalid frame while keeping
+    /// the current phase and rep count.
+    pub fn break_confirmation(&mut self) {
+        self.below.reset();
+        self.above.reset();
+        if let Some(g) = &mut self.gate {
+            g.break_confirmation();
+        }
+    }
+
+    /// Invalidate the auxiliary gate when its measurement is unavailable.
+    pub fn invalidate_gate(&mut self) {
+        if let Some(g) = &mut self.gate {
+            g.reset();
+        }
+    }
+
     /// Attach the auxiliary vector gate (hard: reps count only when the
     /// hand travel toward the anchor is confirmed).
     pub fn set_gate(&mut self, gate: VectorGate) {
         self.gate = Some(gate);
     }
 
-    /// Feed one gate sample (wrist-anchor distance and body scale). While
-    /// the joint is at the top the gate is armed with the current distance;
-    /// during the counted phase every sample extends the shrink streak.
-    pub fn feed_gate(&mut self, distance: f32, scale: f32) {
+    /// Feed one gate sample with the current joint angle. The start distance
+    /// is latched at the top and is not re-armed during an unconfirmed descent.
+    pub fn feed_gate(&mut self, distance: f32, scale: f32, angle: f32) {
+        if !distance.is_finite() || !scale.is_finite() || !angle.is_finite() {
+            self.invalidate_gate();
+            return;
+        }
+        let at_top = angle >= self.cfg.up_threshold;
+        let descent_confirmed = self.below.streak() > 0;
         if let Some(g) = &mut self.gate {
             match self.phase {
-                Phase::Top => g.arm(distance),
+                Phase::Top => {
+                    if !descent_confirmed
+                        && (at_top || (g.start.is_none() && angle >= self.cfg.down_threshold))
+                    {
+                        g.arm(distance);
+                    }
+                }
                 Phase::Down => {
                     g.update(distance, scale);
                 }
@@ -316,6 +375,10 @@ impl RepDetector {
     /// was completed — on the working phase selected by [`CountAt`]:
     /// the ascent for `CountAt::Up`, the descent for `CountAt::Down`.
     pub fn update(&mut self, angle: f32, now_ms: u64) -> bool {
+        if !angle.is_finite() {
+            self.break_confirmation();
+            return false;
+        }
         match self.phase {
             Phase::Top => {
                 // Confirmed depth only: a single frame below the threshold is
@@ -405,7 +468,7 @@ impl RepDetector {
     /// machine flap and double-count, so it is ignored and the previous
     /// thresholds are kept.
     pub fn set_thresholds(&mut self, down: f32, up: f32) {
-        if down.is_finite() && up.is_finite() && down < up {
+        if thresholds_are_valid(down, up) {
             self.cfg.down_threshold = down;
             self.cfg.up_threshold = up;
         }
@@ -453,11 +516,27 @@ pub fn clamp_calib_margin(margin: f32) -> f32 {
 /// `margin` is the per-exercise calibration margin from `pose_config`
 /// (see `CALIB_DEFAULT_MARGIN`); pass `clamp_calib_margin`'s result.
 /// The margin never shrinks the band below `CALIB_MIN_BAND`.
+fn fallback_threshold_band(lo: f32) -> (f32, f32) {
+    let lo = lo.clamp(0.0, 180.0);
+    if lo + CALIB_MIN_BAND <= 180.0 {
+        (lo, lo + CALIB_MIN_BAND)
+    } else {
+        ((lo - CALIB_MIN_BAND).max(0.0), lo)
+    }
+}
+
 pub fn thresholds_from_range(min: f32, max: f32, margin: f32) -> (f32, f32) {
+    if !min.is_finite() || !max.is_finite() || min > max {
+        return (0.0, 0.0);
+    }
     let margin = clamp_calib_margin(margin);
     let down = min + margin;
     let up = (max - margin).max(down + CALIB_MIN_BAND);
-    (down, up)
+    if thresholds_are_valid(down, up) && up - down >= CALIB_MIN_BAND {
+        (down, up)
+    } else {
+        fallback_threshold_band(min)
+    }
 }
 
 /// Minimal share of the calibration samples that must cross each threshold.
@@ -487,11 +566,15 @@ const CALIB_UP_REACH_FRAC: f32 = 0.30;
 /// `down`, down toward the bulk for `up`) until it is attainable, bounded
 /// by `CALIB_MIN_BAND`.
 pub fn calibrate_thresholds(samples: &[f32], margin: f32) -> (f32, f32) {
-    if samples.is_empty() {
+    let mut s: Vec<f32> = samples
+        .iter()
+        .copied()
+        .filter(|v| v.is_finite() && (0.0..=180.0).contains(v))
+        .collect();
+    if s.is_empty() {
         return (0.0, 0.0);
     }
-    let mut s: Vec<f32> = samples.to_vec();
-    s.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    s.sort_by(|a, b| a.total_cmp(b));
     let n = s.len();
     let lo = s[(n - 1) * 5 / 100];
     let hi = s[(n - 1) * 95 / 100];
@@ -514,6 +597,9 @@ pub fn calibrate_thresholds(samples: &[f32], margin: f32) -> (f32, f32) {
     if up < down + CALIB_MIN_BAND {
         down = (up - CALIB_MIN_BAND).max(lo);
     }
+    if up < down + CALIB_MIN_BAND || !thresholds_are_valid(down, up) {
+        return fallback_threshold_band(lo);
+    }
     (down, up)
 }
 
@@ -532,11 +618,15 @@ pub fn calibrate_thresholds(samples: &[f32], margin: f32) -> (f32, f32) {
 ///
 /// Returns `None` for an empty sample set.
 pub fn robust_amplitude(samples: &[f32]) -> Option<f32> {
-    if samples.is_empty() {
+    let mut s: Vec<f32> = samples
+        .iter()
+        .copied()
+        .filter(|v| v.is_finite() && (0.0..=180.0).contains(v))
+        .collect();
+    if s.is_empty() {
         return None;
     }
-    let mut s: Vec<f32> = samples.to_vec();
-    s.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    s.sort_by(|a, b| a.total_cmp(b));
     let n = s.len();
     let lo = s[(n - 1) * 5 / 100];
     let hi = s[(n - 1) * 95 / 100];
@@ -569,6 +659,9 @@ const STROKE_OFFSET_UP_ROOM: f32 = 0.85;
 /// Returns `(down_eff, up_eff)`; `frac` is clamped to [0, 0.9] so an
 /// out-of-range slider value cannot strand the band.
 pub fn stroke_offset_band(down: f32, up: f32, frac: f32) -> (f32, f32) {
+    if !thresholds_are_valid(down, up) || !frac.is_finite() {
+        return (down, up);
+    }
     let frac = frac.clamp(0.0, 0.9);
     let width = up - down;
     // Raise `down` toward `up`: a shallow bottom still confirms the phase.
@@ -577,7 +670,12 @@ pub fn stroke_offset_band(down: f32, up: f32, frac: f32) -> (f32, f32) {
     // confirms the rep. Capped so the band keeps a positive width.
     let room = (up - down_eff) * STROKE_OFFSET_UP_ROOM;
     let up_shift = (frac * width * STROKE_OFFSET_UP_FRAC).min(room);
-    (down_eff, up - up_shift)
+    let result = (down_eff, up - up_shift);
+    if thresholds_are_valid(result.0, result.1) {
+        result
+    } else {
+        (down, up)
+    }
 }
 
 /// Smallest observed range (degrees) that may produce counted reps.
@@ -656,6 +754,10 @@ impl CycleCounter {
 
     /// Return true when one cycle is complete (a turn from the bottom confirmed).
     pub fn update(&mut self, angle: f32) -> bool {
+        if !angle.is_finite() {
+            self.reset();
+            return false;
+        }
         if !self.init {
             self.init = true;
             self.extremum = angle;
@@ -838,6 +940,10 @@ impl ApproachGuard {
     /// Feed one scale sample. Returns `true` while the scale is stable (the
     /// counter may be fed); `false` while the person is approaching/leaving.
     pub fn update(&mut self, scale: f32) -> bool {
+        if !scale.is_finite() {
+            self.reset();
+            return false;
+        }
         let smoothed = self.ema.update(scale);
         self.window.push_back(smoothed);
         if self.window.len() > APPROACH_WINDOW {
@@ -1103,6 +1209,46 @@ mod tests {
     }
 
     #[test]
+    fn invalid_initial_thresholds_fall_back() {
+        let d = RepDetector::new(RepConfig {
+            down_threshold: 170.0,
+            up_threshold: 60.0,
+            ..cfg()
+        });
+        assert!(thresholds_are_valid(
+            d.cfg.down_threshold,
+            d.cfg.up_threshold
+        ));
+    }
+
+    #[test]
+    fn non_finite_angle_breaks_confirmation_without_counting() {
+        let mut d = RepDetector::new(RepConfig {
+            confirm_frames: DEFAULT_CONFIRM_FRAMES,
+            ..cfg_counting_down()
+        });
+        assert!(!d.update(90.0, 0));
+        assert!(!d.update(90.0, 50));
+        assert!(!d.update(f32::NAN, 100));
+        assert_eq!(d.reps(), 0);
+        assert_eq!(d.phase(), Phase::Top);
+        // A fresh valid streak can still complete exactly one rep.
+        assert!(!d.update(90.0, 150));
+        assert!(!d.update(90.0, 200));
+        assert!(d.update(90.0, 250));
+        assert_eq!(d.reps(), 1);
+    }
+
+    #[test]
+    fn calibration_never_returns_an_inverted_band() {
+        let mut samples = vec![137.72; 10];
+        samples.extend([147.84, 148.09, 189.11, 199.77]);
+        let (down, up) = calibrate_thresholds(&samples, 0.5);
+        assert!(thresholds_are_valid(down, up));
+        assert!(up - down >= CALIB_MIN_BAND);
+    }
+
+    #[test]
     fn keypoint_in_frame_bounds() {
         assert!(keypoint_in_frame(0.0, 0.0));
         assert!(keypoint_in_frame(1.0, 1.0));
@@ -1121,6 +1267,13 @@ mod tests {
         assert!((straight - 180.0).abs() < 1e-4);
         let right = angle_deg((0.0, 1.0), (0.0, 0.0), (1.0, 0.0));
         assert!((right - 90.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn angle_deg_degenerate_is_not_a_valid_zero() {
+        assert!(angle_deg((0.0, 0.0), (0.0, 0.0), (1.0, 0.0)).is_nan());
+        assert!(angle_deg((0.0, 0.0), (1.0, 0.0), (1.0, 0.0)).is_nan());
+        assert!(angle_deg((f32::NAN, 0.0), (1.0, 0.0), (2.0, 0.0)).is_nan());
     }
 
     #[test]
@@ -1533,16 +1686,16 @@ mod tests {
     fn gated_down_curl_without_travel_is_not_counted() {
         let mut d = gated_down();
         // top: hand at 1.0 torso from the hip
-        d.feed_gate(1.0, 1.0);
+        d.feed_gate(1.0, 1.0, 170.0);
         assert!(!d.update(90.0, 0)); // phase goes Down, gate unconfirmed
         // bottom hold: distance never shrinks (a curl keeps the hand at the hip)
         for t in 50..=500 {
-            d.feed_gate(1.0, 1.0);
+            d.feed_gate(1.0, 1.0, 90.0);
             assert!(!d.update(90.0, t));
         }
         assert_eq!(d.reps(), 0);
         // return re-arms, still nothing
-        d.feed_gate(1.0, 1.0);
+        d.feed_gate(1.0, 1.0, 170.0);
         assert!(!d.update(170.0, 600));
         assert_eq!(d.reps(), 0);
     }
@@ -1553,33 +1706,33 @@ mod tests {
     #[test]
     fn gated_down_row_travel_counts_once() {
         let mut d = gated_down();
-        d.feed_gate(1.2, 1.0); // arm at the top
+        d.feed_gate(1.2, 1.0, 170.0); // arm at the top
         assert!(!d.update(90.0, 0)); // phase Down, gate not yet confirmed
         // three consecutive shrink samples confirm the travel; the third
         // one also completes the rep (it is still at the bottom)
-        d.feed_gate(0.8, 1.0);
+        d.feed_gate(0.8, 1.0, 90.0);
         assert!(!d.update(90.0, 50)); // streak 1
-        d.feed_gate(0.8, 1.0);
+        d.feed_gate(0.8, 1.0, 90.0);
         assert!(!d.update(90.0, 100)); // streak 2
-        d.feed_gate(0.8, 1.0);
+        d.feed_gate(0.8, 1.0, 90.0);
         assert!(d.update(90.0, 150), "the confirmed pull counts");
         assert_eq!(d.reps(), 1);
         // extra frames at the bottom must not double-count
         for t in 200..=500 {
-            d.feed_gate(0.6, 1.0);
+            d.feed_gate(0.6, 1.0, 90.0);
             assert!(!d.update(90.0, t));
         }
         assert_eq!(d.reps(), 1);
         // the return re-arms; the next pull counts
-        d.feed_gate(1.2, 1.0);
+        d.feed_gate(1.2, 1.0, 170.0);
         assert!(!d.update(170.0, 600));
-        d.feed_gate(1.2, 1.0);
+        d.feed_gate(1.2, 1.0, 170.0);
         assert!(!d.update(90.0, 700));
-        d.feed_gate(0.7, 1.0);
+        d.feed_gate(0.7, 1.0, 90.0);
         assert!(!d.update(90.0, 750));
-        d.feed_gate(0.7, 1.0);
+        d.feed_gate(0.7, 1.0, 90.0);
         assert!(!d.update(90.0, 800));
-        d.feed_gate(0.7, 1.0);
+        d.feed_gate(0.7, 1.0, 90.0);
         assert!(d.update(90.0, 850));
         assert_eq!(d.reps(), 2);
     }
@@ -1594,14 +1747,14 @@ mod tests {
         let mut d = gated_down();
         // Person fills ~0.6 of the frame: torso (shoulder-hip) ~0.15.
         // Arm extended: wrist 0.45 from the hip.
-        d.feed_gate(0.45, 0.15);
+        d.feed_gate(0.45, 0.15, 170.0);
         assert!(!d.update(90.0, 0)); // phase Down, gate not yet confirmed
         // Pull: the wrist travels to 0.15 from the hip (shrink 0.30 in frame
         // units = 2 torso — far above the 0.30·torso = 0.045 requirement)
         // and holds there; the 3rd consecutive shrink sample confirms.
         let mut counted = 0;
         for (i, dist) in [0.30, 0.20, 0.15, 0.15, 0.15].into_iter().enumerate() {
-            d.feed_gate(dist, 0.15);
+            d.feed_gate(dist, 0.15, 90.0);
             if d.update(90.0, 50 * (i as u64 + 1)) {
                 counted += 1;
             }
@@ -1619,11 +1772,11 @@ mod tests {
             GateAnchor::Shoulder,
             gate_ratio(GateAnchor::Shoulder),
         ));
-        d.feed_gate(0.30, 0.12); // arm extended: wrist 0.30 from the shoulder
+        d.feed_gate(0.30, 0.12, 170.0); // arm extended: wrist 0.30 from the shoulder
         assert!(!d.update(90.0, 0)); // phase Down
         let mut counted = 0;
         for (i, dist) in [0.20, 0.10, 0.05, 0.05, 0.05].into_iter().enumerate() {
-            d.feed_gate(dist, 0.12);
+            d.feed_gate(dist, 0.12, 90.0);
             if d.update(90.0, 50 * (i as u64 + 1)) {
                 counted += 1;
             }
@@ -1649,9 +1802,47 @@ mod tests {
         assert_eq!(u.reps(), 0);
     }
 
+    #[test]
+    fn non_finite_gate_measurement_invalidates_the_start() {
+        let mut d = gated_down();
+        d.feed_gate(1.2, 1.0, 170.0);
+        d.feed_gate(f32::NAN, 1.0, 170.0);
+        assert!(!d.update(90.0, 0));
+        d.feed_gate(0.8, 1.0, 90.0);
+        assert!(!d.update(90.0, 50));
+        assert_eq!(d.reps(), 0);
+    }
+
     /// A full rep with the confirmation filter on: the angle has to stay past
     /// each threshold for `DEFAULT_CONFIRM_FRAMES` frames on both ends.
     /// The 3rd consecutive frame past a threshold is the one that acts.
+    #[test]
+    fn gated_down_preserves_top_start_during_confirmed_descent() {
+        let mut d = RepDetector::new(RepConfig {
+            confirm_frames: DEFAULT_CONFIRM_FRAMES,
+            ..cfg_counting_down()
+        });
+        d.set_gate(VectorGate::new(GateAnchor::Hip, 0.3));
+        d.feed_gate(1.2, 1.0, 170.0);
+        assert!(!d.update(170.0, 0));
+        d.feed_gate(0.8, 1.0, 90.0);
+        assert!(!d.update(90.0, 50));
+        d.feed_gate(0.6, 1.0, 90.0);
+        assert!(!d.update(90.0, 100));
+        d.feed_gate(0.6, 1.0, 90.0);
+        assert!(!d.update(90.0, 150));
+        for t in [200, 250, 300] {
+            d.feed_gate(0.6, 1.0, 90.0);
+            let counted = d.update(90.0, t);
+            if t == 300 {
+                assert!(counted);
+            } else {
+                assert!(!counted);
+            }
+        }
+        assert_eq!(d.reps(), 1);
+    }
+
     #[test]
     fn confirming_config_counts_a_full_rep() {
         let mut d = RepDetector::new(cfg_confirming());
@@ -1841,6 +2032,14 @@ mod tests {
             assert!(g.update(scale), "jitter must not flag an approach (i={i})");
             assert!(!g.resetting());
         }
+    }
+
+    #[test]
+    fn approach_guard_rejects_non_finite_scale() {
+        let mut g = ApproachGuard::new();
+        assert!(!g.update(f32::NAN));
+        assert!(!g.update(f32::INFINITY));
+        assert!(g.update(0.1));
     }
 
     #[test]

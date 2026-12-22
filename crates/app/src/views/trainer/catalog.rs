@@ -310,7 +310,10 @@ fn side_angles(
         // frame) gets extrapolated coordinates — the angle from them is
         // garbage. A raised arm leaving the frame, for example, calibrated
         // the press range ~35° below the real one and stranded the counter.
-        if x.score < MIN_SCORE
+        if !x.score.is_finite()
+            || !y.score.is_finite()
+            || !z.score.is_finite()
+            || x.score < MIN_SCORE
             || y.score < MIN_SCORE
             || z.score < MIN_SCORE
             || !keypoint_in_frame(x.x, x.y)
@@ -319,11 +322,12 @@ fn side_angles(
         {
             return None;
         }
-        Some((
-            x.score + y.score + z.score,
-            angle_deg((x.x, x.y), (y.x, y.y), (z.x, z.y)),
-            (x.x - y.x).hypot(x.y - y.y),
-        ))
+        let angle = angle_deg((x.x, x.y), (y.x, y.y), (z.x, z.y));
+        let scale = (x.x - y.x).hypot(x.y - y.y);
+        if !angle.is_finite() || !scale.is_finite() || scale <= 1e-6 {
+            return None;
+        }
+        Some((x.score + y.score + z.score, angle, scale))
     };
     (side(a, b, c), side(a2, b2, c2))
 }
@@ -383,7 +387,10 @@ pub fn too_close(def: &ExerciseDef, scale: f32) -> bool {
 ///
 /// `None` when a shoulder or hip keypoint is missing or below [`MIN_SCORE`].
 pub fn torso_openness(kps: &[KeyPoint]) -> Option<f32> {
-    let kp = |i: usize| kps.get(i).filter(|k| k.score >= MIN_SCORE);
+    let kp = |i: usize| {
+        kps.get(i)
+            .filter(|k| k.score.is_finite() && k.score >= MIN_SCORE && keypoint_in_frame(k.x, k.y))
+    };
     let ls = kp(L_SHOULDER)?;
     let rs = kp(R_SHOULDER)?;
     let lh = kp(L_HIP)?;
@@ -391,10 +398,15 @@ pub fn torso_openness(kps: &[KeyPoint]) -> Option<f32> {
     let shoulder_w = (rs.x - ls.x).hypot(rs.y - ls.y);
     let torso_len = ((ls.x + rs.x) / 2.0 - (lh.x + rh.x) / 2.0)
         .hypot((ls.y + rs.y) / 2.0 - (lh.y + rh.y) / 2.0);
-    if torso_len < 1e-6 {
+    if !torso_len.is_finite() || torso_len < 1e-6 {
         return None;
     }
-    Some(shoulder_w / torso_len)
+    let openness = shoulder_w / torso_len;
+    if !openness.is_finite() {
+        None
+    } else {
+        Some(openness)
+    }
 }
 
 /// Movement-invariant body scale for the approach guard: the LARGER of the
@@ -408,7 +420,10 @@ pub fn torso_openness(kps: &[KeyPoint]) -> Option<f32> {
 /// grow when the person walks toward the camera — exactly the signal the guard
 /// must see.
 pub fn body_scale(kps: &[KeyPoint]) -> Option<f32> {
-    let kp = |i: usize| kps.get(i).filter(|k| k.score >= MIN_SCORE);
+    let kp = |i: usize| {
+        kps.get(i)
+            .filter(|k| k.score.is_finite() && k.score >= MIN_SCORE && keypoint_in_frame(k.x, k.y))
+    };
     let ls = kp(L_SHOULDER);
     let rs = kp(R_SHOULDER);
     let lh = kp(L_HIP);
@@ -425,7 +440,7 @@ pub fn body_scale(kps: &[KeyPoint]) -> Option<f32> {
             None => torso_len,
         });
     }
-    best.filter(|v| *v > 1e-6)
+    best.filter(|v| v.is_finite() && *v > 1e-6)
 }
 
 /// Auxiliary-gate measurement for one side: (wrist-anchor distance, body
@@ -445,7 +460,7 @@ pub fn gate_measurement(def: &ExerciseDef, kps: &[KeyPoint], side: Side) -> Opti
     };
     let kp = |i: usize| {
         kps.get(i)
-            .filter(|k| k.score >= MIN_SCORE && keypoint_in_frame(k.x, k.y))
+            .filter(|k| k.score.is_finite() && k.score >= MIN_SCORE && keypoint_in_frame(k.x, k.y))
     };
     let wr = kp(wr_i)?;
     let sh = kp(sh_i)?;
@@ -465,6 +480,9 @@ pub fn gate_measurement(def: &ExerciseDef, kps: &[KeyPoint], side: Side) -> Opti
             )
         }
     };
+    if !dist.is_finite() || !scale.is_finite() || dist < 0.0 || scale <= 1e-6 {
+        return None;
+    }
     Some((dist, scale))
 }
 

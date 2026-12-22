@@ -62,6 +62,7 @@ pub fn TrainerView() -> impl IntoView {
     let stroke_offset = RwSignal::new(0.0f32);
     // Calibration.
     let calibrating = RwSignal::new(false);
+    let calib_finishing = RwSignal::new(false);
     let calib_reps = RwSignal::new(0u32);
     let calib_range = RwSignal::new(Option::<(f32, f32)>::None);
     // Raw smoothed angle samples of the calibration session (written by the
@@ -279,12 +280,13 @@ pub fn TrainerView() -> impl IntoView {
     // CALIB_REPS_NEEDED reps, so a manual early finish does not fall back to
     // raw min/max (a single transient keypoint dip would strand the band).
     let finish_calibration = Callback::new(move |_: ()| {
-        if !calibrating.get_untracked() {
+        if !calibrating.get_untracked() || calib_finishing.get_untracked() {
             return;
         }
-        calibrating.set(false);
         let samples = calib_samples.get_untracked();
         let Some((min, max)) = calib_range.get_untracked() else {
+            info.set("Калибровка не сохранена: нет данных для расчёта порогов.".into());
+            calibrating.set(false);
             return;
         };
         let ex = exercise.get_untracked();
@@ -301,6 +303,7 @@ pub fn TrainerView() -> impl IntoView {
                 "Амплитуда слишком мала ({:.0}° < {:.0}°) — калибровка не сохранена; выполняйте повторения с полной амплитудой, до верхнего и нижнего конца.",
                 amp, min_amp
             ));
+            calibrating.set(false);
             return;
         }
         let margin = clamp_calib_margin(calib_margin.get_untracked());
@@ -316,6 +319,7 @@ pub fn TrainerView() -> impl IntoView {
                 "Калибровка не сохранена: рабочая рука выходит за кадр в {:.0}% кадров — амплитуда обрезана. Отойдите на 2–3 метра от камеры, чтобы вся амплитуда движения помещалась в кадр с запасом.",
                 trunc_frac * 100.0
             ));
+            calibrating.set(false);
             return;
         }
         let close_frac = calib_close_frac.get_untracked();
@@ -324,10 +328,10 @@ pub fn TrainerView() -> impl IntoView {
                 "Калибровка не сохранена: вы слишком близко к камере ({:.0}% кадров) — рука заполняет кадр, углы искажены перспективой. Отойдите на 2–3 метра, чтобы тело целиком помещалось в кадр.",
                 close_frac * 100.0
             ));
+            calibrating.set(false);
             return;
         }
-        down_thr.set(down);
-        up_thr.set(up);
+        calib_finishing.set(true);
         spawn_local(async move {
             match ipc::call::<_, PoseConfigView>(
                 "save_pose_config",
@@ -342,8 +346,18 @@ pub fn TrainerView() -> impl IntoView {
             )
             .await
             {
-                Ok(_) => info.set("Калибровка сохранена".into()),
-                Err(e) => error_msg.set(format!("сохранение калибровки: {e}")),
+                Ok(_) => {
+                    down_thr.set(down);
+                    up_thr.set(up);
+                    calib_margin.set(margin);
+                    calibrating.set(false);
+                    calib_finishing.set(false);
+                    info.set("Калибровка сохранена".into());
+                }
+                Err(e) => {
+                    calib_finishing.set(false);
+                    error_msg.set(format!("сохранение калибровки: {e}"));
+                }
             }
         });
     });
@@ -489,6 +503,9 @@ pub fn TrainerView() -> impl IntoView {
     // choice; the pose slot rebuilds when it changes, so it applies live.
     let cycle_model = Callback::new(move |_: ()| {
         pose_thunder.update(|v| *v = !*v);
+        // The new model has a different keypoint geometry: invalidate the
+        // detector, EMA and calibration samples on the next detection frame.
+        reset_seq.update(|s| *s += 1);
         let value = if pose_thunder.get() {
             "thunder"
         } else {
@@ -650,6 +667,7 @@ pub fn TrainerView() -> impl IntoView {
             live_angle,
             fps,
             calibrating,
+            calib_finishing,
             calib_reps,
             calib_range,
             calib_samples,

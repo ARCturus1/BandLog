@@ -53,7 +53,14 @@ impl Ema {
     }
 
     /// Feed a sample and get the smoothed value back.
+    ///
+    /// A non-finite sample invalidates the history instead of poisoning it:
+    /// every later frame would otherwise inherit NaN through the EMA.
     pub fn update(&mut self, sample: f32) -> f32 {
+        if !sample.is_finite() {
+            self.reset();
+            return f32::NAN;
+        }
         let value = match self.last {
             Some(prev) => self.alpha * sample + (1.0 - self.alpha) * prev,
             None => sample,
@@ -143,6 +150,15 @@ mod tests {
         // a one-frame spike of 20° moves the smoothed value by only 10°
         assert!((e.update(120.0) - 110.0).abs() < 1e-6);
         assert!((e.update(100.0) - 105.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn ema_rejects_non_finite_sample_without_poisoning_history() {
+        let mut e = Ema::new_default();
+        e.update(90.0);
+        assert!(e.update(f32::NAN).is_nan());
+        assert!(e.value().is_none());
+        assert!((e.update(100.0) - 100.0).abs() < 1e-6);
     }
 
     #[test]

@@ -52,6 +52,10 @@ const MIN_INFER_INTERVAL_MS: f64 = 36.0;
 
 /// After how many ms without new reps a set is auto-saved (as a draft).
 const AUTO_SAVE_MS: f64 = 5000.0;
+const FRAME_LOG_INTERVAL_MS: f64 = 200.0;
+const LOG_FLUSH_INTERVAL_MS: f64 = 1000.0;
+const CALIB_MAX_SAMPLES: usize = 4096;
+const CALIB_SAMPLE_DRAIN: usize = 256;
 
 /// Share of the exercise's default band width (`default_up - default_down`)
 /// the calibration samples must span, or the calibration repetitions were too
@@ -118,6 +122,9 @@ pub struct LoopSignals {
     pub live_angle: RwSignal<Option<f32>>,
     pub fps: RwSignal<u32>,
     pub calibrating: RwSignal<bool>,
+    /// True while a manual/auto calibration save is in flight. The detection
+    /// loop pauses collection so samples cannot change under the save.
+    pub calib_finishing: RwSignal<bool>,
     pub calib_reps: RwSignal<u32>,
     pub calib_range: RwSignal<Option<(f32, f32)>>,
     /// Raw smoothed angle samples of the current calibration session —
@@ -182,6 +189,7 @@ pub async fn run_detection_loop(
         live_angle,
         fps,
         calibrating,
+        calib_finishing,
         calib_reps,
         calib_range,
         calib_samples,
@@ -320,11 +328,63 @@ pub async fn run_detection_loop(
     let mut err_count = 0u32;
     let mut last_flip = flip_seq.get();
 
+    macro_rules! reset_calibration_samples {
+        () => {{
+            cycle.reset();
+            calib_min = f32::MAX;
+            calib_max = f32::MIN;
+            calib_cum = [0.0; 2];
+            calib_angles.clear();
+            calib_samples.set(Vec::new());
+            calib_range.set(None);
+            calib_frames = 0;
+            calib_oof = 0;
+            calib_close = 0;
+            calib_reps.set(0);
+            calib_trunc_frac.set(0.0);
+            calib_close_frac.set(0.0);
+            miss_streak = 0;
+        }};
+    }
+
+    macro_rules! reset_calibration_session {
+        () => {{
+            reset_calibration_samples!();
+            calib_side = None;
+        }};
+    }
+
     loop {
         if !running.get_untracked() {
             break;
         }
         next_frame().await;
+
+        // A save in flight owns the sample set: do not let the loop mutate it
+        // underneath the manual callback or the auto-save IPC request.
+        if calib_finishing.get_untracked() {
+            continue;
+        }
+
+        // Reset/model/exercise changes invalidate all geometry and calibration
+        // state in one place, including the calibration-only paths.
+        let rs = reset_seq.get_untracked();
+        if rs != last_reset {
+            last_reset = rs;
+            detector.reset();
+            angle_ema.reset();
+            left_ema.reset();
+            right_ema.reset();
+            approach.reset();
+            axis_view.reset();
+            locked_side = None;
+            last_side = None;
+            side_motion_l = 0.0;
+            side_motion_r = 0.0;
+            reset_calibration_session!();
+            last_rep_count = 0;
+            last_rep_time = js_now();
+        }
 
         // Camera switch: rebuild the stream when facing changes.
         if flip_seq.get_untracked() != last_flip {
@@ -365,6 +425,8 @@ pub async fn run_detection_loop(
             side_motion_r = 0.0;
             // The gate's armed distance is in old camera geometry — re-arm.
             detector.reset();
+            locked_side = None;
+            reset_calibration_session!();
             continue;
         }
 
@@ -409,6 +471,9 @@ pub async fn run_detection_loop(
                     view_warning.set(false);
                     locked_side = None;
                     last_side = None;
+                    side_motion_l = 0.0;
+                    side_motion_r = 0.0;
+                    reset_calibration_session!();
                     if let Some(ctx) = ctx2d(&canvas) {
                         ctx.clear_rect(0.0, 0.0, canvas.width() as f64, canvas.height() as f64);
                     }
@@ -464,17 +529,7 @@ pub async fn run_detection_loop(
                             last_rep_time = js_now();
                             reps.set(0);
                             approach.reset();
-                            cycle.reset();
-                            calib_min = f32::MAX;
-                            calib_max = f32::MIN;
-                            calib_cum = [0.0; 2];
-                            calib_side = None;
-                            calib_angles.clear();
-                            calib_samples.set(Vec::new());
-                            calib_frames = 0;
-                            calib_oof = 0;
-                            calib_close = 0;
-                            calib_reps.set(0);
+                            reset_calibration_session!();
                         }
                         was_calibrating = cal;
                     }
@@ -520,16 +575,10 @@ pub async fn run_detection_loop(
                             // samples of the other arm would pollute the
                             // range — restart the collection on the new side.
                             if calib_side != prev_calib_side && calib_side.is_some() {
-                                calib_min = f32::MAX;
-                                calib_max = f32::MIN;
-                                calib_cum = [0.0; 2];
-                                calib_angles.clear();
-                                calib_samples.set(Vec::new());
-                                calib_frames = 0;
-                                calib_oof = 0;
-                                calib_close = 0;
-                                cycle.reset();
-                                calib_reps.set(0);
+                                reset_calibration_samples!();
+                                left_ema.reset();
+                                right_ema.reset();
+                                approach.reset();
                             }
                             if let Some(s) = calib_side {
                                 calib_frames += 1;
@@ -557,7 +606,13 @@ pub async fn run_detection_loop(
                                 None => (None, None),
                             }
                         } else {
+                            let previous_side = locked_side;
                             let (reading, side) = joint_angle_locked(def, &kps, locked_side);
+                            if side != previous_side {
+                                reset_calibration_session!();
+                                angle_ema.reset();
+                                approach.reset();
+                            }
                             locked_side = side;
                             if let Some(s) = side {
                                 calib_frames += 1;
@@ -586,12 +641,28 @@ pub async fn run_detection_loop(
                             // Only collect samples while the person is NOT walking
                             // toward/away from the camera: perspective drift would
                             // pollute the calibrated range.
-                            let stable = calib_scale.is_some_and(|s| approach.update(s));
-                            if stable {
+                            let stable = guard_scale_now
+                                .or(calib_scale)
+                                .is_some_and(|s| approach.update(s));
+                            if !stable {
+                                cycle.reset();
+                                angle_ema.reset();
+                                left_ema.reset();
+                                right_ema.reset();
+                                if !calib_angles.is_empty() {
+                                    reset_calibration_samples!();
+                                }
+                            } else {
                                 calib_min = calib_min.min(angle);
                                 calib_max = calib_max.max(angle);
                                 calib_range.set(Some((calib_min, calib_max)));
                                 live_angle.set(Some(angle));
+                                // Bound the retained sample set. Drain in
+                                // chunks rather than removing one element per
+                                // frame; thresholds remain percentile-based.
+                                if calib_angles.len() >= CALIB_MAX_SAMPLES {
+                                    calib_angles.drain(..CALIB_SAMPLE_DRAIN);
+                                }
                                 calib_angles.push(angle);
                                 calib_samples.set(calib_angles.clone());
                                 if cycle.update(angle) {
@@ -661,9 +732,10 @@ pub async fn run_detection_loop(
                                         let amplitude_ok = observed_amp >= min_amp;
                                         if amplitude_ok && trunc_frac <= 0.25 && close_frac <= 0.25
                                         {
-                                            down_thr.set(down);
-                                            up_thr.set(up);
-                                            calib_margin.set(margin);
+                                            calib_finishing.set(true);
+                                            cycle.reset();
+                                            detector.restart();
+                                            reps.set(0);
                                             let saved = ipc::call::<_, PoseConfigView>(
                                                 "save_pose_config",
                                                 &serde_json::json!({
@@ -676,35 +748,52 @@ pub async fn run_detection_loop(
                                                 }),
                                             )
                                             .await;
+                                            calib_finishing.set(false);
                                             match saved {
-                                                Ok(_) => info.set(format!(
-                                                    "Калибровка сохранена: диапазон [{:.0}°…{:.0}°] → пороги {:.0}°/{:.0}°",
-                                                    calib_min, calib_max, down, up
-                                                )),
-                                                Err(e) => error_msg
-                                                    .set(format!("сохранение калибровки: {e}")),
+                                                Ok(_) => {
+                                                    down_thr.set(down);
+                                                    up_thr.set(up);
+                                                    calib_margin.set(margin);
+                                                    calibrating.set(false);
+                                                    was_calibrating = false;
+                                                    info.set(format!(
+                                                        "Калибровка сохранена: диапазон [{:.0}°…{:.0}°] → пороги {:.0}°/{:.0}°",
+                                                        calib_min, calib_max, down, up
+                                                    ));
+                                                }
+                                                Err(e) => {
+                                                    error_msg
+                                                        .set(format!("сохранение калибровки: {e}"));
+                                                    // Keep the session active, but require
+                                                    // fresh reps before another save attempt.
+                                                    cycle.reset();
+                                                    detector.restart();
+                                                    reps.set(0);
+                                                }
                                             }
-                                        } else if !amplitude_ok {
-                                            info.set(format!(
-                                                "Калибровка не сохранена: амплитуда {:.0}° меньше требуемой {:.0}° — выполняйте повторения с полной амплитудой, до верхнего и нижнего конца.",
-                                                observed_amp, min_amp
-                                            ));
-                                        } else if close_frac > 0.25 {
-                                            info.set(format!(
-                                                "Калибровка не сохранена: вы слишком близко к камере ({:.0}% кадров) — рука заполняет кадр, углы искажены перспективой. Отойдите на 2–3 метра, чтобы тело целиком помещалось в кадр.",
-                                                close_frac * 100.0
-                                            ));
                                         } else {
-                                            info.set(format!(
-                                                "Калибровка не сохранена: рабочая рука выходит за кадр в {:.0}% кадров — амплитуда обрезана. Отойдите на 2–3 метра от камеры, чтобы вся амплитуда движения помещалась в кадр с запасом.",
-                                                trunc_frac * 100.0
-                                            ));
+                                            if !amplitude_ok {
+                                                info.set(format!(
+                                                    "Калибровка не сохранена: амплитуда {:.0}° меньше требуемой {:.0}° — выполняйте повторения с полной амплитудой, до верхнего и нижнего конца.",
+                                                    observed_amp, min_amp
+                                                ));
+                                            } else if close_frac > 0.25 {
+                                                info.set(format!(
+                                                    "Калибровка не сохранена: вы слишком близко к камере ({:.0}% кадров) — рука заполняет кадр, углы искажены перспективой. Отойдите на 2–3 метра, чтобы тело целиком помещалось в кадр.",
+                                                    close_frac * 100.0
+                                                ));
+                                            } else {
+                                                info.set(format!(
+                                                    "Калибровка не сохранена: рабочая рука выходит за кадр в {:.0}% кадров — амплитуда обрезана. Отойдите на 2–3 метра от камеры, чтобы вся амплитуда движения помещалась в кадр с запасом.",
+                                                    trunc_frac * 100.0
+                                                ));
+                                            }
+                                            calibrating.set(false);
+                                            was_calibrating = false;
+                                            cycle.reset();
+                                            detector.restart();
+                                            reps.set(0);
                                         }
-                                        calibrating.set(false);
-                                        was_calibrating = false;
-                                        cycle.reset();
-                                        detector.restart();
-                                        reps.set(0);
                                     }
                                 }
                             }
@@ -762,7 +851,7 @@ pub async fn run_detection_loop(
                         ));
                         // Diagnostic: throttled (~5 Hz) per-frame state line.
                         let t_log = js_now();
-                        if t_log - last_frame_log >= 0.2 {
+                        if t_log - last_frame_log >= FRAME_LOG_INTERVAL_MS {
                             last_frame_log = t_log;
                             let (eff_d, eff_u) = stroke_offset_band(
                                 down_thr.get_untracked(),
@@ -796,18 +885,26 @@ pub async fn run_detection_loop(
                                 ipc_ms_ema,
                             ));
                         }
-                        // Person out of frame (both sides' keypoints lost):
-                        // drop the stale detector/EMA state after a short grace
-                        // so it cannot complete a phantom rep on return.
-                        // Note: "both arms still" keeps the smoothed values
-                        // (Some) and does NOT trip the miss counter.
-                        if l_sm.is_none() && r_sm.is_none() {
+                        // A missing active side breaks confirmation immediately;
+                        // after a short grace also drop stale detector/EMA state.
+                        // If no side is active, require both sides to be missing.
+                        let missing_active = match active {
+                            Some(Side::Left) => l_sm.is_none(),
+                            Some(Side::Right) => r_sm.is_none(),
+                            None => l_sm.is_none() && r_sm.is_none(),
+                        };
+                        if missing_active {
+                            detector.break_confirmation();
+                            detector.invalidate_gate();
                             miss_streak += 1;
                             if miss_streak >= NO_POSE_GRACE_FRAMES {
                                 detector.reset();
                                 left_ema.reset();
                                 right_ema.reset();
                                 approach.reset();
+                                if calibrating.get_untracked() {
+                                    reset_calibration_samples!();
+                                }
                                 last_side = None;
                                 side_motion_l = 0.0;
                                 side_motion_r = 0.0;
@@ -849,6 +946,10 @@ pub async fn run_detection_loop(
                                 ));
                                 detector.reset(); // other arm: reset the phase, the count keeps accumulating
                                 approach.reset(); // new arm: fresh scale window
+                                left_ema.reset();
+                                right_ema.reset();
+                                side_motion_l = 0.0;
+                                side_motion_r = 0.0;
                                 last_side = Some(side);
                             }
                             // Per-frame signal reads are untracked only: no subscription is
@@ -883,6 +984,8 @@ pub async fn run_detection_loop(
                                 // resume mid-walk. Only the detector/EMA state is
                                 // dropped so a half-finished rep cannot complete.
                                 if !stable {
+                                    detector.break_confirmation();
+                                    detector.invalidate_gate();
                                     if approach.resetting() {
                                         if detector.phase() == Phase::Down {
                                             log_buf.push(format!(
@@ -904,7 +1007,9 @@ pub async fn run_detection_loop(
                                     detector.set_thresholds(down_eff, up_eff);
                                     if let Some((dist, gscale)) = gate_measurement(def, &kps, side)
                                     {
-                                        detector.feed_gate(dist, gscale);
+                                        detector.feed_gate(dist, gscale, angle);
+                                    } else {
+                                        detector.invalidate_gate();
                                     }
                                     let now = js_now();
                                     let phase_before = detector.phase();
@@ -936,7 +1041,10 @@ pub async fn run_detection_loop(
                                 }
                             } else {
                                 // Dropout: no angle to feed this frame. Keep the UI
-                                // consistent; the detector holds its phase/count.
+                                // consistent; the detector holds its phase/count,
+                                // but a skipped frame breaks any pending confirmation.
+                                detector.break_confirmation();
+                                detector.invalidate_gate();
                                 live_angle.set(None);
                                 reps.set(detector.reps());
                                 phase.set(detector.phase());
@@ -944,7 +1052,13 @@ pub async fn run_detection_loop(
                         }
                     } else {
                         // Non-paired: angle of the locked side.
+                        let previous_side = locked_side;
                         let (reading, side) = joint_angle_locked(def, &kps, locked_side);
+                        if side != previous_side {
+                            detector.reset();
+                            angle_ema.reset();
+                            approach.reset();
+                        }
                         locked_side = side;
                         if let Some((angle, scale)) = reading {
                             miss_streak = 0;
@@ -952,7 +1066,7 @@ pub async fn run_detection_loop(
                             live_angle.set(Some(smooth));
                             // Diagnostic: throttled (~5 Hz) per-frame state line.
                             let t_log = js_now();
-                            if t_log - last_frame_log >= 0.2 {
+                            if t_log - last_frame_log >= FRAME_LOG_INTERVAL_MS {
                                 last_frame_log = t_log;
                                 let (eff_d, eff_u) = stroke_offset_band(
                                     down_thr.get_untracked(),
@@ -995,6 +1109,8 @@ pub async fn run_detection_loop(
                             // limb's own scale foreshortens with a frontal-view
                             // rep and would read as camera drift.
                             if !approach.update(guard_scale_now.unwrap_or(scale)) {
+                                detector.break_confirmation();
+                                detector.invalidate_gate();
                                 if approach.resetting() {
                                     detector.reset();
                                     angle_ema.reset();
@@ -1009,7 +1125,9 @@ pub async fn run_detection_loop(
                                 if let Some(s) = side
                                     && let Some((dist, gscale)) = gate_measurement(def, &kps, s)
                                 {
-                                    detector.feed_gate(dist, gscale);
+                                    detector.feed_gate(dist, gscale, smooth);
+                                } else {
+                                    detector.invalidate_gate();
                                 }
                                 let now = js_now();
                                 let before = detector.reps();
@@ -1022,15 +1140,18 @@ pub async fn run_detection_loop(
                                 phase.set(detector.phase());
                             }
                         } else {
-                            // Joint keypoints lost (person out of frame): drop
-                            // the stale state after a short grace — otherwise a
-                            // stale phase/EMA/gate distance can complete a
-                            // phantom rep when the person returns.
+                            // Joint keypoints lost (person out of frame): break
+                            // confirmation now and drop stale state after grace.
+                            detector.break_confirmation();
+                            detector.invalidate_gate();
                             miss_streak += 1;
                             if miss_streak >= NO_POSE_GRACE_FRAMES {
                                 detector.reset();
                                 angle_ema.reset();
                                 approach.reset();
+                                if calibrating.get_untracked() {
+                                    reset_calibration_samples!();
+                                }
                                 locked_side = None;
                                 if let Some(ctx) = ctx2d(&canvas) {
                                     ctx.clear_rect(
@@ -1047,6 +1168,8 @@ pub async fn run_detection_loop(
             }
             Err(e) => {
                 err_count += 1;
+                detector.break_confirmation();
+                detector.invalidate_gate();
                 web_sys::console::error_1(&JsValue::from_str(&format!("pose_frame: {e}")));
                 // short failures are tolerated, but we give up on a persistent error
                 if err_count >= 20 {
@@ -1094,7 +1217,7 @@ pub async fn run_detection_loop(
 
         // Flush the diagnostic log about once a second (backend file + console).
         let t_flush = js_now();
-        if !log_buf.is_empty() && t_flush - last_flush >= 1.0 {
+        if !log_buf.is_empty() && t_flush - last_flush >= LOG_FLUSH_INTERVAL_MS {
             let chunk: String = log_buf.drain(..).collect();
             last_flush = t_flush;
             web_sys::console::log_1(&JsValue::from_str(&format!("[bandlog-trainer] {chunk}")));
