@@ -11,6 +11,9 @@ use crate::components::set_readonly::SetReadOnly;
 use crate::ipc;
 use crate::util::fmt_date;
 
+/// Workouts per history page; "Загрузить ещё" appends the next one.
+const PAGE_SIZE: u32 = 100;
+
 #[component]
 pub fn HistoryView() -> impl IntoView {
     let (filter_int, set_filter_int) = signal(Option::<Intensity>::None);
@@ -22,13 +25,19 @@ pub fn HistoryView() -> impl IntoView {
     // delete confirmation modals
     let (pending_set_del, set_pending_set_del) = signal(Option::<String>::None);
     let (pending_wk_del, set_pending_wk_del) = signal(Option::<String>::None);
+    // Action errors (delete set / discard workout) — surfaced as a banner.
+    let (error, set_error) = signal(String::new());
 
-    let load = {
-        move || {
+    // Pagination: the list loads PAGE_SIZE workouts at a time; "Загрузить
+    // ещё" appends the next page while the previous one was full.
+    let (has_more, set_has_more) = signal(false);
+
+    let load_page = {
+        move |offset: u32, append: bool| {
             let filter = WorkoutFilter {
                 intensity: filter_int.get(),
-                limit: Some(100),
-                offset: None,
+                limit: Some(PAGE_SIZE),
+                offset: if offset == 0 { None } else { Some(offset) },
             };
             spawn_local(async move {
                 match ipc::call::<_, Vec<WorkoutSummary>>(
@@ -37,11 +46,25 @@ pub fn HistoryView() -> impl IntoView {
                 )
                 .await
                 {
-                    Ok(list) => set_workouts.set(list),
+                    Ok(list) => {
+                        set_has_more.set(list.len() as u32 >= PAGE_SIZE);
+                        if append {
+                            set_workouts.update(|v| v.extend(list));
+                        } else {
+                            set_workouts.set(list);
+                        }
+                    }
                     Err(e) => web_sys::console::error_1(&format!("list_workouts: {e}").into()),
                 }
             });
         }
+    };
+
+    let load = move || load_page(0, false);
+
+    let load_more = move |_| {
+        let offset = workouts.get().len() as u32;
+        load_page(offset, true);
     };
 
     Effect::new(move |_| {
@@ -80,7 +103,10 @@ pub fn HistoryView() -> impl IntoView {
         let open = open_id;
         let load = load;
         spawn_local(async move {
-            let _ = ipc::call::<_, ()>("delete_set", &serde_json::json!({ "setId": id })).await;
+            match ipc::call::<_, ()>("delete_set", &serde_json::json!({ "setId": id })).await {
+                Ok(()) => set_error.set(String::new()),
+                Err(e) => set_error.set(format!("удаление подхода: {e}")),
+            }
             if let Some(id) = open.get()
                 && let Ok(d) = ipc::call::<_, WorkoutView>(
                     "workout_detail",
@@ -101,10 +127,16 @@ pub fn HistoryView() -> impl IntoView {
         };
         let load = load;
         spawn_local(async move {
-            let _ = ipc::call::<_, ()>("discard_workout", &serde_json::json!({ "workoutId": id }))
-                .await;
-            set_open_id.set(None);
-            set_detail.set(None);
+            match ipc::call::<_, ()>("discard_workout", &serde_json::json!({ "workoutId": id }))
+                .await
+            {
+                Ok(()) => {
+                    set_error.set(String::new());
+                    set_open_id.set(None);
+                    set_detail.set(None);
+                }
+                Err(e) => set_error.set(format!("удаление тренировки: {e}")),
+            }
             load();
         });
     };
@@ -112,6 +144,9 @@ pub fn HistoryView() -> impl IntoView {
     view! {
         <div class="view">
             <h2>"История"</h2>
+            <Show when=move || !error.get().is_empty()>
+                <div class="error">{move || error.get()}</div>
+            </Show>
             <div class="row">
                 <button
                     class="chip"
@@ -245,6 +280,10 @@ pub fn HistoryView() -> impl IntoView {
                     }
                 }
             </For>
+
+            <Show when=move || has_more.get()>
+                <button class="chip" on:click=load_more>"Загрузить ещё"</button>
+            </Show>
 
             <Show when=move || workouts.get().is_empty()>
                 <div class="card muted">"Пока пусто — проведите первую тренировку."</div>

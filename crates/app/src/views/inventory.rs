@@ -17,6 +17,9 @@ pub fn InventoryView() -> impl IntoView {
     let (form_open, set_form_open) = signal(false);
     let form = RwSignal::new(BandForm::default());
     let (error, set_error) = signal(String::new());
+    // Archive/restore operation errors — a separate slot from the form error
+    // so a failed band mutation is never silently reported as done.
+    let (action_error, set_action_error) = signal(String::new());
     // id of the band whose edit form is open — used to scroll the inline
     // form to the center of the viewport (see BandCard). Kept separate from
     // the form fields so typing does not re-trigger the scroll.
@@ -79,7 +82,7 @@ pub fn InventoryView() -> impl IntoView {
                     set_form_open.set(false);
                     reload.bump();
                 }
-                Err(e) => set_error.set(e),
+                Err(e) => set_error.set(e.to_string()),
             }
         });
     });
@@ -93,12 +96,17 @@ pub fn InventoryView() -> impl IntoView {
     let archive = move |b: BandView| {
         if b.archived {
             let reload = reload;
+            let set_action_error = set_action_error;
             spawn_local(async move {
-                let _ = ipc::call::<_, ()>(
+                match ipc::call::<_, ()>(
                     "archive_band",
                     &serde_json::json!({ "bandId": b.id, "archived": false }),
                 )
-                .await;
+                .await
+                {
+                    Ok(()) => set_action_error.set(String::new()),
+                    Err(e) => set_action_error.set(format!("восстановление: {e}")),
+                }
                 reload.bump();
             });
         } else {
@@ -111,12 +119,17 @@ pub fn InventoryView() -> impl IntoView {
             return;
         };
         let reload = reload;
+        let set_action_error = set_action_error;
         spawn_local(async move {
-            let _ = ipc::call::<_, ()>(
+            match ipc::call::<_, ()>(
                 "archive_band",
                 &serde_json::json!({ "bandId": id, "archived": true }),
             )
-            .await;
+            .await
+            {
+                Ok(()) => set_action_error.set(String::new()),
+                Err(e) => set_action_error.set(format!("архивирование: {e}")),
+            }
             reload.bump();
         });
     };
@@ -135,6 +148,10 @@ pub fn InventoryView() -> impl IntoView {
                 <h2>"Инвентарь"</h2>
                 <button class="btn btn-primary" on:click=open_new>"＋ Резинка"</button>
             </div>
+
+            <Show when=move || !action_error.get().is_empty()>
+                <div class="error">{move || action_error.get()}</div>
+            </Show>
 
             // New band form lives at the top; the edit form renders
             // inline inside the band card being edited (see BandCard).

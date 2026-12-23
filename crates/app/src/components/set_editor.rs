@@ -81,7 +81,7 @@ pub fn SetEditor(
                 }
                 Err(e) => {
                     set_saving.set(false);
-                    set_error.set(e);
+                    set_error.set(e.to_string());
                 }
             }
         });

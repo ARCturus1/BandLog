@@ -68,7 +68,7 @@ pub fn ExercisesView() -> impl IntoView {
                     set_muscle.set(String::new());
                     load();
                 }
-                Err(e) => set_error.set(e),
+                Err(e) => set_error.set(e.to_string()),
             }
         });
     };
@@ -87,7 +87,7 @@ pub fn ExercisesView() -> impl IntoView {
                     set_del_error.set(String::new());
                     load();
                 }
-                Err(e) => set_del_error.set(e),
+                Err(e) => set_del_error.set(e.to_string()),
             }
         });
     };

@@ -170,7 +170,7 @@ pub fn BandCard(
                     set_tension_in.set(String::new());
                     reload.bump();
                 }
-                Err(e) => set_error.set(e),
+                Err(e) => set_error.set(e.to_string()),
             }
         });
     };

@@ -54,6 +54,8 @@ async fn finish_no_sets(
     if edits.iter().any(|e| e.reps.get_untracked() > 0) {
         return false;
     }
+    // Best-effort cleanup: if the clear fails the (zero-rep) drafts simply
+    // remain — no data loss and nothing user-visible to report.
     let _ = ipc::call::<_, ()>(
         "clear_set_drafts",
         &serde_json::json!({ "exerciseId": exercise_id }),
@@ -129,7 +131,10 @@ pub fn finish_review(
                 }
             },
         };
-        let mut saved = 0u32;
+        // Build every draft first, then persist them as ONE transaction:
+        // a partial failure must not lose the counted reps, and on error the
+        // drafts stay in the DB so the user can fix the sets and retry.
+        let mut drafts: Vec<SetDraft> = Vec::new();
         for e in &edits {
             let n = e.reps.get_untracked();
             if n == 0 {
@@ -140,7 +145,7 @@ pub fn finish_review(
             let stretch_v = e.stretch.get_untracked();
             let picked_ids = e.picked.get_untracked();
             let rir_v = e.rir.get_untracked();
-            let draft = SetDraft {
+            drafts.push(SetDraft {
                 workout_id: Some(workout_id.clone()),
                 exercise_id: exercise_id.clone(),
                 weight_kg: if w > 0.0 { Some(w) } else { None },
@@ -161,12 +166,26 @@ pub fn finish_review(
                 tempo_ecc: None,
                 rest_sec: None,
                 note: Some("Тренер: камера".into()),
-            };
-            match ipc::call::<_, SetView>("add_set", &serde_json::json!({ "draft": draft })).await {
-                Ok(_) => saved += 1,
-                Err(e) => error_msg.set(format!("сохранение подхода: {e}")),
-            }
+            });
         }
+        let saved = match ipc::call::<_, Vec<SetView>>(
+            "save_all_sets",
+            &serde_json::json!({ "drafts": drafts }),
+        )
+        .await
+        {
+            Ok(list) => list.len() as u32,
+            Err(e) => {
+                // Nothing was persisted (single transaction): keep the screen
+                // open and the drafts intact so the user can retry.
+                error_msg.set(format!("сохранение подходов: {e}"));
+                saving_set.set(false);
+                return;
+            }
+        };
+        // The sets are persisted — now the drafts can be cleared.
+        // Best-effort: a failed clear leaves stale drafts that reappear on the
+        // next visit; the workout itself is already saved.
         let _ = ipc::call::<_, ()>(
             "clear_set_drafts",
             &serde_json::json!({ "exerciseId": exercise_id }),

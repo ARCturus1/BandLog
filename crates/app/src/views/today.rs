@@ -31,6 +31,9 @@ pub fn TodayView() -> impl IntoView {
     // delete confirmation modals
     let (confirm_discard, set_confirm_discard) = signal(false);
     let (pending_set_del, set_pending_set_del) = signal(Option::<String>::None);
+    // Action errors (finish / intensity / delete) — surfaced as a banner so a
+    // failed mutation is never silently reported as done.
+    let (error, set_error) = signal(String::new());
 
     let refresh = move || {
         let active = active;
@@ -82,13 +85,17 @@ pub fn TodayView() -> impl IntoView {
         let Some(w) = active.get() else { return };
         let refresh = refresh;
         spawn_local(async move {
-            let _ = ipc::call::<_, ()>(
+            match ipc::call::<_, ()>(
                 "finish_workout",
                 &serde_json::json!({
                     "args": FinishWorkoutArgs { workout_id: w.id, note: None }
                 }),
             )
-            .await;
+            .await
+            {
+                Ok(()) => set_error.set(String::new()),
+                Err(e) => set_error.set(format!("завершение тренировки: {e}")),
+            }
             refresh();
         });
     };
@@ -115,13 +122,17 @@ pub fn TodayView() -> impl IntoView {
         };
         let refresh = refresh;
         spawn_local(async move {
-            let _ = ipc::call::<_, WorkoutView>(
+            match ipc::call::<_, WorkoutView>(
                 "set_workout_intensity",
                 &serde_json::json!({
                     "args": SetIntensityArgs { workout_id: w.id, intensity: i, locked: true }
                 }),
             )
-            .await;
+            .await
+            {
+                Ok(_) => set_error.set(String::new()),
+                Err(e) => set_error.set(format!("интенсивность: {e}")),
+            }
             refresh();
         });
     });
@@ -137,7 +148,10 @@ pub fn TodayView() -> impl IntoView {
         };
         let refresh = refresh;
         spawn_local(async move {
-            let _ = ipc::call::<_, ()>("delete_set", &serde_json::json!({ "setId": id })).await;
+            match ipc::call::<_, ()>("delete_set", &serde_json::json!({ "setId": id })).await {
+                Ok(()) => set_error.set(String::new()),
+                Err(e) => set_error.set(format!("удаление подхода: {e}")),
+            }
             refresh();
         });
     };
@@ -201,6 +215,9 @@ pub fn TodayView() -> impl IntoView {
 
     view! {
         <div class="view">
+            <Show when=move || !error.get().is_empty()>
+                <div class="error">{move || error.get()}</div>
+            </Show>
             <Show
                 when=move || active.get().is_none()
                 fallback=move || view! {

@@ -133,16 +133,22 @@ pub fn SetFields(
         </label>
 
         // RIR
+        //
+        // The "3+" button stores the canonical value of the light bucket (4):
+        // `Intensity::from_rir` classifies RIR 4+ as Light, so a "3+" set must
+        // record 4, not 3 — otherwise light recovery work is permanently
+        // labelled Moderate and the weekly load score is inflated.
+        // `set_readonly` still renders any r >= 3 as "RIR 3+".
         <div class="rir-group">
             <span class="muted">"RIR"</span>
-            {[0u8, 1, 2, 3]
+            {[0u8, 1, 2, 4]
                 .map(|n| view! {
                     <button
                         class="rir-btn"
                         class:selected=move || rir.get() == n
                         on:click=move |_| rir.set(n)
                     >
-                        {if n == 3 { "3+".to_string() } else { n.to_string() }}
+                        {if n == 4 { "3+".to_string() } else { n.to_string() }}
                     </button>
                 })
                 .collect_view()}
