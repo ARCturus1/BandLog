@@ -26,6 +26,40 @@ pub struct BandDraft {
     pub notes: Option<String>,
 }
 
+impl BandDraft {
+    /// Domain validation at the draft → storage boundary. A rejected band
+    /// must never reach the tension model: an inverted `min_kg`/`max_kg`
+    /// pair would give a NEGATIVE slope (tension *dropping* as the band is
+    /// stretched), an empty name is unlabelable in history, and a
+    /// non-positive or non-finite `max_stretch` makes the passport slope
+    /// meaningless.
+    pub fn validate(&self) -> Result<(), crate::Error> {
+        use crate::Error::Invalid;
+        if self.name.trim().is_empty() {
+            return Err(Invalid("название резинки не может быть пустым".into()));
+        }
+        if !self.min_kg.is_finite() || self.min_kg < 0.0 {
+            return Err(Invalid(
+                "минимальное усилие должно быть конечным и ≥ 0".into(),
+            ));
+        }
+        if !self.max_kg.is_finite() || self.max_kg < self.min_kg {
+            return Err(Invalid(
+                "максимальное усилие должно быть ≥ минимального".into(),
+            ));
+        }
+        if !self.max_stretch.is_finite() || self.max_stretch <= 0.0 {
+            return Err(Invalid(
+                "максимальное растяжение должно быть конечным и > 0".into(),
+            ));
+        }
+        if self.length_mm.is_some_and(|mm| mm < 0) {
+            return Err(Invalid("длина резинки не может быть отрицательной".into()));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BandView {
@@ -61,6 +95,33 @@ pub struct CalibrationArgs {
     pub points: Vec<CalibPoint>,
 }
 
+impl CalibrationArgs {
+    /// Domain validation at the args → storage boundary: the calibration
+    /// curve is only meaningful inside the promised stretch window (0..=120%)
+    /// with non-negative finite tension.
+    pub fn validate(&self) -> Result<(), crate::Error> {
+        use crate::Error::Invalid;
+        if self.points.is_empty() {
+            return Err(Invalid("нет ни одной калибровочной точки".into()));
+        }
+        for p in &self.points {
+            if !p.stretch_pct.is_finite() || !(0.0..=120.0).contains(&p.stretch_pct) {
+                return Err(Invalid(format!(
+                    "растяжение калибровочной точки должно быть в 0..=120%: {}",
+                    p.stretch_pct
+                )));
+            }
+            if !p.tension_kg.is_finite() || p.tension_kg < 0.0 {
+                return Err(Invalid(format!(
+                    "натяжение калибровочной точки должно быть конечным и ≥ 0: {}",
+                    p.tension_kg
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
 // -------------------------------------------------------------- Exercises
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -85,6 +146,18 @@ pub struct ExerciseDraft {
     pub name: String,
     pub muscle_group: Option<String>,
     pub equipment: Equipment,
+}
+
+impl ExerciseDraft {
+    /// Domain validation at the draft → storage boundary.
+    pub fn validate(&self) -> Result<(), crate::Error> {
+        if self.name.trim().is_empty() {
+            return Err(crate::Error::Invalid(
+                "название упражнения не может быть пустым".into(),
+            ));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
