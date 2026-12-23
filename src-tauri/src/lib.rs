@@ -2,6 +2,7 @@
 //! Validation via serde (deny_unknown_fields); load computation lives in core.
 
 mod commands;
+mod nnapi;
 
 use std::sync::Mutex;
 
@@ -101,6 +102,7 @@ pub fn run() {
             commands::start_workout,
             commands::get_active_workout,
             commands::add_set,
+            commands::save_all_sets,
             commands::update_set,
             commands::delete_set,
             commands::finish_workout,
