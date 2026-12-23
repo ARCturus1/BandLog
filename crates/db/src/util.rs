@@ -30,7 +30,17 @@ pub fn build_inventory_for(
 }
 
 pub fn parse_bands_json(json: &str) -> Vec<bandlog_core::domain::load::BandSel> {
-    serde_json::from_str(json).unwrap_or_default()
+    match serde_json::from_str(json) {
+        Ok(v) => v,
+        Err(e) => {
+            // Corruption must be diagnosable: a broken row used to degrade to
+            // "no bands" (undercounted tonnage/load) with no trace at all.
+            // Graceful degradation stays — one corrupt row must not break the
+            // whole list — but it is now reported on stderr (logcat on Android).
+            eprintln!("db: повреждённый bands_json ({e}): {json}");
+            Vec::new()
+        }
+    }
 }
 
 pub fn row_to_bool(v: i64) -> bool {

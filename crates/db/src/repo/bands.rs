@@ -18,7 +18,15 @@ fn row_to_band_view(row: &Row) -> rusqlite::Result<BandView> {
         max_stretch: row.get(6)?,
         archived: row.get::<_, i64>(7)? != 0,
         notes: row.get(8)?,
-        calibration: serde_json::from_str(&calibration_json).unwrap_or_default(),
+        calibration: match serde_json::from_str(&calibration_json) {
+            Ok(v) => v,
+            Err(e) => {
+                // Corruption must be diagnosable: the band silently loses its
+                // calibration curve and falls back to the passport model.
+                eprintln!("db: повреждённый band.calibration ({e}): {calibration_json}");
+                Vec::new()
+            }
+        },
     })
 }
 
@@ -73,6 +81,9 @@ pub fn bands_by_ids(conn: &Connection, ids: &[&str]) -> Result<Vec<BandView>> {
 }
 
 pub fn save_band(conn: &Connection, draft: &BandDraft) -> Result<BandView> {
+    // Domain validation before any write: an inverted passport or an empty
+    // name must never reach the tension model / history.
+    draft.validate().map_err(crate::DbError::Core)?;
     let id = draft.id.clone().unwrap_or_else(new_id);
     conn.execute(
         "INSERT INTO band (id, name, color, length_mm, min_kg, max_kg, max_stretch, notes)
@@ -106,10 +117,14 @@ pub fn save_band(conn: &Connection, draft: &BandDraft) -> Result<BandView> {
 }
 
 pub fn archive_band(conn: &Connection, band_id: &str, archived: bool) -> Result<()> {
-    conn.execute(
+    let n = conn.execute(
         "UPDATE band SET archived = ?2 WHERE id = ?1",
         (band_id, i64::from(archived)),
     )?;
+    if n == 0 {
+        // A mutation on a missing id must not report success (review item C1).
+        return Err(bandlog_core::Error::Invalid(format!("резинка {band_id} не найдена")).into());
+    }
     Ok(())
 }
 
@@ -146,6 +161,9 @@ pub fn add_calibration(
     conn: &Connection,
     args: &CalibrationArgs,
 ) -> Result<Vec<bandlog_core::domain::band::CalibPoint>> {
+    // Domain validation before any write: the calibration curve is only
+    // meaningful inside 0..=120% with non-negative tension.
+    args.validate().map_err(crate::DbError::Core)?;
     let now = crate::now_rfc3339();
     let tx = conn.unchecked_transaction()?;
     for p in &args.points {
@@ -331,5 +349,63 @@ mod tests {
         assert_eq!(list_bands(db.conn(), true).unwrap().len(), 1);
         archive_band(db.conn(), &b.id, true).unwrap();
         assert!(list_bands(db.conn(), false).unwrap().is_empty());
+    }
+
+    /// An inverted passport (min > max) would give the tension model a
+    /// negative slope — rejected at the boundary, nothing is stored.
+    #[test]
+    fn save_band_rejects_inverted_passport() {
+        let db = crate::Database::open_in_memory().unwrap();
+        let err = save_band(db.conn(), &draft("L3", 20.0, 5.0)).unwrap_err();
+        assert!(
+            matches!(err, crate::DbError::Core(bandlog_core::Error::Invalid(_))),
+            "{err:?}"
+        );
+        assert!(list_bands(db.conn(), false).unwrap().is_empty());
+    }
+
+    #[test]
+    fn save_band_rejects_empty_name_and_bad_spec() {
+        let db = crate::Database::open_in_memory().unwrap();
+        assert!(save_band(db.conn(), &draft("   ", 8.0, 20.0)).is_err());
+        let mut d = draft("L2", 5.0, 12.0);
+        d.max_stretch = 0.0;
+        assert!(save_band(db.conn(), &d).is_err());
+        d.max_stretch = 1.0;
+        d.min_kg = f64::NAN;
+        assert!(save_band(db.conn(), &d).is_err());
+        assert!(list_bands(db.conn(), false).unwrap().is_empty());
+    }
+
+    /// Calibration points outside the promised 0..=120% window (or empty)
+    /// are rejected before any write.
+    #[test]
+    fn add_calibration_rejects_out_of_range_points() {
+        let db = crate::Database::open_in_memory().unwrap();
+        let b = save_band(db.conn(), &draft("L3", 8.0, 20.0)).unwrap();
+        let bad = CalibrationArgs {
+            band_id: b.id.clone(),
+            points: vec![bandlog_core::domain::band::CalibPoint {
+                stretch_pct: 150.0,
+                tension_kg: 14.0,
+            }],
+        };
+        assert!(add_calibration(db.conn(), &bad).is_err());
+        let empty = CalibrationArgs {
+            band_id: b.id.clone(),
+            points: vec![],
+        };
+        assert!(add_calibration(db.conn(), &empty).is_err());
+    }
+
+    /// Archiving a missing band must be an error, not a silent success.
+    #[test]
+    fn archive_band_missing_is_error() {
+        let db = crate::Database::open_in_memory().unwrap();
+        let err = archive_band(db.conn(), "no-such-band", true).unwrap_err();
+        assert!(
+            matches!(err, crate::DbError::Core(bandlog_core::Error::Invalid(_))),
+            "{err:?}"
+        );
     }
 }

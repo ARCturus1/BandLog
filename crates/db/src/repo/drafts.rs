@@ -1,7 +1,6 @@
 //! Trainer draft sets: reps auto-saved during the exercise
 //! before being finalized into the workout ("Done"). Draft weight/bands are empty.
 
-use bandlog_core::domain::load::BandSel;
 use bandlog_core::model::SetDraftView;
 use rusqlite::{Connection, Row};
 
@@ -11,7 +10,7 @@ const DRAFT_COLUMNS: &str = "id, exercise_id, idx, reps, weight_kg, bands_json";
 
 fn row_to_draft_view(row: &Row) -> rusqlite::Result<SetDraftView> {
     let bands_json: String = row.get(5)?;
-    let bands: Vec<BandSel> = serde_json::from_str(&bands_json).unwrap_or_default();
+    let bands = crate::util::parse_bands_json(&bands_json);
     Ok(SetDraftView {
         id: row.get(0)?,
         exercise_id: row.get(1)?,

@@ -132,6 +132,80 @@ pub fn add_set(conn: &Connection, draft: &SetDraft) -> Result<SetView> {
     set_detail(conn, &id)
 }
 
+/// Save all draft sets in ONE transaction: either every set is persisted,
+/// or none is. The trainer review screen relies on this — a partial failure
+/// must not lose the counted reps, and the drafts must survive to retry.
+///
+/// The workout is resolved once, like [`add_set`]: the first draft's
+/// `workout_id`, or the active session when none is given. An empty list is
+/// a no-op success.
+pub fn save_all_sets(conn: &Connection, drafts: &[SetDraft]) -> Result<Vec<SetView>> {
+    if drafts.is_empty() {
+        return Ok(Vec::new());
+    }
+    let workout_id = match &drafts[0].workout_id {
+        Some(id) => id.clone(),
+        None => conn
+            .query_row(
+                "SELECT id FROM workout WHERE finished_at IS NULL ORDER BY started_at DESC LIMIT 1",
+                [],
+                |row| row.get::<_, String>(0),
+            )
+            .map_err(|e| match e {
+                rusqlite::Error::QueryReturnedNoRows => crate::DbError::Core(
+                    bandlog_core::Error::Invalid("нет активной тренировки".into()),
+                ),
+                other => crate::DbError::Sql(other),
+            })?,
+    };
+
+    // Domain computation happens before the transaction: on error nothing is written.
+    let mut computed = Vec::with_capacity(drafts.len());
+    for draft in drafts {
+        computed.push(compute_set(conn, draft)?);
+    }
+
+    // idx computation + insert for every draft in one transaction.
+    let mut ids = Vec::with_capacity(drafts.len());
+    let tx = conn.unchecked_transaction()?;
+    for (draft, comp) in drafts.iter().zip(&computed) {
+        let id = new_id();
+        let idx: i64 = tx.query_row(
+            "SELECT COALESCE(MAX(idx), 0) + 1 FROM set_entry \
+             WHERE workout_id = ?1 AND exercise_id = ?2",
+            (&workout_id, &draft.exercise_id),
+            |row| row.get(0),
+        )?;
+        let bands_json = serde_json::to_string(&draft.bands)?;
+        tx.execute(
+            "INSERT INTO set_entry (id, workout_id, exercise_id, idx, weight_kg, bands_json, \
+             stretch_at_bottom_pct, reps, rir, tempo_ecc, rest_sec, \
+             working_load_kg, peak_load_kg, bottom_load_kg, note) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+            (
+                &id,
+                &workout_id,
+                &draft.exercise_id,
+                idx,
+                &draft.weight_kg,
+                &bands_json,
+                draft.stretch_at_bottom_pct,
+                draft.reps as i64,
+                &draft.rir,
+                &draft.tempo_ecc,
+                &draft.rest_sec.map(|v| v as i64),
+                comp.working_load_kg,
+                comp.peak_load_kg,
+                comp.bottom_load_kg,
+                &draft.note,
+            ),
+        )?;
+        ids.push(id);
+    }
+    tx.commit()?;
+    ids.iter().map(|id| set_detail(conn, id)).collect()
+}
+
 pub fn update_set(conn: &Connection, set_id: &str, draft: &SetDraft) -> Result<SetView> {
     let exists: bool = conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM set_entry WHERE id = ?1)",
@@ -170,7 +244,11 @@ pub fn update_set(conn: &Connection, set_id: &str, draft: &SetDraft) -> Result<S
 }
 
 pub fn delete_set(conn: &Connection, set_id: &str) -> Result<()> {
-    conn.execute("DELETE FROM set_entry WHERE id = ?1", [set_id])?;
+    let n = conn.execute("DELETE FROM set_entry WHERE id = ?1", [set_id])?;
+    if n == 0 {
+        // A mutation on a missing id must not report success (review item C1).
+        return Err(bandlog_core::Error::Invalid(format!("сет {set_id} не найден")).into());
+    }
     Ok(())
 }
 
@@ -222,7 +300,7 @@ pub fn discard_workout(conn: &Connection, workout_id: &str) -> Result<()> {
 /// Manual intensity label. source='manual'; locked controls whether
 /// automation may overwrite the label later.
 pub fn set_workout_intensity(conn: &Connection, args: &SetIntensityArgs) -> Result<WorkoutView> {
-    conn.execute(
+    let n = conn.execute(
         "UPDATE workout SET intensity = ?2, intensity_source = 'manual', intensity_locked = ?3 \
          WHERE id = ?1",
         (
@@ -231,6 +309,15 @@ pub fn set_workout_intensity(conn: &Connection, args: &SetIntensityArgs) -> Resu
             i64::from(args.locked),
         ),
     )?;
+    if n == 0 {
+        // Without this check the UPDATE silently affects 0 rows and the
+        // following workout_detail fails with a raw "query returned no rows".
+        return Err(bandlog_core::Error::Invalid(format!(
+            "тренировка {} не найдена",
+            args.workout_id
+        ))
+        .into());
+    }
     workout_detail(conn, &args.workout_id)
 }
 
@@ -510,6 +597,76 @@ mod tests {
         assert!((s2.peak_load_kg - 75.0).abs() < 1e-9);
     }
 
+    /// save_all_sets: every draft lands in ONE transaction with sequential
+    /// idx; an invalid draft rolls the whole batch back (the trainer must not
+    /// lose reps on a partial failure).
+    #[test]
+    fn save_all_sets_is_atomic() {
+        let (db, ex) = setup();
+        save_band(
+            db.conn(),
+            &bandlog_core::model::BandDraft {
+                id: Some("band-l3".into()),
+                name: "L3".into(),
+                color: None,
+                length_mm: None,
+                min_kg: 8.0,
+                max_kg: 20.0,
+                max_stretch: 1.0,
+                notes: None,
+            },
+        )
+        .unwrap();
+        let w = start_workout(db.conn(), &StartWorkoutArgs::default()).unwrap();
+
+        let good = |reps: u16| SetDraft {
+            workout_id: Some(w.id.clone()),
+            exercise_id: ex.clone(),
+            weight_kg: None,
+            bands: vec![BandSel {
+                band_id: "band-l3".into(),
+                stretch_pct: 60.0,
+            }],
+            stretch_at_bottom_pct: 0.0,
+            reps,
+            rir: Some(2),
+            tempo_ecc: None,
+            rest_sec: None,
+            note: None,
+        };
+
+        // The second draft references an unknown band: computation fails
+        // before any write, so the whole batch must roll back.
+        let mut drafts = vec![good(10), good(8)];
+        drafts[1].bands[0].band_id = "band-nope".into();
+        let err = save_all_sets(db.conn(), &drafts).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                crate::DbError::Core(bandlog_core::Error::BandNotFound(_))
+            ),
+            "{err:?}"
+        );
+        assert!(workout_detail(db.conn(), &w.id).unwrap().sets.is_empty());
+
+        // A clean batch saves completely, with idx 1..N.
+        let views = save_all_sets(db.conn(), &[good(10), good(8), good(6)]).unwrap();
+        assert_eq!(views.len(), 3);
+        assert_eq!(
+            views.iter().map(|v| v.idx).collect::<Vec<_>>(),
+            vec![1, 2, 3]
+        );
+        assert_eq!(workout_detail(db.conn(), &w.id).unwrap().sets.len(), 3);
+    }
+
+    /// An empty list is a no-op success (the review screen may hand in zero
+    /// drafts when every set was zeroed out).
+    #[test]
+    fn save_all_sets_empty_is_noop() {
+        let (db, _ex) = setup();
+        assert!(save_all_sets(db.conn(), &[]).unwrap().is_empty());
+    }
+
     #[test]
     fn add_set_without_active_workout_fails() {
         let (db, ex) = setup();
@@ -744,5 +901,63 @@ mod tests {
         ));
         let active = get_active_workout(db.conn()).unwrap().unwrap();
         assert!(active.sets.is_empty());
+    }
+
+    /// Mutations on a missing id must be errors, not silent successes
+    /// (review item C1): before this, delete_set "succeeded" and
+    /// set_workout_intensity failed with a raw "query returned no rows".
+    #[test]
+    fn mutations_on_missing_ids_are_errors() {
+        let (db, _ex) = setup();
+        let err = delete_set(db.conn(), "no-such-set").unwrap_err();
+        assert!(
+            matches!(err, crate::DbError::Core(bandlog_core::Error::Invalid(_))),
+            "{err:?}"
+        );
+        let err = set_workout_intensity(
+            db.conn(),
+            &SetIntensityArgs {
+                workout_id: "no-such-workout".into(),
+                intensity: Intensity::Heavy,
+                locked: true,
+            },
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, crate::DbError::Core(bandlog_core::Error::Invalid(_))),
+            "{err:?}"
+        );
+    }
+
+    /// History pagination: limit/offset page through the list newest-first
+    /// (the "Загрузить ещё" button relies on this).
+    #[test]
+    fn list_workouts_paginates() {
+        let (db, _ex) = setup();
+        for _ in 0..3 {
+            start_workout(db.conn(), &StartWorkoutArgs::default()).unwrap();
+        }
+        let page1 = list_workouts(
+            db.conn(),
+            &WorkoutFilter {
+                limit: Some(2),
+                offset: None,
+                ..WorkoutFilter::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(page1.len(), 2);
+        let page2 = list_workouts(
+            db.conn(),
+            &WorkoutFilter {
+                limit: Some(2),
+                offset: Some(2),
+                ..WorkoutFilter::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(page2.len(), 1);
+        // pages do not overlap
+        assert_ne!(page1[0].id, page2[0].id);
     }
 }

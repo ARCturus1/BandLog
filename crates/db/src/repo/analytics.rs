@@ -11,43 +11,76 @@ use bandlog_core::domain::intensity::Intensity;
 ///
 /// Dates are compared via `datetime(...)`: SQLite converts offset strings
 /// to UTC, so a local `started_at` (+03:00 etc.) does not drift at the boundaries.
+///
+/// Every aggregate counts FINISHED workouts only: the cards and the weekly
+/// bars must add up (review item C1) — an in-progress session is not yet
+/// part of the history analytics.
 pub fn dashboard(conn: &Connection, range_days: i64) -> Result<DashboardView> {
     let since = format!("-{range_days} days");
 
     // Scalar aggregates in one pass: this used to be four independent
     // subqueries (COUNT(workout), COUNT(set_entry), SUM, AVG), each with its own
     // scan of workout/set_entry.
-    //
-    // workouts_count still counts every workout, while tonnage and avg_rir
-    // are counted only via set_entry (see finished_at in review item C1).
     let (workouts_count, sets_count, total_volume_kg, avg_rir): (i64, i64, f64, Option<f64>) = conn
         .query_row(
             "SELECT \
-           (SELECT COUNT(*) FROM workout WHERE datetime(started_at) >= datetime('now', ?1)), \
+           (SELECT COUNT(*) FROM workout WHERE finished_at IS NOT NULL \
+             AND datetime(started_at) >= datetime('now', ?1)), \
            COUNT(s.id), COALESCE(SUM(s.peak_load_kg * s.reps), 0), AVG(s.rir) \
            FROM set_entry s JOIN workout w ON w.id = s.workout_id \
-           WHERE datetime(w.started_at) >= datetime('now', ?1)",
+           WHERE w.finished_at IS NOT NULL AND datetime(w.started_at) >= datetime('now', ?1)",
             [&since],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         )?;
 
-    // Best e1RM per exercise over the period
+    // Best e1RM per exercise over the period. The formula itself lives in
+    // `bandlog_core::stats::e1rm` (single source of truth, covered by tests):
+    // the SQL only collects the raw (peak load, reps) of finished sets and
+    // the per-exercise best is computed in Rust. The window is small (a few
+    // hundred sets at most), so the extra rows are cheap.
     let mut stmt = conn.prepare(
-        "SELECT s.exercise_id, e.name, MAX(s.peak_load_kg * (1.0 + s.reps / 30.0)) \
+        "SELECT s.exercise_id, e.name, s.peak_load_kg, s.reps \
          FROM set_entry s JOIN exercise e ON e.id = s.exercise_id \
          JOIN workout w ON w.id = s.workout_id \
-         WHERE datetime(w.started_at) >= datetime('now', ?1) \
-         GROUP BY s.exercise_id ORDER BY 3 DESC LIMIT 5",
+         WHERE w.finished_at IS NOT NULL AND datetime(w.started_at) >= datetime('now', ?1)",
     )?;
-    let e1rm_top = stmt
+    let rows = stmt
         .query_map([&since], |row| {
-            Ok(ExerciseBest {
-                exercise_id: row.get(0)?,
-                exercise_name: row.get(1)?,
-                best_e1rm_kg: row.get(2)?,
-            })
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, f64>(2)?,
+                row.get::<_, i64>(3)? as u16,
+            ))
         })?
         .collect::<std::result::Result<Vec<_>, _>>()?;
+    let mut best: std::collections::HashMap<String, (String, f64)> =
+        std::collections::HashMap::new();
+    for (exercise_id, name, peak, reps) in rows {
+        let value = bandlog_core::stats::e1rm(peak, reps);
+        match best.get_mut(&exercise_id) {
+            Some(entry) => {
+                if value > entry.1 {
+                    entry.1 = value;
+                }
+            }
+            None => {
+                best.insert(exercise_id, (name, value));
+            }
+        }
+    }
+    let mut e1rm_top: Vec<ExerciseBest> = best
+        .into_iter()
+        .map(
+            |(exercise_id, (exercise_name, best_e1rm_kg))| ExerciseBest {
+                exercise_id,
+                exercise_name,
+                best_e1rm_kg,
+            },
+        )
+        .collect();
+    e1rm_top.sort_by(|a, b| b.best_e1rm_kg.total_cmp(&a.best_e1rm_kg));
+    e1rm_top.truncate(5);
 
     // Weekly intensity balance. %G-W%V is the ISO week (ISO year,
     // week starting Monday), as promised by WeeklyBalance.week.
@@ -103,8 +136,7 @@ pub fn exercise_history(
     let rows = stmt
         .query_map((exercise_id, limit), |row| {
             let bands_json: String = row.get(5)?;
-            let bands: Vec<bandlog_core::domain::load::BandSel> =
-                serde_json::from_str(&bands_json).unwrap_or_default();
+            let bands = crate::util::parse_bands_json(&bands_json);
             let max_stretch_pct = bands.iter().map(|b| b.stretch_pct).fold(0.0, f64::max);
             Ok(HistoryPoint {
                 set_id: row.get(0)?,
@@ -136,10 +168,11 @@ mod tests {
     use crate::repo::workouts::*;
     use bandlog_core::model::*;
 
-    /// Dashboard aggregates come from one JOIN: a workout without sets still
-    /// counts toward workouts_count, but contributes no tonnage and no avg_rir.
+    /// The dashboard aggregates FINISHED workouts only: the cards must add up
+    /// with the weekly bars (review item C1). An in-progress session — even
+    /// one that already has sets — is not yet part of the analytics.
     #[test]
-    fn dashboard_separates_workout_count_from_set_aggregates() {
+    fn dashboard_counts_finished_workouts_only() {
         let db = crate::Database::open_in_memory().unwrap();
         let w1 = start_workout(db.conn(), &StartWorkoutArgs::default()).unwrap();
         for _ in 0..3 {
@@ -160,12 +193,42 @@ mod tests {
             )
             .unwrap();
         }
-        // second workout without sets
-        start_workout(db.conn(), &StartWorkoutArgs::default()).unwrap();
+        finish_workout(
+            db.conn(),
+            &FinishWorkoutArgs {
+                workout_id: w1.id.clone(),
+                note: None,
+            },
+        )
+        .unwrap();
+        // A second workout still in progress, with one set: excluded entirely.
+        let w2 = start_workout(db.conn(), &StartWorkoutArgs::default()).unwrap();
+        add_set(
+            db.conn(),
+            &SetDraft {
+                workout_id: Some(w2.id),
+                exercise_id: "ex-bench".into(),
+                weight_kg: Some(100.0),
+                bands: vec![],
+                stretch_at_bottom_pct: 0.0,
+                reps: 5,
+                rir: Some(1),
+                tempo_ecc: None,
+                rest_sec: None,
+                note: None,
+            },
+        )
+        .unwrap();
 
         let d = dashboard(db.conn(), 30).unwrap();
-        assert_eq!(d.workouts_count, 2, "две тренировки, одна без подходов");
-        assert_eq!(d.sets_count, 3, "три подхода");
+        assert_eq!(
+            d.workouts_count, 1,
+            "считается только завершённая тренировка"
+        );
+        assert_eq!(
+            d.sets_count, 3,
+            "подходы незавершённой тренировки не учитываются"
+        );
         assert!((d.total_volume_kg - 1500.0).abs() < 1e-9);
         assert_eq!(d.avg_rir, Some(1.0));
     }

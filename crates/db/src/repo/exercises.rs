@@ -1,7 +1,7 @@
 //! Exercise repository: catalog + custom.
 
 use crate::{Result, new_id};
-use bandlog_core::model::{ExerciseDraft, ExerciseView};
+use bandlog_core::model::{Equipment, ExerciseDraft, ExerciseView};
 use rusqlite::{Connection, OptionalExtension, Row};
 
 /// `exercise` row -> `ExerciseView`. `equipment` is stored as the serde name
@@ -12,7 +12,15 @@ fn row_to_exercise_view(row: &Row) -> rusqlite::Result<ExerciseView> {
         id: row.get(0)?,
         name: row.get(1)?,
         muscle_group: row.get(2)?,
-        equipment: serde_json::from_str(&format!("\"{equipment}\"")).unwrap_or_default(),
+        equipment: match serde_json::from_str(&format!("\"{equipment}\"")) {
+            Ok(v) => v,
+            Err(e) => {
+                // Corruption must be diagnosable: the exercise falls back to
+                // the default equipment instead of failing the whole list.
+                eprintln!("db: повреждённый exercise.equipment ({e}): {equipment}");
+                Equipment::default()
+            }
+        },
         is_custom: row.get::<_, i64>(4)? != 0,
         archived: row.get::<_, i64>(5)? != 0,
     })
@@ -36,6 +44,8 @@ pub fn list_exercises(conn: &Connection, include_archived: bool) -> Result<Vec<E
 }
 
 pub fn save_exercise(conn: &Connection, draft: &ExerciseDraft) -> Result<ExerciseView> {
+    // Domain validation before any write.
+    draft.validate().map_err(crate::DbError::Core)?;
     let id = draft
         .id
         .clone()
@@ -75,10 +85,16 @@ pub fn exercise_detail(conn: &Connection, exercise_id: &str) -> Result<Option<Ex
 }
 
 pub fn archive_exercise(conn: &Connection, exercise_id: &str, archived: bool) -> Result<()> {
-    conn.execute(
+    let n = conn.execute(
         "UPDATE exercise SET archived = ?2 WHERE id = ?1",
         (exercise_id, i64::from(archived)),
     )?;
+    if n == 0 {
+        // A mutation on a missing id must not report success (review item C1).
+        return Err(
+            bandlog_core::Error::Invalid(format!("упражнение {exercise_id} не найдено")).into(),
+        );
+    }
     Ok(())
 }
 
@@ -229,5 +245,33 @@ mod tests {
             },
         )
         .unwrap();
+    }
+
+    /// An empty name is unlabelable in history — rejected at the boundary.
+    #[test]
+    fn save_exercise_rejects_empty_name() {
+        let db = crate::Database::open_in_memory().unwrap();
+        let draft = ExerciseDraft {
+            id: None,
+            name: "   ".into(),
+            muscle_group: None,
+            equipment: Equipment::Band,
+        };
+        let err = save_exercise(db.conn(), &draft).unwrap_err();
+        assert!(
+            matches!(err, crate::DbError::Core(bandlog_core::Error::Invalid(_))),
+            "{err:?}"
+        );
+    }
+
+    /// Archiving a missing exercise must be an error, not a silent success.
+    #[test]
+    fn archive_exercise_missing_is_error() {
+        let db = crate::Database::open_in_memory().unwrap();
+        let err = archive_exercise(db.conn(), "no-such-exercise", true).unwrap_err();
+        assert!(
+            matches!(err, crate::DbError::Core(bandlog_core::Error::Invalid(_))),
+            "{err:?}"
+        );
     }
 }
