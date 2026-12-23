@@ -384,3 +384,114 @@ fn decode(
     }
     points
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn solid(w: u32, h: u32, rgb: [u8; 3]) -> image::RgbImage {
+        image::RgbImage::from_pixel(w, h, image::Rgb(rgb))
+    }
+
+    /// Byte range of pixel (row, col) in the 8-wide NHWC tensor slice.
+    fn px(row: usize, col: usize) -> std::ops::Range<usize> {
+        let base = (row * 8 + col) * 3;
+        base..base + 3
+    }
+
+    /// Square frame into a square tensor: scale fills it, no gray padding.
+    #[test]
+    fn letterbox_square_fills_tensor_without_padding() {
+        let img = solid(4, 4, [10, 20, 30]);
+        let mut t = ndarray::Array4::<u8>::from_elem((1, 8, 8, 3), 0);
+        let (scale, pad_h, pad_w) = letterbox_into(&img, &mut t);
+        assert_eq!(scale, 2.0);
+        assert_eq!(pad_h, 0.0);
+        assert_eq!(pad_w, 0.0);
+        // Only source colors in the tensor — the 127 gray never appears.
+        assert!(t.iter().all(|&p| p == 10 || p == 20 || p == 30));
+    }
+
+    /// Landscape frame: content is centered vertically, top/bottom rows gray.
+    #[test]
+    fn letterbox_landscape_pads_top_bottom_with_gray() {
+        // 16x8 into 8x8: scale 0.5 → 8x4 content, pad_h = 2.
+        let img = solid(16, 8, [200, 100, 50]);
+        let mut t = ndarray::Array4::<u8>::from_elem((1, 8, 8, 3), 0);
+        let (scale, pad_h, pad_w) = letterbox_into(&img, &mut t);
+        assert_eq!(scale, 0.5);
+        assert_eq!(pad_h, 2.0);
+        assert_eq!(pad_w, 0.0);
+        let s = t.as_slice().expect("input tensor is contiguous");
+        // Rows 0-1: gray padding.
+        assert_eq!(&s[px(1, 4)], &[127, 127, 127]);
+        // Rows 2-5: image content.
+        assert_eq!(&s[px(5, 3)], &[200, 100, 50]);
+        // Rows 6-7: gray padding again.
+        assert_eq!(&s[px(6, 0)], &[127, 127, 127]);
+    }
+
+    /// Portrait frame: content is centered horizontally, left/right columns gray.
+    #[test]
+    fn letterbox_portrait_pads_left_right_with_gray() {
+        // 8x16 into 8x8: scale 0.5 → 4x8 content, pad_w = 2.
+        let img = solid(8, 16, [10, 200, 30]);
+        let mut t = ndarray::Array4::<u8>::from_elem((1, 8, 8, 3), 0);
+        let (scale, pad_h, pad_w) = letterbox_into(&img, &mut t);
+        assert_eq!(scale, 0.5);
+        assert_eq!(pad_w, 2.0);
+        assert_eq!(pad_h, 0.0);
+        let s = t.as_slice().expect("input tensor is contiguous");
+        // Column 0: gray padding; columns 2-5: content; column 7: gray.
+        assert_eq!(&s[px(3, 0)], &[127, 127, 127]);
+        assert_eq!(&s[px(3, 2)], &[10, 200, 30]);
+        assert_eq!(&s[px(3, 7)], &[127, 127, 127]);
+    }
+
+    /// The letterbox works for every tensor dtype the embedded models declare.
+    #[test]
+    fn letterbox_fills_i32_and_f32_tensors() {
+        let img = solid(4, 4, [9, 8, 7]);
+        let mut t8 = ndarray::Array4::<i32>::from_elem((1, 8, 8, 3), 0);
+        letterbox_into(&img, &mut t8);
+        assert_eq!(t8[[0, 0, 0, 0]], 9);
+        assert_eq!(t8[[0, 7, 7, 2]], 7);
+        let mut tf = ndarray::Array4::<f32>::from_elem((1, 8, 8, 3), 0.0);
+        letterbox_into(&img, &mut tf);
+        assert_eq!(tf[[0, 0, 0, 0]], 9.0);
+    }
+
+    /// Tensor center maps back to the frame center through the inverse
+    /// letterbox transform (384x192 frame letterboxed into 192: scale 0.5,
+    /// pad_h 48, pad_w 0).
+    #[test]
+    fn decode_maps_tensor_center_to_frame_center() {
+        let mut out = ndarray::Array4::<f32>::from_elem((1, 1, 17, 3), 0.0);
+        for k in 0..17 {
+            out[[0, 0, k, 0]] = 0.5; // y
+            out[[0, 0, k, 1]] = 0.5; // x
+            out[[0, 0, k, 2]] = 0.9; // score
+        }
+        let pts = decode(&out.view().into_dyn(), 192, 0.5, 48.0, 0.0, 384.0, 192.0);
+        assert_eq!(pts.len(), 17);
+        for p in &pts {
+            // x = (0.5*192 - 0) * 2 / 384 = 0.5; y = (0.5*192 - 48) * 2 / 192 = 0.5
+            assert!((p.x - 0.5).abs() < 1e-6, "x={}", p.x);
+            assert!((p.y - 0.5).abs() < 1e-6, "y={}", p.y);
+            assert!((p.score - 0.9).abs() < 1e-6);
+        }
+    }
+
+    /// Tensor edges map to frame edges on a square frame with no padding.
+    #[test]
+    fn decode_maps_tensor_edges_to_frame_edges() {
+        let mut out = ndarray::Array4::<f32>::from_elem((1, 1, 2, 3), 0.0);
+        out[[0, 0, 0, 0]] = 0.0;
+        out[[0, 0, 0, 1]] = 0.0; // top-left
+        out[[0, 0, 1, 0]] = 1.0;
+        out[[0, 0, 1, 1]] = 1.0; // bottom-right
+        let pts = decode(&out.view().into_dyn(), 192, 1.0, 0.0, 0.0, 192.0, 192.0);
+        assert!(pts[0].x.abs() < 1e-6 && pts[0].y.abs() < 1e-6);
+        assert!((pts[1].x - 1.0).abs() < 1e-6 && (pts[1].y - 1.0).abs() < 1e-6);
+    }
+}
