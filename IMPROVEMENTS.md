@@ -127,11 +127,10 @@ clippy 0, fmt чисто. Android-сборка собрана и подписа�
 - [ ] ONNX-модели (16 МБ) в git обычными blob'ами — Git LFS или download на
       этапе сборки.
 - [x] ~~`plan.md` испорчен: первые ~90 строк — вставленный чат-лог. Почистить.~~ — очищен 2026-06-12: метаданные чата и тривиальный Q&A убраны, кодовые блоки обёрнуты в fences, обсуждение оформлено разделами.
-- [ ] Нет `rust-toolchain.toml` (edition 2024) — запинить toolchain.
+- [x] ~~Нет `rust-toolchain.toml` (edition 2024) — запинить toolchain.~~ — запинен 2026-06-12: channel 1.100.0 + цели wasm/android (`rust-toolchain.toml`).
 - [ ] Нет лицензии.
 - [ ] `ort = "2.0.0-rc.15"` — release candidate в проде; следить за релизом.
-- [ ] web-sys: неиспользуемые фичи (`Clipboard`, `Location`, `Storage`,
-      `Performance`, `HtmlSelectElement`).
+- [x] ~~web-sys: неиспользуемые фичи~~ — убраны 2026-06-12: `HtmlSelectElement`, `Location`, `Storage`; оказалось, что `Clipboard` (share.rs) и `Performance` (camera.rs) используются — оставлены.
 - [ ] Таблица `measurement` — 0 использований.
 - [ ] `csp: null` + `withGlobalTauri: true` — для личного приложения терпимо,
       но можно ужесточить.
