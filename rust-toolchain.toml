@@ -1,0 +1,5 @@
+# Pin the toolchain: edition 2024 + reproducible builds (see IMPROVEMENTS.md, section B).
+# rustup installs this version and the targets once on first use.
+[toolchain]
+channel = "1.100.0"
+targets = ["wasm32-unknown-unknown", "aarch64-linux-android", "armv7-linux-androideabi"]
