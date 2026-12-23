@@ -12,12 +12,12 @@ mod components;
 mod detection;
 mod enums;
 mod review;
+mod share;
 
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 use wasm_bindgen::prelude::*;
-use wasm_bindgen_futures::JsFuture;
-use web_sys::{HtmlCanvasElement, HtmlVideoElement, ShareData};
+use web_sys::{HtmlCanvasElement, HtmlVideoElement};
 
 use bandlog_core::model::{PoseConfigArgs, PoseConfigView, SetDraftView, SettingArgs};
 use bandlog_core::rep_counter::{
@@ -31,6 +31,7 @@ use components::{CalibIndicator, CamCountdown, RepFlash, ReviewScreen, StartModa
 use detection::{CALIB_REPS_NEEDED, LoopSignals, calibration_min_amplitude, run_detection_loop};
 use enums::Status;
 use review::{SetEdit, load_drafts};
+use share::{ShareChannel, share_log_text};
 
 use crate::ipc;
 
@@ -120,21 +121,10 @@ pub fn TrainerView() -> impl IntoView {
     let edits_sig: RwSignal<Vec<SetEdit>> = RwSignal::new(Vec::new());
 
     // WebView version — context for diagnosing screenshots.
-    let webview_info = {
-        let ua = web_sys::window()
-            .and_then(|w| w.navigator().user_agent().ok())
-            .unwrap_or_default();
-        match ua.find("Chrome/") {
-            Some(i) => {
-                let digits: String = ua[i + 7..]
-                    .chars()
-                    .take_while(|c| c.is_ascii_digit())
-                    .collect();
-                format!("WebView: Chrome {digits}")
-            }
-            None => "WebView: неизвестен".to_string(),
-        }
-    };
+    let webview_info = web_sys::window()
+        .and_then(|w| w.navigator().user_agent().ok())
+        .map(|ua| webview_version_from(&ua))
+        .unwrap_or_else(|| "WebView: неизвестен".to_string());
 
     // Load the exercise thresholds (from the DB, or defaults) when the selection changes.
     Effect::new(move |_| {
@@ -260,7 +250,7 @@ pub fn TrainerView() -> impl IntoView {
         let ex = exercise.get_untracked();
         let frac = stroke_offset.get_untracked();
         spawn_local(async move {
-            let _ = ipc::call::<_, ()>(
+            if ipc::call::<_, ()>(
                 "set_setting",
                 &serde_json::json!({
                     "args": SettingArgs {
@@ -269,7 +259,11 @@ pub fn TrainerView() -> impl IntoView {
                     }
                 }),
             )
-            .await;
+            .await
+            .is_err()
+            {
+                error_msg.set("Смещение штриха: настройка не сохранена".to_string());
+            }
         });
     });
 
@@ -433,7 +427,7 @@ pub fn TrainerView() -> impl IntoView {
         flip_seq.update(|s| *s += 1);
         let value = if facing_front.get() { "front" } else { "back" };
         spawn_local(async move {
-            let _ = ipc::call::<_, ()>(
+            if ipc::call::<_, ()>(
                 "set_setting",
                 &serde_json::json!({
                     "args": SettingArgs {
@@ -442,7 +436,12 @@ pub fn TrainerView() -> impl IntoView {
                     }
                 }),
             )
-            .await;
+            .await
+            .is_err()
+            {
+                // The camera already switched; only the persistence failed.
+                error_msg.set("Камера: направление не сохранено".to_string());
+            }
         });
     });
 
@@ -453,12 +452,17 @@ pub fn TrainerView() -> impl IntoView {
         nnapi_on.update(|v| *v = !*v);
         let value = if nnapi_on.get() { "1" } else { "0" };
         spawn_local(async move {
+            let mut failed = false;
             // Re-enabling: clear the crash-guard marker so the device gets a
             // fresh NNAPI attempt instead of being forced back to CPU.
-            if value == "1" {
-                let _ = ipc::call::<_, ()>("clear_nnapi_crash_guard", &serde_json::json!({})).await;
+            if value == "1"
+                && ipc::call::<_, ()>("clear_nnapi_crash_guard", &serde_json::json!({}))
+                    .await
+                    .is_err()
+            {
+                failed = true;
             }
-            let _ = ipc::call::<_, ()>(
+            if ipc::call::<_, ()>(
                 "set_setting",
                 &serde_json::json!({
                     "args": SettingArgs {
@@ -467,13 +471,24 @@ pub fn TrainerView() -> impl IntoView {
                     }
                 }),
             )
-            .await;
+            .await
+            .is_err()
+            {
+                failed = true;
+            }
+            if failed {
+                // The toggle did not persist: put the UI back where it was so
+                // it never claims NPU while the detector runs on CPU.
+                nnapi_on.update(|v| *v = !*v);
+                error_msg.set("NNAPI: настройка не сохранена".to_string());
+            }
         });
     });
 
     // Cycle the inference thread pool (auto → 2 → 4) and persist the choice;
     // the pose slot rebuilds when it changes, so it applies live.
     let cycle_threads = Callback::new(move |_: ()| {
+        let prev = pose_threads.get();
         pose_threads.update(|v| {
             *v = match *v {
                 0 => 2,
@@ -483,7 +498,7 @@ pub fn TrainerView() -> impl IntoView {
         });
         let value = pose_threads.get().to_string();
         spawn_local(async move {
-            let _ = ipc::call::<_, ()>(
+            if ipc::call::<_, ()>(
                 "set_setting",
                 &serde_json::json!({
                     "args": SettingArgs {
@@ -492,13 +507,20 @@ pub fn TrainerView() -> impl IntoView {
                     }
                 }),
             )
-            .await;
+            .await
+            .is_err()
+            {
+                // Not persisted: keep the UI on the previous pool size.
+                pose_threads.set(prev);
+                error_msg.set("Пулы потоков: настройка не сохранена".to_string());
+            }
         });
     });
 
     // Toggle the pose model (Lightning 192 ↔ Thunder 256 INT8) and persist the
     // choice; the pose slot rebuilds when it changes, so it applies live.
     let cycle_model = Callback::new(move |_: ()| {
+        let prev = pose_thunder.get();
         pose_thunder.update(|v| *v = !*v);
         // The new model has a different keypoint geometry: invalidate the
         // detector, EMA and calibration samples on the next detection frame.
@@ -509,7 +531,7 @@ pub fn TrainerView() -> impl IntoView {
             "lightning"
         };
         spawn_local(async move {
-            let _ = ipc::call::<_, ()>(
+            if ipc::call::<_, ()>(
                 "set_setting",
                 &serde_json::json!({
                     "args": SettingArgs {
@@ -518,20 +540,21 @@ pub fn TrainerView() -> impl IntoView {
                     }
                 }),
             )
-            .await;
+            .await
+            .is_err()
+            {
+                // Not persisted: revert the model choice (the reset_seq bump
+                // rebuilds the detector with the restored value).
+                pose_thunder.set(prev);
+                reset_seq.update(|s| *s += 1);
+                error_msg.set("Модель позы: настройка не сохранена".to_string());
+            }
         });
     });
 
-    // "Поделиться логом": hand the diagnostic log to the OS share sheet (Web
-    // Share API); if the WebView has no share UI, fall back to the clipboard so
-    // the user can paste it into a messenger. Lets a whole session be sent for
-    // analysis without adb or root.
-    //
-    // Every API is probed before use: Tauri's WebView may lack `navigator.share`
-    // (no share UI) or run in a context where `navigator.clipboard` is absent,
-    // and calling a missing method would panic and kill the task silently. The
-    // last resort is the legacy `execCommand('copy')` on a detached textarea,
-    // which works even when the async clipboard API is blocked.
+    // "Поделиться логом": hand the diagnostic log out of the WebView
+    // (share sheet → clipboard → legacy copy); the fallback chain itself
+    // lives in `share.rs`.
     let share_log = Callback::new(move |_: ()| {
         let text = log_lines.get_untracked().join("\n");
         if text.is_empty() {
@@ -539,61 +562,17 @@ pub fn TrainerView() -> impl IntoView {
             return;
         }
         spawn_local(async move {
-            let Some(window) = web_sys::window() else {
-                return;
-            };
-            let nav = window.navigator();
-            let nav_js = nav.unchecked_ref::<JsValue>().clone();
-            let copied_msg =
-                || info.set("Лог скопирован в буфер обмена — вставь его в мессенджер".into());
-
-            // 1) Web Share API (system share sheet) — only if actually present.
-            let has_share = js_sys::Reflect::get(&nav_js, &JsValue::from_str("share"))
-                .ok()
-                .map(|v| v.is_function())
-                .unwrap_or(false);
-            if has_share {
-                let data = ShareData::new();
-                data.set_text(&text);
-                if JsFuture::from(nav.share_with_data(&data)).await.is_ok() {
-                    return;
+            match share_log_text(&text).await {
+                // The share sheet already showed the text to the user.
+                Some(ShareChannel::Shared) => {}
+                Some(ShareChannel::Copied) => {
+                    info.set("Лог скопирован в буфер обмена — вставь его в мессенджер".into());
                 }
+                None => error_msg.set(
+                    "Не удалось скопировать лог: меню «поделиться» и буфер обмена недоступны"
+                        .into(),
+                ),
             }
-
-            // 2) Modern clipboard API.
-            let has_clipboard = js_sys::Reflect::get(&nav_js, &JsValue::from_str("clipboard"))
-                .ok()
-                .map(|v| !v.is_undefined() && !v.is_null())
-                .unwrap_or(false);
-            if has_clipboard
-                && JsFuture::from(nav.clipboard().write_text(&text))
-                    .await
-                    .is_ok()
-            {
-                copied_msg();
-                return;
-            }
-
-            // 3) Legacy execCommand('copy') via a detached textarea.
-            if let Some(doc) = window.document()
-                && let Ok(el) = doc.create_element("textarea")
-                && let Some(ta) = el.dyn_ref::<web_sys::HtmlTextAreaElement>()
-            {
-                ta.set_value(&text);
-                ta.select();
-                let doc_js = doc.unchecked_ref::<JsValue>().clone();
-                if let Ok(exec) = js_sys::Reflect::get(&doc_js, &JsValue::from_str("execCommand"))
-                    && let Some(f) = exec.dyn_ref::<js_sys::Function>()
-                {
-                    let _ = f.call1(&doc_js, &JsValue::from_str("copy"));
-                }
-                copied_msg();
-                return;
-            }
-
-            error_msg.set(
-                "Не удалось скопировать лог: меню «поделиться» и буфер обмена недоступны".into(),
-            );
         });
     });
 
@@ -621,14 +600,20 @@ pub fn TrainerView() -> impl IntoView {
         info.set(String::new());
         sets_saved.set(0);
         // A fresh exercise session — drop the draft sets from previous measurements.
+        // Best-effort: if this fails the stale drafts simply reappear on the
+        // review screen, where they can be removed; erroring out at session
+        // start would be more confusing than the stale list.
         {
             let ex_clear = exercise.get();
             spawn_local(async move {
-                let _ = ipc::call::<_, ()>(
+                if let Err(e) = ipc::call::<_, ()>(
                     "clear_set_drafts",
                     &serde_json::json!({ "exerciseId": ex_clear }),
                 )
-                .await;
+                .await
+                {
+                    web_sys::console::error_1(&format!("clear_set_drafts: {e}").into());
+                }
             });
         }
         stage.set("Запрос камеры…".to_string());
@@ -1049,5 +1034,35 @@ pub fn TrainerView() -> impl IntoView {
                 />
             </Show>
         </div>
+    }
+}
+
+/// WebView version string for diagnostics, parsed from the user agent.
+fn webview_version_from(ua: &str) -> String {
+    match ua.find("Chrome/") {
+        Some(i) => {
+            let digits: String = ua[i + 7..]
+                .chars()
+                .take_while(|c| c.is_ascii_digit())
+                .collect();
+            format!("WebView: Chrome {digits}")
+        }
+        None => "WebView: неизвестен".to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::webview_version_from;
+
+    #[test]
+    fn webview_version_parses_chrome() {
+        let ua = "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/126.0.6612.141 Mobile Safari/537.36";
+        assert_eq!(webview_version_from(ua), "WebView: Chrome 126");
+    }
+
+    #[test]
+    fn webview_version_unknown_ua() {
+        assert_eq!(webview_version_from("wv"), "WebView: неизвестен");
     }
 }
