@@ -34,8 +34,7 @@ use crate::ipc;
 // Pure helpers and tuning constants live in `support` (kept testable without a
 // camera); the two items the TrainerView needs are re-exported.
 use support::{
-    AUTO_SAVE_MS, CALIB_MAX_SAMPLES, CALIB_SAMPLE_DRAIN, CALIB_SIDE_DOMINANCE, CALIB_SIDE_MARGIN,
-    FRAME_LOG_INTERVAL_MS, LOG_FLUSH_INTERVAL_MS, MIN_INFER_INTERVAL_MS, NO_POSE_GRACE_FRAMES,
+    AUTO_SAVE_MS, CalibSession, DiagLog, MIN_INFER_INTERVAL_MS, NO_POSE_GRACE_FRAMES,
     SIDE_MOTION_DECAY, approach_guard_enabled, arm_dbg, side_label, timing_ema,
 };
 pub use support::{CALIB_REPS_NEEDED, calibration_min_amplitude};
@@ -97,6 +96,20 @@ pub struct LoopSignals {
     /// where the joint angle is measured parallel to the limb's swing and stops
     /// reflecting the movement — drives the over-camera warning banner.
     pub view_warning: RwSignal<bool>,
+}
+
+/// Mirror a flushed diagnostic chunk into the console and the capped UI signal
+/// (the backend IPC write stays with the caller).
+fn mirror_log_chunk(chunk: &str, log_lines: RwSignal<Vec<String>>) {
+    web_sys::console::log_1(&JsValue::from_str(&format!("[bandlog-trainer] {chunk}")));
+    log_lines.update(|lines| {
+        lines.extend(chunk.lines().map(String::from));
+        const MAX_LOG_LINES: usize = 2000;
+        if lines.len() > MAX_LOG_LINES {
+            let excess = lines.len() - MAX_LOG_LINES;
+            lines.drain(..excess);
+        }
+    });
 }
 
 /// Start the camera and run the detection loop until it is stopped.
@@ -188,25 +201,9 @@ pub async fn run_detection_loop(
         detector.set_gate(VectorGate::new(anchor, gate_ratio(anchor)));
     }
     let mut cycle = CycleCounter::new();
-    let mut calib_min = f32::MAX;
-    let mut calib_max = f32::MIN;
-    // Paired calibration: cumulative motion per side (index 0 = left, 1 = right)
-    // picks the working arm — a stationary arm must not pollute the range.
-    let mut calib_cum = [0.0f32; 2];
-    let mut calib_side: Option<Side> = None;
-    // Raw smoothed angles of the calibration session — the thresholds are
-    // computed from percentiles + a reachability guard over these.
-    let mut calib_angles: Vec<f32> = Vec::new();
-    // Truncation accounting for the calibration session: how many frames had a
-    // working side, and how many of those had the limb outside the frame. A
-    // high out-of-frame share means the observed range is compressed (the top
-    // of the movement is cut off), so the calibration must be rejected.
-    let mut calib_frames = 0u32;
-    let mut calib_oof = 0u32;
-    // Frames whose body scale marked the person as too close to the camera
-    // (the limb fills the frame → perspective-garbage angles). A high share
-    // rejects the calibration the same way truncation does.
-    let mut calib_close = 0u32;
+    // Guided-calibration session state (range, samples, quality shares,
+    // working side) — lives in `CalibSession` (see support.rs).
+    let mut calib = CalibSession::new();
     // Consecutive frames without a usable angle (see NO_POSE_GRACE_FRAMES).
     let mut miss_streak = 0u32;
     let mut was_calibrating = calibrating.get();
@@ -230,10 +227,9 @@ pub async fn run_detection_loop(
     // Diagnostic log: per-frame signals + events, buffered and flushed to the
     // backend (trainer_log.txt) and the console about once a second. Lets a
     // whole session (e.g. 10 reps one arm then 10 the other) be analysed
-    // afterwards without photographing the screen mid-rep.
-    let mut log_buf: Vec<String> = Vec::new();
-    let mut last_flush = js_now();
-    let mut last_frame_log = 0.0f64;
+    // afterwards without photographing the screen mid-rep. Buffering and
+    // flush timing live in `DiagLog` (see support.rs).
+    let mut diag_log = DiagLog::new(js_now());
     // Pipeline timings (ms) as EMAs: capture (canvas draw + JPEG encode) and
     // the IPC round trip (base64 in, backend decode + inference out). Shows on
     // a slow device which stage owns the frame budget before we optimise it.
@@ -262,15 +258,9 @@ pub async fn run_detection_loop(
     macro_rules! reset_calibration_samples {
         () => {{
             cycle.reset();
-            calib_min = f32::MAX;
-            calib_max = f32::MIN;
-            calib_cum = [0.0; 2];
-            calib_angles.clear();
+            calib.reset_samples();
             calib_samples.set(Vec::new());
             calib_range.set(None);
-            calib_frames = 0;
-            calib_oof = 0;
-            calib_close = 0;
             calib_reps.set(0);
             calib_trunc_frac.set(0.0);
             calib_close_frac.set(0.0);
@@ -280,8 +270,14 @@ pub async fn run_detection_loop(
 
     macro_rules! reset_calibration_session {
         () => {{
-            reset_calibration_samples!();
-            calib_side = None;
+            cycle.reset();
+            calib.reset_session();
+            calib_samples.set(Vec::new());
+            calib_range.set(None);
+            calib_reps.set(0);
+            calib_trunc_frac.set(0.0);
+            calib_close_frac.set(0.0);
+            miss_streak = 0;
         }};
     }
 
@@ -420,7 +416,7 @@ pub async fn run_detection_loop(
                     if warned != view_warning.get_untracked() {
                         view_warning.set(warned);
                         if warned {
-                            log_buf.push(format!(
+                            diag_log.push(format!(
                                 "t={:.1} VIEW warning: camera on body axis — joint angle unreliable, move the camera to the side\n",
                                 js_now() / 1000.0
                             ));
@@ -475,66 +471,51 @@ pub async fn run_detection_loop(
                         // narrow range; instead follow the side with more cumulative
                         // motion — the same idea the paired counting uses.
                         let (angle, calib_scale) = if def.pair {
-                            let prev_calib_side = calib_side;
                             let (l_raw, r_raw) = joint_angles_both(def, &kps);
                             let prev_l = left_ema.value();
                             let prev_r = right_ema.value();
                             let l_sm = l_raw.map(|(a, _)| left_ema.update(a));
                             let r_sm = r_raw.map(|(a, _)| right_ema.update(a));
-                            if let (Some(l), Some(p)) = (l_sm, prev_l) {
-                                calib_cum[0] += (l - p).abs();
-                            }
-                            if let (Some(r), Some(p)) = (r_sm, prev_r) {
-                                calib_cum[1] += (r - p).abs();
-                            }
+                            let l_move = match (l_sm, prev_l) {
+                                (Some(l), Some(p)) => (l - p).abs(),
+                                _ => 0.0,
+                            };
+                            let r_move = match (r_sm, prev_r) {
+                                (Some(r), Some(p)) => (r - p).abs(),
+                                _ => 0.0,
+                            };
                             // Pick the working arm by CLEAR dominance of its
-                            // cumulative motion, not by a bare majority: the
-                            // resting arm's keypoint noise would otherwise pick a
-                            // side during the first frames (before the press
-                            // starts) and collect the wrong arm's range. A near-
-                            // tie keeps the current side instead of flipping (a
-                            // flip resets the collected samples). The working arm
-                            // sweeps a large range and quickly dominates the
-                            // resting arm's noise.
-                            if calib_cum[0]
-                                > calib_cum[1] * CALIB_SIDE_DOMINANCE + CALIB_SIDE_MARGIN
-                            {
-                                calib_side = Some(Side::Left);
-                            } else if calib_cum[1]
-                                > calib_cum[0] * CALIB_SIDE_DOMINANCE + CALIB_SIDE_MARGIN
-                            {
-                                calib_side = Some(Side::Right);
-                            }
+                            // cumulative motion (inside `CalibSession`), not by a
+                            // bare majority: the resting arm's keypoint noise
+                            // would otherwise pick a side during the first frames
+                            // (before the press starts) and collect the wrong
+                            // arm's range. A near-tie keeps the current side
+                            // instead of flipping (a flip resets the collected
+                            // samples).
+                            let side_switched = calib.update_side(l_move, r_move);
                             // The working side switched mid-calibration: the
                             // samples of the other arm would pollute the
                             // range — restart the collection on the new side.
-                            if calib_side != prev_calib_side && calib_side.is_some() {
+                            if side_switched {
                                 reset_calibration_samples!();
                                 left_ema.reset();
                                 right_ema.reset();
                                 approach.reset();
                             }
-                            if let Some(s) = calib_side {
-                                calib_frames += 1;
-                                if side_out_of_frame(def, &kps, s) {
-                                    calib_oof += 1;
-                                }
+                            if let Some(s) = calib.side() {
+                                calib.note_frame(side_out_of_frame(def, &kps, s));
                             }
-                            let trunc_now = if calib_frames > 0 {
-                                calib_oof as f32 / calib_frames as f32
-                            } else {
-                                0.0
-                            };
+                            let trunc_now = calib.trunc_frac();
                             dbg_pair.set(format!(
                                 "Л {} | П {} | cum Л{:.0}/П{:.0} | выб: {} | обрез {:.0}%",
                                 arm_dbg(&l_raw, l_sm),
                                 arm_dbg(&r_raw, r_sm),
-                                calib_cum[0],
-                                calib_cum[1],
-                                side_label(calib_side),
+                                calib.cum()[0],
+                                calib.cum()[1],
+                                side_label(calib.side()),
                                 trunc_now * 100.0
                             ));
-                            match calib_side {
+                            match calib.side() {
                                 Some(Side::Left) => (l_sm, l_raw.map(|(_, s)| s)),
                                 Some(Side::Right) => (r_sm, r_raw.map(|(_, s)| s)),
                                 None => (None, None),
@@ -543,27 +524,16 @@ pub async fn run_detection_loop(
                             let (reading, side) = joint_angle_locked(def, &kps, locked_side);
                             locked_side = side;
                             if let Some(s) = side {
-                                calib_frames += 1;
-                                if side_out_of_frame(def, &kps, s) {
-                                    calib_oof += 1;
-                                }
+                                calib.note_frame(side_out_of_frame(def, &kps, s));
                             }
                             let scale = reading.map(|(_, s)| s);
                             (reading.map(|(a, _)| a), scale)
                         };
-                        calib_trunc_frac.set(if calib_frames > 0 {
-                            calib_oof as f32 / calib_frames as f32
-                        } else {
-                            0.0
-                        });
+                        calib_trunc_frac.set(calib.trunc_frac());
                         if calib_scale.is_some_and(|sc| too_close(def, sc)) {
-                            calib_close += 1;
+                            calib.note_close();
                         }
-                        calib_close_frac.set(if calib_frames > 0 {
-                            calib_close as f32 / calib_frames as f32
-                        } else {
-                            0.0
-                        });
+                        calib_close_frac.set(calib.close_frac());
                         if let Some(angle) = angle {
                             miss_streak = 0;
                             // For knee exercises the body scale changes with the
@@ -585,18 +555,13 @@ pub async fn run_detection_loop(
                                 } else {
                                     angle_ema.update(angle)
                                 };
-                                calib_min = calib_min.min(angle);
-                                calib_max = calib_max.max(angle);
-                                calib_range.set(Some((calib_min, calib_max)));
+                                calib.push_angle(angle);
+                                calib_range.set(Some(calib.range()));
                                 live_angle.set(Some(angle));
-                                // Bound the retained sample set. Drain in
-                                // chunks rather than removing one element per
-                                // frame; thresholds remain percentile-based.
-                                if calib_angles.len() >= CALIB_MAX_SAMPLES {
-                                    calib_angles.drain(..CALIB_SAMPLE_DRAIN);
-                                }
-                                calib_angles.push(angle);
-                                calib_samples.set(calib_angles.clone());
+                                // The sample buffer is bounded inside
+                                // `CalibSession` (drained in chunks); the UI
+                                // mirror gets a snapshot.
+                                calib_samples.set(calib.samples().to_vec());
                                 if cycle.update(angle) {
                                     calib_reps.set(cycle.reps());
                                     if cycle.reps() >= CALIB_REPS_NEEDED {
@@ -606,24 +571,25 @@ pub async fn run_detection_loop(
                                         // keypoint dips must not strand the thresholds
                                         // in unreachable gaps.
                                         let (down, up) =
-                                            calibrate_thresholds(&calib_angles, margin);
-                                        let mut sorted_calib = calib_angles.clone();
+                                            calibrate_thresholds(calib.samples(), margin);
+                                        let mut sorted_calib = calib.samples().to_vec();
                                         sorted_calib.sort_by(|a, b| {
                                             a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal)
                                         });
                                         let cn = sorted_calib.len();
                                         let p5 = sorted_calib[(cn - 1) * 5 / 100];
                                         let p95 = sorted_calib[(cn - 1) * 95 / 100];
-                                        log_buf.push(format!(
+                                        let (cmin, cmax) = calib.range();
+                                        diag_log.push(format!(
                                             "t={:.1} CALIB side {} n={} range [{:.0}°…{:.0}°] p5/p95 [{:.0}°/{:.0}°] amp {:.0}° → thr {:.0}/{:.0} margin {:.0}\n",
                                             js_now() / 1000.0,
                                             side_label(locked_side),
                                             cn,
-                                            calib_min,
-                                            calib_max,
+                                            cmin,
+                                            cmax,
                                             p5,
                                             p95,
-                                            calib_max - calib_min,
+                                            cmax - cmin,
                                             down,
                                             up,
                                             margin,
@@ -637,16 +603,8 @@ pub async fn run_detection_loop(
                                         // comparing the band against the exercise
                                         // defaults, which false-rejects a genuine
                                         // shallow/deep form.
-                                        let trunc_frac = if calib_frames > 0 {
-                                            calib_oof as f32 / calib_frames as f32
-                                        } else {
-                                            0.0
-                                        };
-                                        let close_frac = if calib_frames > 0 {
-                                            calib_close as f32 / calib_frames as f32
-                                        } else {
-                                            0.0
-                                        };
+                                        let trunc_frac = calib.trunc_frac();
+                                        let close_frac = calib.close_frac();
                                         // Robust (p5/p95) amplitude, not raw min/max:
                                         // transient keypoint strays inflate the raw range
                                         // and let a session that never held its full range
@@ -655,8 +613,8 @@ pub async fn run_detection_loop(
                                         // 29°). The thresholds are placed from these same
                                         // percentiles, so the guard now judges the range
                                         // the thresholds are actually built from.
-                                        let observed_amp = robust_amplitude(&calib_angles)
-                                            .unwrap_or(calib_max - calib_min);
+                                        let observed_amp = robust_amplitude(calib.samples())
+                                            .unwrap_or(cmax - cmin);
                                         let min_amp = calibration_min_amplitude(def);
                                         let amplitude_ok = observed_amp >= min_amp;
                                         if amplitude_ok && trunc_frac <= 0.25 && close_frac <= 0.25
@@ -687,7 +645,7 @@ pub async fn run_detection_loop(
                                                     was_calibrating = false;
                                                     info.set(format!(
                                                         "Калибровка сохранена: диапазон [{:.0}°…{:.0}°] → пороги {:.0}°/{:.0}°",
-                                                        calib_min, calib_max, down, up
+                                                        cmin, cmax, down, up
                                                     ));
                                                 }
                                                 Err(e) => {
@@ -780,8 +738,7 @@ pub async fn run_detection_loop(
                         ));
                         // Diagnostic: throttled (~5 Hz) per-frame state line.
                         let t_log = js_now();
-                        if t_log - last_frame_log >= FRAME_LOG_INTERVAL_MS {
-                            last_frame_log = t_log;
+                        if diag_log.frame_log_due(t_log) {
                             let (eff_d, eff_u) = stroke_offset_band(
                                 down_thr.get_untracked(),
                                 up_thr.get_untracked(),
@@ -790,7 +747,7 @@ pub async fn run_detection_loop(
                             let openness = torso_openness(&kps)
                                 .map(|o| format!("{:.2}", o))
                                 .unwrap_or_else(|| "—".to_string());
-                            log_buf.push(format!(
+                            diag_log.push(format!(
                                 "t={:.1} L {} m{:.2} | P {} m{:.2} | act {} lock {} | ph {} reps {} | thr {}/{} eff {}/{} torso {} gs{} cap{:.0} ipc{:.0}\n",
                                 t_log / 1000.0,
                                 arm_dbg(&l_raw, l_sm),
@@ -871,7 +828,7 @@ pub async fn run_detection_loop(
                         };
                         if let Some(side) = active {
                             if Some(side) != last_side {
-                                log_buf.push(format!(
+                                diag_log.push(format!(
                                     "t={:.1} SIDE {}→{}\n",
                                     js_now() / 1000.0,
                                     side_label(last_side),
@@ -921,7 +878,7 @@ pub async fn run_detection_loop(
                                     detector.invalidate_gate();
                                     if approach.resetting() {
                                         if detector.phase() == Phase::Down {
-                                            log_buf.push(format!(
+                                            diag_log.push(format!(
                                                 "t={:.1} RESET approach side {} (scale drift, attempt discarded)\n",
                                                 js_now() / 1000.0,
                                                 side_label(active)
@@ -950,7 +907,7 @@ pub async fn run_detection_loop(
                                     detector.update(angle, now as u64);
                                     let after = detector.reps();
                                     if after > before {
-                                        log_buf.push(format!(
+                                        diag_log.push(format!(
                                             "t={:.1} REP {} side {}\n",
                                             js_now() / 1000.0,
                                             after,
@@ -963,7 +920,7 @@ pub async fn run_detection_loop(
                                         // An attempt was discarded without counting (bottom
                                         // timeout or a gated ascent) — log it so missed reps
                                         // are diagnosable.
-                                        log_buf.push(format!(
+                                        diag_log.push(format!(
                                             "t={:.1} LOST side {} (Down→Top, no rep)\n",
                                             js_now() / 1000.0,
                                             side_label(Some(side))
@@ -1002,14 +959,13 @@ pub async fn run_detection_loop(
                             live_angle.set(Some(smooth));
                             // Diagnostic: throttled (~5 Hz) per-frame state line.
                             let t_log = js_now();
-                            if t_log - last_frame_log >= FRAME_LOG_INTERVAL_MS {
-                                last_frame_log = t_log;
+                            if diag_log.frame_log_due(t_log) {
                                 let (eff_d, eff_u) = stroke_offset_band(
                                     down_thr.get_untracked(),
                                     up_thr.get_untracked(),
                                     stroke_offset.get_untracked(),
                                 );
-                                log_buf.push(format!(
+                                diag_log.push(format!(
                                     "t={:.1} side {} {:.0}→{:.0}° sc{:.3} | ph {} reps {} | thr {}/{} eff {}/{} gs{} cap{:.0} ipc{:.0}\n",
                                     t_log / 1000.0,
                                     side_label(side),
@@ -1158,18 +1114,9 @@ pub async fn run_detection_loop(
 
         // Flush the diagnostic log about once a second (backend file + console).
         let t_flush = js_now();
-        if !log_buf.is_empty() && t_flush - last_flush >= LOG_FLUSH_INTERVAL_MS {
-            let chunk: String = log_buf.drain(..).collect();
-            last_flush = t_flush;
-            web_sys::console::log_1(&JsValue::from_str(&format!("[bandlog-trainer] {chunk}")));
-            log_lines.update(|lines| {
-                lines.extend(chunk.lines().map(String::from));
-                const MAX_LOG_LINES: usize = 2000;
-                if lines.len() > MAX_LOG_LINES {
-                    let excess = lines.len() - MAX_LOG_LINES;
-                    lines.drain(..excess);
-                }
-            });
+        if diag_log.flush_due(t_flush) {
+            let chunk = diag_log.drain_chunk(t_flush);
+            mirror_log_chunk(&chunk, log_lines);
             // Best-effort: diagnostics must never break the detection loop.
             let _ = ipc::call::<_, ()>("trainer_log", &serde_json::json!({ "text": chunk })).await;
         }
@@ -1184,17 +1131,8 @@ pub async fn run_detection_loop(
     }
 
     // Final diagnostic-log flush (the loop has ended).
-    if !log_buf.is_empty() {
-        let chunk: String = log_buf.drain(..).collect();
-        web_sys::console::log_1(&JsValue::from_str(&format!("[bandlog-trainer] {chunk}")));
-        log_lines.update(|lines| {
-            lines.extend(chunk.lines().map(String::from));
-            const MAX_LOG_LINES: usize = 2000;
-            if lines.len() > MAX_LOG_LINES {
-                let excess = lines.len() - MAX_LOG_LINES;
-                lines.drain(..excess);
-            }
-        });
+    if let Some(chunk) = diag_log.drain_final() {
+        mirror_log_chunk(&chunk, log_lines);
         // Best-effort: diagnostics must never break the detection loop.
         let _ = ipc::call::<_, ()>("trainer_log", &serde_json::json!({ "text": chunk })).await;
     }
