@@ -5,6 +5,8 @@
 //! spawns the task, while all the loop logic lives here. The pure helpers
 //! (timing, debug formatting, calibration amplitude rules) live in `support`.
 
+mod commit;
+mod signals;
 mod support;
 
 use leptos::prelude::*;
@@ -13,11 +15,10 @@ use wasm_bindgen::prelude::*;
 use web_sys::{HtmlCanvasElement, HtmlVideoElement, MediaStream};
 
 use bandlog_core::filters::{DEFAULT_CONFIRM_FRAMES, Ema};
-use bandlog_core::model::{PoseConfigArgs, PoseConfigView, SaveSetDraftArgs, SetDraftView};
+use bandlog_core::model::{SaveSetDraftArgs, SetDraftView};
 use bandlog_core::rep_counter::{
     ApproachGuard, AxisViewGuard, CycleCounter, Phase, RepConfig, RepDetector, Side, VectorGate,
-    active_side_locked, calibrate_thresholds, clamp_calib_margin, gate_ratio, robust_amplitude,
-    stroke_offset_band,
+    active_side_locked, gate_ratio, stroke_offset_band,
 };
 
 use super::camera::{
@@ -33,70 +34,14 @@ use crate::ipc;
 
 // Pure helpers and tuning constants live in `support` (kept testable without a
 // camera); the two items the TrainerView needs are re-exported.
+use commit::{CalibrationCommit, commit_calibration};
 use support::{
     AUTO_SAVE_MS, CalibSession, DiagLog, MIN_INFER_INTERVAL_MS, NO_POSE_GRACE_FRAMES,
     SIDE_MOTION_DECAY, approach_guard_enabled, arm_dbg, side_label, timing_ema,
 };
 pub use support::{CALIB_REPS_NEEDED, calibration_min_amplitude};
 
-/// Signals read and written by the detection loop.
-pub struct LoopSignals {
-    pub running: RwSignal<bool>,
-    pub stream_sig: RwSignal<Option<JsValue>>,
-    pub status: RwSignal<Status>,
-    pub error_msg: RwSignal<String>,
-    pub reps: RwSignal<u32>,
-    pub phase: RwSignal<Phase>,
-    /// Smoothed angle of the side the detector currently watches (UI readout).
-    pub live_angle: RwSignal<Option<f32>>,
-    pub fps: RwSignal<u32>,
-    pub calibrating: RwSignal<bool>,
-    /// True while a manual/auto calibration save is in flight. The detection
-    /// loop pauses collection so samples cannot change under the save.
-    pub calib_finishing: RwSignal<bool>,
-    pub calib_reps: RwSignal<u32>,
-    pub calib_range: RwSignal<Option<(f32, f32)>>,
-    /// Raw smoothed angle samples of the current calibration session —
-    /// mirrored to a signal so the manual "Готово" path can compute the
-    /// thresholds from percentiles (same as the auto-finish).
-    pub calib_samples: RwSignal<Vec<f32>>,
-    /// Share of calibration frames whose working limb was truncated at the
-    /// frame edge (0..1) — mirrored to a signal so the manual "Готово" path
-    /// can reject a garbage calibration the same way the auto-finish does.
-    pub calib_trunc_frac: RwSignal<f32>,
-    /// Share of calibration frames whose body scale marked the person as too
-    /// close to the camera (0..1) — mirrored to a signal for the manual path.
-    pub calib_close_frac: RwSignal<f32>,
-    /// Debug readout for paired exercises: both arms' raw→smoothed angle and
-    /// body scale, the side the detector/calibration currently follows, and
-    /// (during calibration) the per-side cumulative motion and truncation
-    /// share. Surfaced in the UI to inspect which arm is being picked and
-    /// whether its pose signal is sane.
-    pub dbg_pair: RwSignal<String>,
-    /// Rolling diagnostic log (capped) surfaced in the UI so a session can be
-    /// reviewed/photographed after the fact; also written to the backend file.
-    pub log_lines: RwSignal<Vec<String>>,
-    pub calib_countdown: RwSignal<u8>,
-    pub down_thr: RwSignal<f32>,
-    pub up_thr: RwSignal<f32>,
-    /// Per-exercise calibration margin (degrees), persisted in pose_config.
-    pub calib_margin: RwSignal<f32>,
-    /// Manual runtime offset (fraction of the calibrated band): shifts the
-    /// effective `down` threshold toward `up` so short-amplitude reps still
-    /// count. Applied on top of the saved thresholds, persisted per exercise.
-    pub stroke_offset: RwSignal<f32>,
-    pub reset_seq: RwSignal<u32>,
-    pub sets_saved: RwSignal<u32>,
-    /// Incremented every time a rep is counted — drives the green-check overlay.
-    pub rep_pulse: RwSignal<u32>,
-    pub info: RwSignal<String>,
-    pub facing_front: RwSignal<bool>,
-    pub flip_seq: RwSignal<u32>,
-    /// True while the camera sits on the body's long axis (head/feet-on view),
-    /// where the joint angle is measured parallel to the limb's swing and stops
-    /// reflecting the movement — drives the over-camera warning banner.
-    pub view_warning: RwSignal<bool>,
-}
+pub use signals::LoopSignals;
 
 /// Mirror a flushed diagnostic chunk into the console and the capped UI signal
 /// (the backend IPC write stays with the caller).
@@ -110,6 +55,45 @@ fn mirror_log_chunk(chunk: &str, log_lines: RwSignal<Vec<String>>) {
             lines.drain(..excess);
         }
     });
+}
+
+/// Tear down the current camera stream and open a new one for `facing_front`.
+/// Returns `Err` (having set `error_msg`) when the camera cannot be opened;
+/// the caller then skips the frame. On success the caller owns resetting the
+/// detection state (EMAs, guards, calibration) before the next frame.
+async fn rebuild_camera_stream(
+    stream_sig: RwSignal<Option<JsValue>>,
+    video: &HtmlVideoElement,
+    error_msg: RwSignal<String>,
+    running: RwSignal<bool>,
+    facing_front: RwSignal<bool>,
+) -> Result<(), String> {
+    // Stop the old stream's tracks so the device is released.
+    if let Some(v) = stream_sig.get()
+        && let Ok(old) = v.dyn_into::<MediaStream>()
+    {
+        let tracks = old.get_tracks();
+        for i in 0..tracks.length() {
+            if let Some(t) = tracks.get(i).dyn_ref::<web_sys::MediaStreamTrack>() {
+                t.stop();
+            }
+        }
+    }
+    stream_sig.set(None);
+    let new_stream = match open_camera(facing_front.get()).await {
+        Ok(s) => s,
+        Err(e) => {
+            error_msg.set(format!("камера: {e}"));
+            return Err("камера недоступна".into());
+        }
+    };
+    video.set_src_object(Some(&new_stream));
+    if let Err(e) = video.play() {
+        error_msg.set(format!("play(): {e:?}"));
+    }
+    stream_sig.set(Some(new_stream.unchecked_ref::<JsValue>().clone()));
+    wait_video_ready(video, running).await;
+    Ok(())
 }
 
 /// Start the camera and run the detection loop until it is stopped.
@@ -316,30 +300,12 @@ pub async fn run_detection_loop(
         // Camera switch: rebuild the stream when facing changes.
         if flip_seq.get_untracked() != last_flip {
             last_flip = flip_seq.get_untracked();
-            if let Some(v) = stream_sig.get()
-                && let Ok(old) = v.dyn_into::<MediaStream>()
+            if rebuild_camera_stream(stream_sig, &video, error_msg, running, facing_front)
+                .await
+                .is_err()
             {
-                let tracks = old.get_tracks();
-                for i in 0..tracks.length() {
-                    if let Some(t) = tracks.get(i).dyn_ref::<web_sys::MediaStreamTrack>() {
-                        t.stop();
-                    }
-                }
+                continue;
             }
-            stream_sig.set(None);
-            let new_stream = match open_camera(facing_front.get()).await {
-                Ok(s) => s,
-                Err(e) => {
-                    error_msg.set(format!("камера: {e}"));
-                    continue;
-                }
-            };
-            video.set_src_object(Some(&new_stream));
-            if let Err(e) = video.play() {
-                error_msg.set(format!("play(): {e:?}"));
-            }
-            stream_sig.set(Some(new_stream.unchecked_ref::<JsValue>().clone()));
-            wait_video_ready(&video, running).await;
             last_video_time = -1.0;
             angle_ema.reset();
             left_ema.reset();
@@ -565,122 +531,28 @@ pub async fn run_detection_loop(
                                 if cycle.update(angle) {
                                     calib_reps.set(cycle.reps());
                                     if cycle.reps() >= CALIB_REPS_NEEDED {
-                                        let margin =
-                                            clamp_calib_margin(calib_margin.get_untracked());
-                                        // Percentiles + reachability guard: transient
-                                        // keypoint dips must not strand the thresholds
-                                        // in unreachable gaps.
-                                        let (down, up) =
-                                            calibrate_thresholds(calib.samples(), margin);
-                                        let mut sorted_calib = calib.samples().to_vec();
-                                        sorted_calib.sort_by(|a, b| {
-                                            a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal)
-                                        });
-                                        let cn = sorted_calib.len();
-                                        let p5 = sorted_calib[(cn - 1) * 5 / 100];
-                                        let p95 = sorted_calib[(cn - 1) * 95 / 100];
-                                        let (cmin, cmax) = calib.range();
-                                        diag_log.push(format!(
-                                            "t={:.1} CALIB side {} n={} range [{:.0}°…{:.0}°] p5/p95 [{:.0}°/{:.0}°] amp {:.0}° → thr {:.0}/{:.0} margin {:.0}\n",
-                                            js_now() / 1000.0,
-                                            side_label(locked_side),
-                                            cn,
-                                            cmin,
-                                            cmax,
-                                            p5,
-                                            p95,
-                                            cmax - cmin,
-                                            down,
-                                            up,
-                                            margin,
-                                        ));
-                                        // Truncation gate: if the working limb was
-                                        // outside the frame in a significant share of
-                                        // frames, the observed range is compressed (the
-                                        // top of the movement is cut off) and these
-                                        // thresholds would strand the counter — reject.
-                                        // This is a reliable garbage signal, unlike
-                                        // comparing the band against the exercise
-                                        // defaults, which false-rejects a genuine
-                                        // shallow/deep form.
-                                        let trunc_frac = calib.trunc_frac();
-                                        let close_frac = calib.close_frac();
-                                        // Robust (p5/p95) amplitude, not raw min/max:
-                                        // transient keypoint strays inflate the raw range
-                                        // and let a session that never held its full range
-                                        // pass (observed in the field: raw 97° from stray
-                                        // 70° dips over a sustained 135–164° band — robust
-                                        // 29°). The thresholds are placed from these same
-                                        // percentiles, so the guard now judges the range
-                                        // the thresholds are actually built from.
-                                        let observed_amp = robust_amplitude(calib.samples())
-                                            .unwrap_or(cmax - cmin);
-                                        let min_amp = calibration_min_amplitude(def);
-                                        let amplitude_ok = observed_amp >= min_amp;
-                                        if amplitude_ok && trunc_frac <= 0.25 && close_frac <= 0.25
-                                        {
-                                            calib_finishing.set(true);
-                                            cycle.reset();
-                                            detector.restart();
-                                            reps.set(0);
-                                            let saved = ipc::call::<_, PoseConfigView>(
-                                                "save_pose_config",
-                                                &serde_json::json!({
-                                                    "args": PoseConfigArgs {
-                                                        exercise_id: exercise_id.clone(),
-                                                        down_threshold: down,
-                                                        up_threshold: up,
-                                                        calib_margin: margin,
-                                                    }
-                                                }),
-                                            )
-                                            .await;
-                                            calib_finishing.set(false);
-                                            match saved {
-                                                Ok(_) => {
-                                                    down_thr.set(down);
-                                                    up_thr.set(up);
-                                                    calib_margin.set(margin);
-                                                    calibrating.set(false);
-                                                    was_calibrating = false;
-                                                    info.set(format!(
-                                                        "Калибровка сохранена: диапазон [{:.0}°…{:.0}°] → пороги {:.0}°/{:.0}°",
-                                                        cmin, cmax, down, up
-                                                    ));
-                                                }
-                                                Err(e) => {
-                                                    error_msg
-                                                        .set(format!("сохранение калибровки: {e}"));
-                                                    // Keep the session active, but require
-                                                    // fresh reps before another save attempt.
-                                                    cycle.reset();
-                                                    detector.restart();
-                                                    reps.set(0);
-                                                }
-                                            }
-                                        } else {
-                                            if !amplitude_ok {
-                                                info.set(format!(
-                                                    "Калибровка не сохранена: амплитуда {:.0}° меньше требуемой {:.0}° — выполняйте повторения с полной амплитудой, до верхнего и нижнего конца.",
-                                                    observed_amp, min_amp
-                                                ));
-                                            } else if close_frac > 0.25 {
-                                                info.set(format!(
-                                                    "Калибровка не сохранена: вы слишком близко к камере ({:.0}% кадров) — рука заполняет кадр, углы искажены перспективой. Отойдите на 2–3 метра, чтобы тело целиком помещалось в кадр.",
-                                                    close_frac * 100.0
-                                                ));
-                                            } else {
-                                                info.set(format!(
-                                                    "Калибровка не сохранена: рабочая рука выходит за кадр в {:.0}% кадров — амплитуда обрезана. Отойдите на 2–3 метра от камеры, чтобы вся амплитуда движения помещалась в кадр с запасом.",
-                                                    trunc_frac * 100.0
-                                                ));
-                                            }
-                                            calibrating.set(false);
-                                            was_calibrating = false;
-                                            cycle.reset();
-                                            detector.restart();
-                                            reps.set(0);
-                                        }
+                                        commit_calibration(&mut CalibrationCommit {
+                                            def,
+                                            exercise_id: &exercise_id,
+                                            calib: &calib,
+                                            locked_side,
+                                            cycle: &mut cycle,
+                                            detector: &mut detector,
+                                            diag_log: &mut diag_log,
+                                            calib_finishing,
+                                            calibrating,
+                                            reps,
+                                            down_thr,
+                                            up_thr,
+                                            calib_margin,
+                                            info,
+                                            error_msg,
+                                        })
+                                        .await;
+                                        // The commit ends the session on success/reject and
+                                        // keeps it active on an IPC error; resync the
+                                        // transition tracker from the actual state.
+                                        was_calibrating = calibrating.get_untracked();
                                     }
                                 }
                             }
