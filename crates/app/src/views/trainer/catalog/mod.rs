@@ -3,7 +3,12 @@
 
 use super::camera::{KeyPoint, MIN_SCORE};
 use super::enums::Joint;
-use bandlog_core::rep_counter::{CountAt, GateAnchor, Side, angle_deg, keypoint_in_frame};
+use bandlog_core::rep_counter::{
+    CountAt, GateAnchor, GateConfig, Side, angle_deg, keypoint_in_frame,
+};
+
+mod exercise;
+pub use exercise::ExerciseDef;
 
 // Knee angle (hip/knee/ankle).
 const L_HIP: usize = 11;
@@ -19,39 +24,6 @@ const L_WRIST: usize = 9;
 const R_SHOULDER: usize = 6;
 const R_ELBOW: usize = 8;
 const R_WRIST: usize = 10;
-
-/// An exercise available in the trainer: joint, paired-ness and default thresholds.
-#[derive(Clone, Copy)]
-pub struct ExerciseDef {
-    pub id: &'static str,
-    pub name: &'static str,
-    /// Positioning recommendation shown in the pre-start modal.
-    pub hint: &'static str,
-    pub joint: Joint,
-    /// paired (one-sided): one arm, then the other;
-    /// counting follows the active arm, the set records the sum.
-    pub pair: bool,
-    /// Which phase completes a repetition: the pull (flexion-loaded
-    /// exercises — rows, curls) or the push / stand-up (extension-loaded —
-    /// presses, squats). See `bandlog_core::rep_counter::CountAt`.
-    pub count_at: CountAt,
-    /// Hard auxiliary gate: the body anchor the working hand must travel
-    /// toward for the rep to count (see
-    /// `bandlog_core::rep_counter::VectorGate`). `None` = no vector gate
-    /// (presses, legs): the angle hysteresis is the signature.
-    pub gate: Option<GateAnchor>,
-    pub default_down: f32,
-    pub default_up: f32,
-}
-
-impl ExerciseDef {
-    pub fn joint_label(&self) -> &'static str {
-        match self.joint {
-            Joint::Knee => "колено",
-            Joint::Elbow => "локоть",
-        }
-    }
-}
 
 pub const EXERCISES: &[ExerciseDef] = &[
     // Legs (knee angle)
@@ -140,7 +112,7 @@ pub const EXERCISES: &[ExerciseDef] = &[
         joint: Joint::Elbow,
         pair: false,
         count_at: CountAt::Down,
-        gate: Some(GateAnchor::Hip),
+        gate: Some(GateConfig::new(GateAnchor::Hip)),
         default_down: 90.0,
         default_up: 160.0,
     },
@@ -151,7 +123,7 @@ pub const EXERCISES: &[ExerciseDef] = &[
         joint: Joint::Elbow,
         pair: false,
         count_at: CountAt::Down,
-        gate: Some(GateAnchor::Hip),
+        gate: Some(GateConfig::new(GateAnchor::Hip)),
         default_down: 90.0,
         default_up: 160.0,
     },
@@ -162,7 +134,7 @@ pub const EXERCISES: &[ExerciseDef] = &[
         joint: Joint::Elbow,
         pair: false,
         count_at: CountAt::Down,
-        gate: Some(GateAnchor::Hip),
+        gate: Some(GateConfig::new(GateAnchor::Hip)),
         default_down: 90.0,
         default_up: 160.0,
     },
@@ -173,7 +145,7 @@ pub const EXERCISES: &[ExerciseDef] = &[
         joint: Joint::Elbow,
         pair: true,
         count_at: CountAt::Down,
-        gate: Some(GateAnchor::Hip),
+        gate: Some(GateConfig::new(GateAnchor::Hip)),
         default_down: 90.0,
         default_up: 160.0,
     },
@@ -184,7 +156,7 @@ pub const EXERCISES: &[ExerciseDef] = &[
         joint: Joint::Elbow,
         pair: false,
         count_at: CountAt::Down,
-        gate: Some(GateAnchor::Shoulder),
+        gate: None,
         default_down: 90.0,
         default_up: 160.0,
     },
@@ -207,7 +179,7 @@ pub const EXERCISES: &[ExerciseDef] = &[
         joint: Joint::Elbow,
         pair: false,
         count_at: CountAt::Down,
-        gate: Some(GateAnchor::Shoulder),
+        gate: Some(GateConfig::new(GateAnchor::Shoulder)),
         default_down: 60.0,
         default_up: 150.0,
     },
@@ -219,7 +191,7 @@ pub const EXERCISES: &[ExerciseDef] = &[
         joint: Joint::Elbow,
         pair: true,
         count_at: CountAt::Down,
-        gate: Some(GateAnchor::Shoulder),
+        gate: Some(GateConfig::new(GateAnchor::Shoulder)),
         default_down: 60.0,
         default_up: 150.0,
     },
@@ -252,7 +224,7 @@ pub const EXERCISES: &[ExerciseDef] = &[
         joint: Joint::Elbow,
         pair: true,
         count_at: CountAt::Down,
-        gate: Some(GateAnchor::Hip),
+        gate: Some(GateConfig::new(GateAnchor::Hip)),
         default_down: 90.0,
         default_up: 160.0,
     },
@@ -453,7 +425,7 @@ pub fn body_scale(kps: &[KeyPoint]) -> Option<f32> {
 /// below [`MIN_SCORE`] — the loop then feeds nothing and the hard gate
 /// suppresses the rep (person out of frame / walking toward the phone).
 pub fn gate_measurement(def: &ExerciseDef, kps: &[KeyPoint], side: Side) -> Option<(f32, f32)> {
-    let anchor = def.gate?;
+    let anchor = def.gate?.anchor;
     let (sh_i, el_i, wr_i, hip_i, hip_alt) = match side {
         Side::Left => (L_SHOULDER, L_ELBOW, L_WRIST, 11, 12),
         Side::Right => (R_SHOULDER, R_ELBOW, R_WRIST, 12, 11),

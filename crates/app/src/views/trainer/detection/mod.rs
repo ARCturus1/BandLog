@@ -21,7 +21,6 @@ use bandlog_core::filters::{DEFAULT_CONFIRM_FRAMES, Ema};
 use bandlog_core::model::{SaveSetDraftArgs, SetDraftView};
 use bandlog_core::rep_counter::{
     ApproachGuard, AxisViewGuard, CycleCounter, RepConfig, RepDetector, Side, VectorGate,
-    gate_ratio,
 };
 
 use super::camera::{
@@ -183,8 +182,8 @@ pub async fn run_detection_loop(
     });
     // Hard auxiliary gate: the rep counts only when the working hand travels
     // toward the exercise's body anchor (hip / shoulder).
-    if let Some(anchor) = def.gate {
-        detector.set_gate(VectorGate::new(anchor, gate_ratio(anchor)));
+    if let Some(gate) = def.gate {
+        detector.set_gate(VectorGate::new(gate.anchor, gate.ratio));
     }
     let mut cycle = CycleCounter::new();
     // Guided-calibration session state (range, samples, quality shares,
