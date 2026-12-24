@@ -5,7 +5,10 @@
 //! spawns the task, while all the loop logic lives here. The pure helpers
 //! (timing, debug formatting, calibration amplitude rules) live in `support`.
 
+mod angle;
 mod commit;
+mod counting;
+mod reset;
 mod signals;
 mod support;
 
@@ -17,27 +20,26 @@ use web_sys::{HtmlCanvasElement, HtmlVideoElement, MediaStream};
 use bandlog_core::filters::{DEFAULT_CONFIRM_FRAMES, Ema};
 use bandlog_core::model::{SaveSetDraftArgs, SetDraftView};
 use bandlog_core::rep_counter::{
-    ApproachGuard, AxisViewGuard, CycleCounter, Phase, RepConfig, RepDetector, Side, VectorGate,
-    active_side_locked, gate_ratio, stroke_offset_band,
+    ApproachGuard, AxisViewGuard, CycleCounter, RepConfig, RepDetector, Side, VectorGate,
+    gate_ratio,
 };
 
 use super::camera::{
     KeyPoint, PoseFrameArgs, capture_jpeg_b64, ctx2d, draw_skeleton, js_now, next_frame,
     open_camera, wait_video_ready,
 };
-use super::catalog::{
-    MIN_MOTION, body_scale, exercise_def, gate_measurement, joint_angle_locked, joint_angles_both,
-    side_out_of_frame, too_close, torso_openness,
-};
+use super::catalog::{body_scale, exercise_def, torso_openness};
 use super::enums::Status;
 use crate::ipc;
 
 // Pure helpers and tuning constants live in `support` (kept testable without a
 // camera); the two items the TrainerView needs are re-exported.
+use angle::{AngleReadCtx, read_calibration_angle};
 use commit::{CalibrationCommit, commit_calibration};
+use counting::{CountFrameCtx, count_frame};
+use reset::{CalibMirrors, reset_calibration_session};
 use support::{
-    AUTO_SAVE_MS, CalibSession, DiagLog, MIN_INFER_INTERVAL_MS, NO_POSE_GRACE_FRAMES,
-    SIDE_MOTION_DECAY, approach_guard_enabled, arm_dbg, side_label, timing_ema,
+    AUTO_SAVE_MS, CalibSession, DiagLog, MIN_INFER_INTERVAL_MS, approach_guard_enabled, timing_ema,
 };
 pub use support::{CALIB_REPS_NEEDED, calibration_min_amplitude};
 
@@ -190,6 +192,13 @@ pub async fn run_detection_loop(
     let mut calib = CalibSession::new();
     // Consecutive frames without a usable angle (see NO_POSE_GRACE_FRAMES).
     let mut miss_streak = 0u32;
+    let mirrors = CalibMirrors {
+        samples: calib_samples,
+        range: calib_range,
+        reps: calib_reps,
+        trunc_frac: calib_trunc_frac,
+        close_frac: calib_close_frac,
+    };
     let mut was_calibrating = calibrating.get();
     let mut last_reset = reset_seq.get();
     let mut last_video_time = -1.0f64;
@@ -239,32 +248,6 @@ pub async fn run_detection_loop(
     let mut err_count = 0u32;
     let mut last_flip = flip_seq.get();
 
-    macro_rules! reset_calibration_samples {
-        () => {{
-            cycle.reset();
-            calib.reset_samples();
-            calib_samples.set(Vec::new());
-            calib_range.set(None);
-            calib_reps.set(0);
-            calib_trunc_frac.set(0.0);
-            calib_close_frac.set(0.0);
-            miss_streak = 0;
-        }};
-    }
-
-    macro_rules! reset_calibration_session {
-        () => {{
-            cycle.reset();
-            calib.reset_session();
-            calib_samples.set(Vec::new());
-            calib_range.set(None);
-            calib_reps.set(0);
-            calib_trunc_frac.set(0.0);
-            calib_close_frac.set(0.0);
-            miss_streak = 0;
-        }};
-    }
-
     loop {
         if !running.get_untracked() {
             break;
@@ -292,7 +275,7 @@ pub async fn run_detection_loop(
             last_side = None;
             side_motion_l = 0.0;
             side_motion_r = 0.0;
-            reset_calibration_session!();
+            reset_calibration_session(&mut cycle, &mut calib, &mirrors, &mut miss_streak);
             last_rep_count = 0;
             last_rep_time = js_now();
         }
@@ -319,7 +302,7 @@ pub async fn run_detection_loop(
             // The gate's armed distance is in old camera geometry — re-arm.
             detector.reset();
             locked_side = None;
-            reset_calibration_session!();
+            reset_calibration_session(&mut cycle, &mut calib, &mirrors, &mut miss_streak);
             continue;
         }
 
@@ -366,7 +349,7 @@ pub async fn run_detection_loop(
                     last_side = None;
                     side_motion_l = 0.0;
                     side_motion_r = 0.0;
-                    reset_calibration_session!();
+                    reset_calibration_session(&mut cycle, &mut calib, &mirrors, &mut miss_streak);
                     if let Some(ctx) = ctx2d(&canvas) {
                         ctx.clear_rect(0.0, 0.0, canvas.width() as f64, canvas.height() as f64);
                     }
@@ -421,7 +404,12 @@ pub async fn run_detection_loop(
                             last_rep_count = 0;
                             last_rep_time = js_now();
                             reps.set(0);
-                            reset_calibration_session!();
+                            reset_calibration_session(
+                                &mut cycle,
+                                &mut calib,
+                                &mirrors,
+                                &mut miss_streak,
+                            );
                         }
                         angle_ema.reset();
                         left_ema.reset();
@@ -436,70 +424,21 @@ pub async fn run_detection_loop(
                         // arm (higher keypoint confidence), which yields a garbage
                         // narrow range; instead follow the side with more cumulative
                         // motion — the same idea the paired counting uses.
-                        let (angle, calib_scale) = if def.pair {
-                            let (l_raw, r_raw) = joint_angles_both(def, &kps);
-                            let prev_l = left_ema.value();
-                            let prev_r = right_ema.value();
-                            let l_sm = l_raw.map(|(a, _)| left_ema.update(a));
-                            let r_sm = r_raw.map(|(a, _)| right_ema.update(a));
-                            let l_move = match (l_sm, prev_l) {
-                                (Some(l), Some(p)) => (l - p).abs(),
-                                _ => 0.0,
-                            };
-                            let r_move = match (r_sm, prev_r) {
-                                (Some(r), Some(p)) => (r - p).abs(),
-                                _ => 0.0,
-                            };
-                            // Pick the working arm by CLEAR dominance of its
-                            // cumulative motion (inside `CalibSession`), not by a
-                            // bare majority: the resting arm's keypoint noise
-                            // would otherwise pick a side during the first frames
-                            // (before the press starts) and collect the wrong
-                            // arm's range. A near-tie keeps the current side
-                            // instead of flipping (a flip resets the collected
-                            // samples).
-                            let side_switched = calib.update_side(l_move, r_move);
-                            // The working side switched mid-calibration: the
-                            // samples of the other arm would pollute the
-                            // range — restart the collection on the new side.
-                            if side_switched {
-                                reset_calibration_samples!();
-                                left_ema.reset();
-                                right_ema.reset();
-                                approach.reset();
-                            }
-                            if let Some(s) = calib.side() {
-                                calib.note_frame(side_out_of_frame(def, &kps, s));
-                            }
-                            let trunc_now = calib.trunc_frac();
-                            dbg_pair.set(format!(
-                                "Л {} | П {} | cum Л{:.0}/П{:.0} | выб: {} | обрез {:.0}%",
-                                arm_dbg(&l_raw, l_sm),
-                                arm_dbg(&r_raw, r_sm),
-                                calib.cum()[0],
-                                calib.cum()[1],
-                                side_label(calib.side()),
-                                trunc_now * 100.0
-                            ));
-                            match calib.side() {
-                                Some(Side::Left) => (l_sm, l_raw.map(|(_, s)| s)),
-                                Some(Side::Right) => (r_sm, r_raw.map(|(_, s)| s)),
-                                None => (None, None),
-                            }
-                        } else {
-                            let (reading, side) = joint_angle_locked(def, &kps, locked_side);
-                            locked_side = side;
-                            if let Some(s) = side {
-                                calib.note_frame(side_out_of_frame(def, &kps, s));
-                            }
-                            let scale = reading.map(|(_, s)| s);
-                            (reading.map(|(a, _)| a), scale)
-                        };
-                        calib_trunc_frac.set(calib.trunc_frac());
-                        if calib_scale.is_some_and(|sc| too_close(def, sc)) {
-                            calib.note_close();
-                        }
-                        calib_close_frac.set(calib.close_frac());
+                        let (angle, calib_scale) = read_calibration_angle(&mut AngleReadCtx {
+                            def,
+                            kps: &kps,
+                            calib: &mut calib,
+                            left_ema: &mut left_ema,
+                            right_ema: &mut right_ema,
+                            approach: &mut approach,
+                            locked_side: &mut locked_side,
+                            cycle: &mut cycle,
+                            mirrors: &mirrors,
+                            miss_streak: &mut miss_streak,
+                            dbg_pair,
+                            calib_trunc_frac,
+                            calib_close_frac,
+                        });
                         if let Some(angle) = angle {
                             miss_streak = 0;
                             // For knee exercises the body scale changes with the
@@ -559,379 +498,44 @@ pub async fn run_detection_loop(
                         }
                     } else if calib_countdown.get_untracked() > 0 {
                         // Countdown before calibration: the user is getting ready, no counting.
-                    } else if def.pair {
-                        // Paired: sticky side lock, the count accumulates.
-                        let (l_raw, r_raw) = joint_angles_both(def, &kps);
-                        // Previous smoothed values feed the motion comparison, so
-                        // read them before the filters advance.
-                        let prev_l = left_ema.value();
-                        let prev_r = right_ema.value();
-                        // A side with no keypoints stays None — the filter only
-                        // advances when there is data.
-                        let l_sm = l_raw.map(|(a, _)| left_ema.update(a));
-                        let r_sm = r_raw.map(|(a, _)| right_ema.update(a));
-                        let l_move = match (l_sm, prev_l) {
-                            (Some(l), Some(p)) => (l - p).abs(),
-                            _ => 0.0,
-                        };
-                        let r_move = match (r_sm, prev_r) {
-                            (Some(r), Some(p)) => (r - p).abs(),
-                            _ => 0.0,
-                        };
-                        // Decay the per-side motion levels: the working arm's
-                        // level stays elevated through the pauses at the movement
-                        // extremes, so the resting arm's jitter cannot out-dominate
-                        // it and flip the side mid-rep.
-                        side_motion_l =
-                            SIDE_MOTION_DECAY * side_motion_l + (1.0 - SIDE_MOTION_DECAY) * l_move;
-                        side_motion_r =
-                            SIDE_MOTION_DECAY * side_motion_r + (1.0 - SIDE_MOTION_DECAY) * r_move;
-                        // Sticky lock: the chosen side is kept while visible and
-                        // fed EVERY frame — the confirmation filters complete on
-                        // the still frames at the movement extremes, which a
-                        // per-frame motion gate would starve (missed reps). A
-                        // switch requires clear dominance of the DECAYED motion
-                        // levels, so neither an arm change nor the resting arm's
-                        // jitter flips the side back and forth.
-                        let active = active_side_locked(
-                            last_side,
-                            l_sm.is_some(),
-                            r_sm.is_some(),
-                            side_motion_l,
-                            side_motion_r,
-                            MIN_MOTION,
-                        );
-                        dbg_pair.set(format!(
-                            "Л {} | П {} | акт: {} (locked {})",
-                            arm_dbg(&l_raw, l_sm),
-                            arm_dbg(&r_raw, r_sm),
-                            side_label(active),
-                            side_label(last_side)
-                        ));
-                        // Diagnostic: throttled (~5 Hz) per-frame state line.
-                        let t_log = js_now();
-                        if diag_log.frame_log_due(t_log) {
-                            let (eff_d, eff_u) = stroke_offset_band(
-                                down_thr.get_untracked(),
-                                up_thr.get_untracked(),
-                                stroke_offset.get_untracked(),
-                            );
-                            let openness = torso_openness(&kps)
-                                .map(|o| format!("{:.2}", o))
-                                .unwrap_or_else(|| "—".to_string());
-                            diag_log.push(format!(
-                                "t={:.1} L {} m{:.2} | P {} m{:.2} | act {} lock {} | ph {} reps {} | thr {}/{} eff {}/{} torso {} gs{} cap{:.0} ipc{:.0}\n",
-                                t_log / 1000.0,
-                                arm_dbg(&l_raw, l_sm),
-                                side_motion_l,
-                                arm_dbg(&r_raw, r_sm),
-                                side_motion_r,
-                                side_label(active),
-                                side_label(last_side),
-                                match detector.phase() {
-                                    Phase::Top => "Top",
-                                    Phase::Down => "Down",
-                                },
-                                detector.reps(),
-                                down_thr.get_untracked() as i32,
-                                up_thr.get_untracked() as i32,
-                                eff_d as i32,
-                                eff_u as i32,
-                                openness,
-                                gs_dbg,
-                                cap_ms_ema,
-                                ipc_ms_ema,
-                            ));
-                        }
-                        // A missing active side breaks confirmation immediately;
-                        // after a short grace also drop stale detector/EMA state.
-                        // If no side is active, require both sides to be missing.
-                        let missing_active = match active {
-                            Some(Side::Left) => l_sm.is_none(),
-                            Some(Side::Right) => r_sm.is_none(),
-                            None => l_sm.is_none() && r_sm.is_none(),
-                        };
-                        if missing_active {
-                            detector.break_confirmation();
-                            detector.invalidate_gate();
-                            miss_streak += 1;
-                            if miss_streak >= NO_POSE_GRACE_FRAMES {
-                                detector.reset();
-                                left_ema.reset();
-                                right_ema.reset();
-                                approach.reset();
-                                if calibrating.get_untracked() {
-                                    reset_calibration_samples!();
-                                }
-                                last_side = None;
-                                side_motion_l = 0.0;
-                                side_motion_r = 0.0;
-                                if let Some(ctx) = ctx2d(&canvas) {
-                                    ctx.clear_rect(
-                                        0.0,
-                                        0.0,
-                                        canvas.width() as f64,
-                                        canvas.height() as f64,
-                                    );
-                                }
-                            }
-                        } else {
-                            miss_streak = 0;
-                        }
-                        // Feed the approach guard every frame so its drift window
-                        // stays continuous — a frozen window could false-flag on
-                        // resumption. Torso length preferred (see below), the
-                        // active side's bone length as fallback.
-                        // Invariant body scale first (see `body_scale`): the guard
-                        // sees only camera-distance changes, never the exercise
-                        // itself (a frontal-view limb foreshortens WITH the rep).
-                        let guard_scale = guard_scale_now.or_else(|| {
-                            active
-                                .and_then(|side| match side {
-                                    Side::Left => l_raw.map(|(_, s)| s),
-                                    Side::Right => r_raw.map(|(_, s)| s),
-                                })
-                                .or_else(|| l_raw.map(|(_, s)| s).or_else(|| r_raw.map(|(_, s)| s)))
-                        });
-                        let stable = if use_approach_guard {
-                            guard_scale.is_some_and(|s| approach.update(s))
-                        } else {
-                            true
-                        };
-                        if let Some(side) = active {
-                            if Some(side) != last_side {
-                                diag_log.push(format!(
-                                    "t={:.1} SIDE {}→{}\n",
-                                    js_now() / 1000.0,
-                                    side_label(last_side),
-                                    side_label(Some(side))
-                                ));
-                                detector.reset(); // other arm: reset the phase, the count keeps accumulating
-                                approach.reset(); // new arm: fresh scale window
-                                left_ema.reset();
-                                right_ema.reset();
-                                side_motion_l = 0.0;
-                                side_motion_r = 0.0;
-                                last_side = Some(side);
-                            }
-                            // Per-frame signal reads are untracked only: no subscription is
-                            // needed here (the loop polls them anyway),
-                            // and get() pays for the reactive machinery on every frame.
-                            let rs = reset_seq.get_untracked();
-                            if rs != last_reset {
-                                detector.restart();
-                                last_reset = rs;
-                                // The stale auto-save timer must not fire on the
-                                // new set (see the AUTO_SAVE_MS block below).
-                                last_rep_count = 0;
-                                last_rep_time = js_now();
-                            }
-                            // Feed the detector only when the active side actually
-                            // has an angle: a keypoint dropout (the locked arm's
-                            // wrist left the frame for a frame or two mid-rep) must
-                            // not feed 0°, which reads as a false "bottom" and
-                            // corrupts the cycle. Skip the frame instead — the
-                            // detector holds its state and resumes when the angle
-                            // returns.
-                            let angle = if side == Side::Left { l_sm } else { r_sm };
-                            if let Some(angle) = angle {
-                                live_angle.set(Some(angle));
-                                // Approach guard: walking toward/away from the camera
-                                // changes the apparent bone length while a repetition
-                                // does not; during the drift the angle is perspective
-                                // garbage (phantom reps when approaching the phone with
-                                // bent arms) — do not feed. The guard is NOT reset on
-                                // sustained drift: it must stay unstable until the
-                                // scale actually stabilizes, otherwise the feed would
-                                // resume mid-walk. Only the detector/EMA state is
-                                // dropped so a half-finished rep cannot complete.
-                                if !stable {
-                                    detector.break_confirmation();
-                                    detector.invalidate_gate();
-                                    if approach.resetting() {
-                                        if detector.phase() == Phase::Down {
-                                            diag_log.push(format!(
-                                                "t={:.1} RESET approach side {} (scale drift, attempt discarded)\n",
-                                                js_now() / 1000.0,
-                                                side_label(active)
-                                            ));
-                                        }
-                                        detector.reset();
-                                        left_ema.reset();
-                                        right_ema.reset();
-                                    }
-                                } else {
-                                    let (down_eff, up_eff) = stroke_offset_band(
-                                        down_thr.get_untracked(),
-                                        up_thr.get_untracked(),
-                                        stroke_offset.get_untracked(),
-                                    );
-                                    detector.set_thresholds(down_eff, up_eff);
-                                    if let Some((dist, gscale)) = gate_measurement(def, &kps, side)
-                                    {
-                                        detector.feed_gate(dist, gscale, angle);
-                                    } else {
-                                        detector.invalidate_gate();
-                                    }
-                                    let now = js_now();
-                                    let phase_before = detector.phase();
-                                    let before = detector.reps();
-                                    detector.update(angle, now as u64);
-                                    let after = detector.reps();
-                                    if after > before {
-                                        diag_log.push(format!(
-                                            "t={:.1} REP {} side {}\n",
-                                            js_now() / 1000.0,
-                                            after,
-                                            side_label(Some(side))
-                                        ));
-                                        rep_pulse.update(|c| *c += 1);
-                                    } else if phase_before == Phase::Down
-                                        && detector.phase() == Phase::Top
-                                    {
-                                        // An attempt was discarded without counting (bottom
-                                        // timeout or a gated ascent) — log it so missed reps
-                                        // are diagnosable.
-                                        diag_log.push(format!(
-                                            "t={:.1} LOST side {} (Down→Top, no rep)\n",
-                                            js_now() / 1000.0,
-                                            side_label(Some(side))
-                                        ));
-                                    }
-                                    reps.set(after);
-                                    phase.set(detector.phase());
-                                }
-                            } else {
-                                // Dropout: no angle to feed this frame. Keep the UI
-                                // consistent; the detector holds its phase/count,
-                                // but a skipped frame breaks any pending confirmation.
-                                detector.break_confirmation();
-                                detector.invalidate_gate();
-                                live_angle.set(None);
-                                reps.set(detector.reps());
-                                phase.set(detector.phase());
-                            }
-                        }
                     } else {
-                        // Non-paired: angle of the locked side.
-                        let previous_side = locked_side;
-                        let (reading, side) = joint_angle_locked(def, &kps, locked_side);
-                        if side != previous_side {
-                            // Keep phase/reps on a non-paired side switch, but
-                            // do not carry confirmation across different legs.
-                            detector.break_confirmation();
-                            detector.invalidate_gate();
-                            angle_ema.reset();
-                            approach.reset();
-                        }
-                        locked_side = side;
-                        if let Some((angle, scale)) = reading {
-                            miss_streak = 0;
-                            let smooth = angle_ema.update(angle);
-                            live_angle.set(Some(smooth));
-                            // Diagnostic: throttled (~5 Hz) per-frame state line.
-                            let t_log = js_now();
-                            if diag_log.frame_log_due(t_log) {
-                                let (eff_d, eff_u) = stroke_offset_band(
-                                    down_thr.get_untracked(),
-                                    up_thr.get_untracked(),
-                                    stroke_offset.get_untracked(),
-                                );
-                                diag_log.push(format!(
-                                    "t={:.1} side {} {:.0}→{:.0}° sc{:.3} | ph {} reps {} | thr {}/{} eff {}/{} gs{} cap{:.0} ipc{:.0}\n",
-                                    t_log / 1000.0,
-                                    side_label(side),
-                                    angle,
-                                    smooth,
-                                    scale,
-                                    match detector.phase() {
-                                        Phase::Top => "Top",
-                                        Phase::Down => "Down",
-                                    },
-                                    detector.reps(),
-                                    down_thr.get_untracked() as i32,
-                                    up_thr.get_untracked() as i32,
-                                    eff_d as i32,
-                                    eff_u as i32,
-                                    gs_dbg,
-                                    cap_ms_ema,
-                                    ipc_ms_ema,
-                                ));
-                            }
-                            let rs = reset_seq.get_untracked();
-                            if rs != last_reset {
-                                detector.restart();
-                                last_reset = rs;
-                                last_rep_count = 0;
-                                last_rep_time = js_now();
-                            }
-                            // Approach guard (see the paired branch): not reset on
-                            // sustained drift — it must stay unstable until the
-                            // scale stabilizes, otherwise the feed resumes
-                            // mid-walk.
-                            // Invariant body scale first (see `body_scale`); the
-                            // limb's own scale foreshortens with a frontal-view
-                            // rep and would read as camera drift.
-                            let stable = if use_approach_guard {
-                                approach.update(guard_scale_now.unwrap_or(scale))
-                            } else {
-                                true
-                            };
-                            if !stable {
-                                detector.break_confirmation();
-                                detector.invalidate_gate();
-                                if approach.resetting() {
-                                    detector.reset();
-                                    angle_ema.reset();
-                                }
-                            } else {
-                                let (down_eff, up_eff) = stroke_offset_band(
-                                    down_thr.get_untracked(),
-                                    up_thr.get_untracked(),
-                                    stroke_offset.get_untracked(),
-                                );
-                                detector.set_thresholds(down_eff, up_eff);
-                                if let Some(s) = side
-                                    && let Some((dist, gscale)) = gate_measurement(def, &kps, s)
-                                {
-                                    detector.feed_gate(dist, gscale, smooth);
-                                } else {
-                                    detector.invalidate_gate();
-                                }
-                                let now = js_now();
-                                let before = detector.reps();
-                                detector.update(smooth, now as u64);
-                                let after = detector.reps();
-                                if after > before {
-                                    rep_pulse.update(|c| *c += 1);
-                                }
-                                reps.set(after);
-                                phase.set(detector.phase());
-                            }
-                        } else {
-                            // Joint keypoints lost (person out of frame): break
-                            // confirmation now and drop stale state after grace.
-                            detector.break_confirmation();
-                            detector.invalidate_gate();
-                            miss_streak += 1;
-                            if miss_streak >= NO_POSE_GRACE_FRAMES {
-                                detector.reset();
-                                angle_ema.reset();
-                                approach.reset();
-                                if calibrating.get_untracked() {
-                                    reset_calibration_samples!();
-                                }
-                                locked_side = None;
-                                if let Some(ctx) = ctx2d(&canvas) {
-                                    ctx.clear_rect(
-                                        0.0,
-                                        0.0,
-                                        canvas.width() as f64,
-                                        canvas.height() as f64,
-                                    );
-                                }
-                            }
-                        }
+                        count_frame(&mut CountFrameCtx {
+                            def,
+                            kps: &kps,
+                            detector: &mut detector,
+                            angle_ema: &mut angle_ema,
+                            left_ema: &mut left_ema,
+                            right_ema: &mut right_ema,
+                            approach: &mut approach,
+                            last_side: &mut last_side,
+                            side_motion_l: &mut side_motion_l,
+                            side_motion_r: &mut side_motion_r,
+                            miss_streak: &mut miss_streak,
+                            locked_side: &mut locked_side,
+                            last_reset: &mut last_reset,
+                            last_rep_count: &mut last_rep_count,
+                            last_rep_time: &mut last_rep_time,
+                            cycle: &mut cycle,
+                            calib: &mut calib,
+                            diag_log: &mut diag_log,
+                            canvas: &canvas,
+                            mirrors: &mirrors,
+                            guard_scale_now,
+                            gs_dbg: &gs_dbg,
+                            cap_ms_ema,
+                            ipc_ms_ema,
+                            use_approach_guard,
+                            reps,
+                            phase,
+                            live_angle,
+                            rep_pulse,
+                            down_thr,
+                            up_thr,
+                            stroke_offset,
+                            dbg_pair,
+                            calibrating,
+                            reset_seq,
+                        });
                     }
                 }
             }
