@@ -18,10 +18,31 @@ pub const GATE_RATIO_HIP: f32 = 0.30;
 pub const GATE_RATIO_SHOULDER: f32 = 0.35;
 
 /// Default shrink ratio for an anchor.
-pub fn gate_ratio(anchor: GateAnchor) -> f32 {
+pub const fn gate_ratio(anchor: GateAnchor) -> f32 {
     match anchor {
         GateAnchor::Hip => GATE_RATIO_HIP,
         GateAnchor::Shoulder => GATE_RATIO_SHOULDER,
+    }
+}
+
+/// Per-exercise auxiliary travel-gate configuration: the body anchor the
+/// working hand travels toward and the shrink ratio (in body-scale units)
+/// that confirms the travel. `Option::None` disables the gate (angle
+/// hysteresis is the signature — presses, legs, face pulls).
+#[derive(Debug, Clone, Copy)]
+pub struct GateConfig {
+    pub anchor: GateAnchor,
+    /// Required wrist-anchor shrink in body-scale units to confirm the travel.
+    pub ratio: f32,
+}
+
+impl GateConfig {
+    /// Config for an anchor with the standard shrink ratio.
+    pub const fn new(anchor: GateAnchor) -> Self {
+        Self {
+            anchor,
+            ratio: gate_ratio(anchor),
+        }
     }
 }
 
