@@ -21,13 +21,13 @@ use web_sys::{HtmlCanvasElement, HtmlVideoElement};
 
 use bandlog_core::model::{PoseConfigArgs, PoseConfigView, SetDraftView, SettingArgs};
 use bandlog_core::rep_counter::{
-    CALIB_DEFAULT_MARGIN, CALIB_MARGIN_MAX, CALIB_MARGIN_MIN, CALIB_SANITY_DEG, Phase,
-    calibrate_thresholds, clamp_calib_margin, robust_amplitude,
+    CALIB_DEFAULT_MARGIN, CALIB_SANITY_DEG, Phase, calibrate_thresholds, clamp_calib_margin,
+    robust_amplitude,
 };
 
 use camera::{ctx2d, el_by_id, run_countdown, scroll_camera_into_view, sleep_ms, stop_camera};
 use catalog::{EXERCISES, ExerciseDef, exercise_def};
-use components::{CalibIndicator, CamCountdown, RepFlash, ReviewScreen, StartModal};
+use components::{CalibrationPanel, CameraPanel, ReviewScreen, StartModal};
 use detection::{CALIB_REPS_NEEDED, LoopSignals, calibration_min_amplitude, run_detection_loop};
 use enums::Status;
 use review::{SetEdit, load_drafts};
@@ -355,7 +355,7 @@ pub fn TrainerView() -> impl IntoView {
 
     // Start guided calibration: a 5-second countdown first ("get ready"),
     // then range collection by reps. The camera must be running.
-    let start_calibration = move |_| {
+    let start_calibration = Callback::new(move |_: ()| {
         if running.get() && !calibrating.get() && calib_countdown.get() == 0 {
             calib_reps.set(0);
             calib_range.set(None);
@@ -374,7 +374,7 @@ pub fn TrainerView() -> impl IntoView {
                 }
             });
         }
-    };
+    });
 
     // "Finish exercise": stop the camera and show the list of draft sets.
     let finish_exercise = Callback::new(move |_: ()| {
@@ -778,58 +778,26 @@ pub fn TrainerView() -> impl IntoView {
             </div>
             </Show>
 
-            <div
-                id="trainer-cam"
-                class="cam-wrap card"
-                style=move || if status.get() == Status::Idle { "display:none" } else { "" }
-            >
-                <video id="trainer-video" playsinline=true muted=true autoplay=true></video>
-                <canvas id="trainer-canvas"></canvas>
-                <canvas id="trainer-capture" style="display:none"></canvas>
-                // Large translucent countdown over the camera (before the exercise
-                // and before calibration); the counter disappears when it ends.
-                <CamCountdown countdown=calib_countdown />
-                // Blinking "К" while the guided calibration is running.
-                <CalibIndicator active=calibrating />
-                // Green check flashed over the camera on every counted rep.
-                <RepFlash pulse=rep_pulse />
-                <Show when=move || running.get()>
-                    <button class="cam-flip" on:click=move |_| flip_camera.run(())>
-                        {move || if facing_front.get() { "Фронтальная" } else { "Задняя" }}
-                    </button>
-                    <button class="cam-npu" on:click=move |_| toggle_nnapi.run(())>
-                        {move || if nnapi_on.get() { "NPU/GPU: вкл" } else { "NPU/GPU: выкл" }}
-                    </button>
-                    <button class="cam-threads" on:click=move |_| cycle_threads.run(())>
-                        {move || match pose_threads.get() {
-                            0 => "потоки: авто".to_string(),
-                            n => format!("потоки: {n}"),
-                        }}
-                    </button>
-                    <button class="cam-model" on:click=move |_| cycle_model.run(())>
-                        {move || if pose_thunder.get() { "модель: 256" } else { "модель: 192" }}
-                    </button>
-                    <div class="cam-stats">
-                        <span class="cs"><b>{move || reps.get()}</b> повт</span>
-                        <span class="cs">
-                            <b>{move || match phase.get() { Phase::Top => "—", Phase::Down => "▼" }}</b> фаза
-                        </span>
-                        <span class="cs"><b>{move || sets_saved.get()}</b> подх</span>
-                        <span class="cs">
-                            "угол "
-                            <b>
-                                {move || {
-                                    live_angle
-                                        .get()
-                                        .map(|a| format!("{:.0}°", a))
-                                        .unwrap_or_else(|| "—".to_string())
-                                }}
-                            </b>
-                        </span>
-                        <span class="cs cs-right"><b>{move || fps.get()}</b> FPS</span>
-                    </div>
-                </Show>
-            </div>
+            <CameraPanel
+                status=status
+                running=running
+                facing_front=facing_front
+                nnapi_on=nnapi_on
+                pose_threads=pose_threads
+                pose_thunder=pose_thunder
+                reps=reps
+                phase=phase
+                sets_saved=sets_saved
+                live_angle=live_angle
+                fps=fps
+                calib_countdown=calib_countdown
+                calibrating=calibrating
+                rep_pulse=rep_pulse
+                flip_camera=flip_camera
+                toggle_nnapi=toggle_nnapi
+                cycle_threads=cycle_threads
+                cycle_model=cycle_model
+            />
 
             <Show when=move || running.get()>
                 <Show when=move || view_warning.get()>
@@ -879,135 +847,20 @@ pub fn TrainerView() -> impl IntoView {
                     </div>
                 </Show>
 
-            <div class="card">
-                <div class="row spread">
-                    <div class="muted">"Калибровка углов"</div>
-                    <span class="muted small">
-                        {move || format!("{}° / {}°", down_thr.get() as i32, up_thr.get() as i32)}
-                    </span>
-                </div>
-                <Show when=move || !calibrating.get() && calib_countdown.get() == 0>
-                    <button
-                        class="btn"
-                        style="margin-top:8px;width:100%"
-                        disabled=move || !running.get()
-                        on:click=start_calibration
-                    >
-                        "🎯 Калибровать (3 повторения)"
-                    </button>
-                </Show>
-                <Show when=move || calibrating.get()>
-                    <div class="muted small" style="margin-top:8px">
-                        "Повторений: " {move || calib_reps.get()} "/3"
-                    </div>
-                    <button
-                        class="btn btn-primary"
-                        style="margin-top:8px;width:100%"
-                        on:click=move |_| finish_calibration.run(())
-                    >
-                        "Готово"
-                    </button>
-                </Show>
-                <div style="margin-top:12px">
-                    <div class="muted small">
-                        "Низ: угол < " {move || down_thr.get() as i32} "°"
-                    </div>
-                    <input
-                        type="range"
-                        min="60"
-                        max="175"
-                        step="1"
-                        style="width:100%"
-                        prop:value=move || down_thr.get()
-                        on:input=move |ev| {
-                            if let Ok(v) = event_target_value(&ev).parse::<f32>() {
-                                down_thr.set(v);
-                                // Keep the band ordered (down < up): an inverted
-                                // hysteresis would make the counter flap —
-                                // push the up threshold away instead.
-                                if v >= up_thr.get_untracked() {
-                                    up_thr.set(v + 1.0);
-                                }
-                            }
-                        }
-                        on:change=move |_| persist_thresholds.run(())
-                    />
-                    <div class="muted small">
-                        "Верх: угол > " {move || up_thr.get() as i32} "°"
-                    </div>
-                    <input
-                        type="range"
-                        min="60"
-                        max="180"
-                        step="1"
-                        style="width:100%"
-                        prop:value=move || up_thr.get()
-                        on:input=move |ev| {
-                            if let Ok(v) = event_target_value(&ev).parse::<f32>() {
-                                up_thr.set(v);
-                                // Keep the band ordered (down < up).
-                                if v <= down_thr.get_untracked() {
-                                    down_thr.set(v - 1.0);
-                                }
-                            }
-                        }
-                        on:change=move |_| persist_thresholds.run(())
-                    />
-                    // Calibration margin: it decides how far inside the observed
-                    // range the next guided calibration puts the two thresholds.
-                    // Larger = stricter counting, smaller = closer to the raw
-                    // extremes. Persisted per exercise, so it survives restarts.
-                    <div class="muted small">
-                        "Отступ калибровки: " {move || calib_margin.get() as i32} "°"
-                    </div>
-                    <input
-                        type="range"
-                        min={CALIB_MARGIN_MIN.to_string()}
-                        max={CALIB_MARGIN_MAX.to_string()}
-                        step="1"
-                        style="width:100%"
-                        prop:value=move || calib_margin.get()
-                        on:input=move |ev| {
-                            if let Ok(v) = event_target_value(&ev).parse::<f32>() {
-                                calib_margin.set(v);
-                            }
-                        }
-                        on:change=move |_| persist_thresholds.run(())
-                    />
-                    <div class="muted small">
-                        "Действует на следующую калибровку: пороги ставятся на \
-                         отступ внутрь наблюдаемого диапазона (по устойчивым \
-                         перцентилям, одиночные провалы кейпоинтов отбрасываются)."
-                    </div>
-                    // Manual stroke offset: shifts the effective down threshold
-                    // toward up so short-amplitude (marginal) reps still count.
-                    // Applied immediately on top of the saved thresholds — no
-                    // recalibration needed. Persisted per exercise.
-                    <div class="muted small">
-                        "Отступ повтора: " {move || (stroke_offset.get() * 100.0).round() as i32} "%"
-                    </div>
-                    <input
-                        type="range"
-                        min="0"
-                        max="60"
-                        step="1"
-                        style="width:100%"
-                        prop:value=move || stroke_offset.get() * 100.0
-                        on:input=move |ev| {
-                            if let Ok(v) = event_target_value(&ev).parse::<f32>() {
-                                stroke_offset.set(v / 100.0);
-                            }
-                        }
-                        on:change=move |_| persist_stroke_offset.run(())
-                    />
-                    <div class="muted small">
-                        "Уменьшает требуемую амплитуду: чем больше отступ, тем \
-                         легче засчитывается повторение. Сжимает полосу с двух \
-                         сторон — засчитывает недобор амплитуды и внизу, и \
-                         вверху. Действует сразу, без перекалибровки."
-                    </div>
-                </div>
-            </div>
+            <CalibrationPanel
+                running=running
+                calibrating=calibrating
+                calib_reps=calib_reps
+                calib_countdown=calib_countdown
+                down_thr=down_thr
+                up_thr=up_thr
+                calib_margin=calib_margin
+                stroke_offset=stroke_offset
+                start_calibration=start_calibration
+                finish_calibration=finish_calibration
+                persist_thresholds=persist_thresholds
+                persist_stroke_offset=persist_stroke_offset
+            />
 
             <Show when=move || exercise_def(&exercise.get()).pair>
                 <div class="muted small" style="margin-top:8px">
