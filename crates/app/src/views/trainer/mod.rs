@@ -28,12 +28,22 @@ use bandlog_core::rep_counter::{
 use camera::{ctx2d, el_by_id, run_countdown, scroll_camera_into_view, sleep_ms, stop_camera};
 use catalog::{EXERCISES, ExerciseDef, exercise_def};
 use components::{CalibrationPanel, CameraPanel, ReviewScreen, StartModal};
-use detection::{CALIB_REPS_NEEDED, LoopSignals, calibration_min_amplitude, run_detection_loop};
+use detection::{
+    CALIB_MAX_CLOSE_FRAC, CALIB_MAX_TRUNC_FRAC, CALIB_REPS_NEEDED, LoopSignals,
+    calibration_min_amplitude, run_detection_loop,
+};
 use enums::Status;
 use review::{SetEdit, load_drafts};
 use share::{ShareChannel, share_log_text};
 
 use crate::ipc;
+
+/// Drain wait when finishing a set: poll the task-alive flag this many times
+/// (× [`DRAIN_POLL_MS`] each) for the detection loop to persist its tail before
+/// the draft list is read — 50 ms × 100 = a 5 s cap.
+const DRAIN_MAX_ITERS: u32 = 100;
+/// Poll interval of the drain wait, ms.
+const DRAIN_POLL_MS: u32 = 50;
 
 #[component]
 pub fn TrainerView() -> impl IntoView {
@@ -81,10 +91,17 @@ pub fn TrainerView() -> impl IntoView {
     // Rolling diagnostic log (written by the detection loop) — shown in a panel
     // so a session can be reviewed/photographed after the fact.
     let log_lines: RwSignal<Vec<String>> = RwSignal::new(Vec::new());
-    // Countdown before calibration/start: 5…1 seconds of "get ready", shown as a
-    // large translucent overlay over the camera; counting is paused while it ticks.
+    // Readiness countdown before calibration/start: waits until the whole body
+    // is in frame (all keypoints visible), then holds a short count; counting is
+    // paused while it ticks. `pose_ready` is set by the detection loop each frame.
     let calib_countdown = RwSignal::new(0u8);
-    // Confirmation modal before the session: recording starts 5 seconds after «ОК».
+    let pose_ready = RwSignal::new(false);
+    // True while the readiness countdown runs — blocks re-entering calibration/
+    // start while it ticks (the overlay number alone can't, since phase 1 shows
+    // no number).
+    let countdown_active = RwSignal::new(false);
+    // Confirmation modal before the session: recording starts once the readiness
+    // countdown completes.
     let confirm_start = RwSignal::new(false);
     // The running task (camera+loop) and the stream.
     let task_alive = RwSignal::new(false);
@@ -94,7 +111,7 @@ pub fn TrainerView() -> impl IntoView {
     // Incremented on every counted rep — drives the green-check camera overlay.
     let rep_pulse = RwSignal::new(0u32);
     // Set by the modal's «Калибровать»: calibration starts right after the
-    // 5-second countdown instead of plain recording.
+    // readiness countdown instead of plain recording.
     let start_with_calib = RwSignal::new(false);
     let saving_set = RwSignal::new(false);
     // Camera mode: true — front, false — rear (persisted in the DB).
@@ -305,7 +322,7 @@ pub fn TrainerView() -> impl IntoView {
         // counter — reject. A reliable garbage signal, unlike comparing against
         // the exercise defaults (which false-rejects a genuine shallow/deep form).
         let trunc_frac = calib_trunc_frac.get_untracked();
-        if trunc_frac > 0.25 {
+        if trunc_frac > CALIB_MAX_TRUNC_FRAC {
             info.set(format!(
                 "Калибровка не сохранена: рабочая рука выходит за кадр в {:.0}% кадров — амплитуда обрезана. Отойдите на 2–3 метра от камеры, чтобы вся амплитуда движения помещалась в кадр с запасом.",
                 trunc_frac * 100.0
@@ -314,7 +331,7 @@ pub fn TrainerView() -> impl IntoView {
             return;
         }
         let close_frac = calib_close_frac.get_untracked();
-        if close_frac > 0.25 {
+        if close_frac > CALIB_MAX_CLOSE_FRAC {
             info.set(format!(
                 "Калибровка не сохранена: вы слишком близко к камере ({:.0}% кадров) — рука заполняет кадр, углы искажены перспективой. Отойдите на 2–3 метра, чтобы тело целиком помещалось в кадр.",
                 close_frac * 100.0
@@ -353,19 +370,25 @@ pub fn TrainerView() -> impl IntoView {
         });
     });
 
-    // Start guided calibration: a 5-second countdown first ("get ready"),
-    // then range collection by reps. The camera must be running.
+    // Start guided calibration: a readiness countdown first (wait for the whole
+    // body in frame, then the hold count), then range collection by reps. The
+    // camera must be running.
     let start_calibration = Callback::new(move |_: ()| {
-        if running.get() && !calibrating.get() && calib_countdown.get() == 0 {
+        if running.get()
+            && !calibrating.get()
+            && calib_countdown.get() == 0
+            && !countdown_active.get()
+        {
             calib_reps.set(0);
             calib_range.set(None);
-            calib_countdown.set(5);
             // Bring the camera back on screen: the calibration card sits below it.
             scroll_camera_into_view();
-            info.set("Приготовьтесь…".into());
+            countdown_active.set(true);
             spawn_local(async move {
                 // Once the countdown ends, switch on the calibration collection.
-                if run_countdown(running, status, calib_countdown).await && running.get() {
+                let done = run_countdown(running, status, calib_countdown, pose_ready, info).await;
+                countdown_active.set(false);
+                if done && running.get() {
                     calibrating.set(true);
                     info.set(format!(
                         "Сделайте {} медленных повторений…",
@@ -385,11 +408,11 @@ pub fn TrainerView() -> impl IntoView {
             // Wait for the detection loop to finish: its tail persists the set
             // that was still in progress (reps since the last auto-save), so
             // the draft list must be read only after that.
-            for _ in 0..100 {
+            for _ in 0..DRAIN_MAX_ITERS {
                 if !task_alive.get() {
                     break;
                 }
-                sleep_ms(50).await;
+                sleep_ms(DRAIN_POLL_MS).await;
             }
             match ipc::call::<_, Vec<SetDraftView>>(
                 "list_set_drafts",
@@ -577,7 +600,7 @@ pub fn TrainerView() -> impl IntoView {
     });
 
     // "Начать": show the confirmation modal instead of starting immediately —
-    // the recording begins 5 seconds after the «ОК» press.
+    // the recording begins once the readiness countdown after the «ОК» ends.
     let start = move |_| {
         if running.get() {
             calib_countdown.set(0);
@@ -590,7 +613,7 @@ pub fn TrainerView() -> impl IntoView {
         confirm_start.set(true);
     };
 
-    // Start the session: camera + detection loop, plus the 5-second countdown —
+    // Start the session: camera + detection loop, plus the readiness countdown —
     // rep counting is paused while the countdown ticks, so the recording of the
     // exercise begins only after it ends.
     let begin_session = Callback::new(move |_: ()| {
@@ -658,6 +681,8 @@ pub fn TrainerView() -> impl IntoView {
             dbg_pair,
             log_lines,
             calib_countdown,
+            pose_ready,
+            countdown_active,
             down_thr,
             up_thr,
             calib_margin,
@@ -673,12 +698,13 @@ pub fn TrainerView() -> impl IntoView {
         spawn_local(async move {
             run_detection_loop(sig, video, canvas, capture, exercise_id, task_alive).await;
         });
-        // "Get ready" countdown over the camera: recording starts when it ends;
+        // Readiness countdown over the camera: recording starts when it ends;
         // if the modal's «Калибровать» was pressed, calibration starts instead.
-        calib_countdown.set(5);
-        info.set("Приготовьтесь…".into());
+        countdown_active.set(true);
         spawn_local(async move {
-            if run_countdown(running, status, calib_countdown).await {
+            let done = run_countdown(running, status, calib_countdown, pose_ready, info).await;
+            countdown_active.set(false);
+            if done {
                 if start_with_calib.get() {
                     start_with_calib.set(false);
                     calib_reps.set(0);
@@ -702,7 +728,7 @@ pub fn TrainerView() -> impl IntoView {
     });
 
     // Modal «Калибровать»: same start, but calibration begins right after the
-    // 5-second countdown.
+    // readiness countdown.
     let confirm_calibrate_cb = Callback::new(move |_: ()| {
         confirm_start.set(false);
         start_with_calib.set(true);
@@ -852,6 +878,7 @@ pub fn TrainerView() -> impl IntoView {
                 calibrating=calibrating
                 calib_reps=calib_reps
                 calib_countdown=calib_countdown
+                countdown_active=countdown_active
                 down_thr=down_thr
                 up_thr=up_thr
                 calib_margin=calib_margin
@@ -878,7 +905,8 @@ pub fn TrainerView() -> impl IntoView {
                 />
             </Show>
 
-            // Pre-start confirmation: recording begins 5 seconds after «ОК».
+            // Pre-start confirmation: recording begins once the readiness
+            // countdown after «ОК» ends.
             <Show when=move || confirm_start.get()>
                 <StartModal
                     on_ok=confirm_start_cb

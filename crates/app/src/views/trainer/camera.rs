@@ -48,6 +48,13 @@ const CONNECTIONS: &[(usize, usize)] = &[
 
 /// Minimum point confidence to draw it / use it in the count.
 pub const MIN_SCORE: f32 = 0.3;
+/// Number of MoveNet body keypoints (COCO order). The pre-session readiness
+/// gate requires all of them to be visible before the countdown starts.
+pub const KEYPOINT_COUNT: usize = 17;
+/// Skeleton stroke width (canvas px).
+const SKELETON_LINE_WIDTH: f64 = 3.0;
+/// Joint dot radius (canvas px).
+const JOINT_RADIUS: f64 = 5.0;
 /// Maximum width of the captured frame. The Thunder model eats 256×256 natively
 /// (Lightning letterboxes 256→192 as before), so 256 feeds both models at their
 /// native resolution; the extra decode cost (~2 ms) is acceptable and frontal
@@ -108,37 +115,77 @@ pub async fn sleep_ms(ms: u32) {
     let _ = JsFuture::from(p).await;
 }
 
-/// Countdown "get ready" 5→1, shown as a large translucent overlay over the camera.
+/// Readiness countdown hold duration in seconds, shown over the camera as 5→1.
+const COUNTDOWN_SECS: u8 = 5;
+/// One countdown tick lasts this many milliseconds.
+const COUNTDOWN_TICK_MS: u32 = 1000;
+/// How often the readiness wait re-checks the pose-ready flag / running state.
+const READY_POLL_MS: u32 = 100;
+/// Hint shown while waiting for the user to step back until the whole body is
+/// in frame (all keypoints visible).
+const READY_HINT: &str = "Отойдите, чтобы всё тело было в кадре…";
+/// Hint shown during the hold count — the user is in frame, hold still.
+const HOLD_HINT: &str = "Держитесь…";
+
+/// Pre-session readiness countdown, shown as a large translucent overlay over
+/// the camera.
 ///
-/// Used in two places: before the exercise recording starts (after the «ОК»
-/// modal) and before the guided calibration collects repetitions. Waits until
-/// the camera reaches `Status::Running`, so the numbers do not tick over a
-/// black screen while the stream is still opening. Returns `true` when the
-/// countdown ran to completion (the caller decides what happens next, e.g.
-/// switching on the calibration collection); `false` when the session stopped
-/// or failed — the counter is reset in both cases.
+/// Phase 1 waits until all pose keypoints are visible — the user steps back
+/// until the whole body is in frame (no time limit; [`READY_HINT`] is shown).
+/// Phase 2 then holds a [`COUNTDOWN_SECS`]-second count. If the user leaves the
+/// frame during the count, it resets back to phase 1. Used in two places:
+/// before the exercise recording starts (after the «ОК» modal) and before the
+/// guided calibration collects repetitions. Waits until the camera reaches
+/// `Status::Running` first, so the overlay does not appear over a black screen.
+/// Returns `true` when the countdown ran to completion (the caller decides what
+/// happens next, e.g. switching on the calibration collection); `false` when
+/// the session stopped or failed — the counter is reset in both cases.
 pub async fn run_countdown(
     running: RwSignal<bool>,
     status: RwSignal<Status>,
     calib_countdown: RwSignal<u8>,
+    pose_ready: RwSignal<bool>,
+    info: RwSignal<String>,
 ) -> bool {
     // Wait while the camera is still opening (Loading). Note: `running` is
     // false until the stream opens, so it must not gate this wait. Any
     // terminal state (Error/Idle) means the session will not start.
     while status.get() == Status::Loading {
-        sleep_ms(100).await;
+        sleep_ms(READY_POLL_MS).await;
     }
     if status.get() != Status::Running {
         calib_countdown.set(0);
         return false;
     }
-    for i in (1..=5u8).rev() {
-        if !running.get() {
-            calib_countdown.set(0);
-            return false;
+    loop {
+        // Phase 1: wait until the whole body is in frame (all keypoints).
+        calib_countdown.set(0);
+        info.set(READY_HINT.into());
+        while !pose_ready.get() {
+            if !running.get() {
+                calib_countdown.set(0);
+                return false;
+            }
+            sleep_ms(READY_POLL_MS).await;
         }
-        calib_countdown.set(i);
-        sleep_ms(1000).await;
+        // Phase 2: the hold count; leaving the frame resets to phase 1.
+        info.set(HOLD_HINT.into());
+        let mut completed = true;
+        for i in (1..=COUNTDOWN_SECS).rev() {
+            if !running.get() {
+                calib_countdown.set(0);
+                return false;
+            }
+            if !pose_ready.get() {
+                completed = false;
+                break;
+            }
+            calib_countdown.set(i);
+            sleep_ms(COUNTDOWN_TICK_MS).await;
+        }
+        if completed {
+            break;
+        }
     }
     calib_countdown.set(0);
     true
@@ -220,7 +267,7 @@ pub fn draw_skeleton(canvas: &HtmlCanvasElement, video: &HtmlVideoElement, kps: 
 
     // Skeleton lines.
     ctx.set_stroke_style_str("#22d3ee");
-    ctx.set_line_width(3.0);
+    ctx.set_line_width(SKELETON_LINE_WIDTH);
     ctx.begin_path();
     for &(a, b) in CONNECTIONS {
         let (Some(la), Some(lb)) = (kps.get(a), kps.get(b)) else {
@@ -244,7 +291,7 @@ pub fn draw_skeleton(canvas: &HtmlCanvasElement, video: &HtmlVideoElement, kps: 
         let _ = ctx.arc(
             kp.x as f64 * vw,
             kp.y as f64 * vh,
-            5.0,
+            JOINT_RADIUS,
             0.0,
             std::f64::consts::PI * 2.0,
         );

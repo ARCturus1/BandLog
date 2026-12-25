@@ -1,7 +1,7 @@
 //! Trainer exercise catalog: joint, paired-ness and default thresholds, plus
 //! computing angles from pose keypoints (single-sided and paired).
 
-use super::camera::{KeyPoint, MIN_SCORE};
+use super::camera::{KEYPOINT_COUNT, KeyPoint, MIN_SCORE};
 use super::enums::Joint;
 use bandlog_core::rep_counter::{
     CountAt, GateAnchor, GateConfig, Side, angle_deg, keypoint_in_frame,
@@ -413,6 +413,18 @@ pub fn body_scale(kps: &[KeyPoint]) -> Option<f32> {
         });
     }
     best.filter(|v| v.is_finite() && *v > 1e-6)
+}
+
+/// Whether all 17 MoveNet keypoints are visible: confidence ≥ [`MIN_SCORE`]
+/// and inside the frame. This is the pre-session readiness gate — the user
+/// must step back until the whole body is in frame before the countdown
+/// starts; leaving the frame during the count resets it.
+pub fn all_keypoints_visible(kps: &[KeyPoint]) -> bool {
+    kps.len() >= KEYPOINT_COUNT
+        && (0..KEYPOINT_COUNT).all(|i| {
+            let k = &kps[i];
+            k.score.is_finite() && k.score >= MIN_SCORE && keypoint_in_frame(k.x, k.y)
+        })
 }
 
 /// Auxiliary-gate measurement for one side: (wrist-anchor distance, body

@@ -1,6 +1,6 @@
 //! Pre-start confirmation dialog over the universal `Modal`: explains that
-//! the recording begins 5 seconds after pressing «ОК» and advises
-//! calibrating the exercise the first time.
+//! the recording begins once the whole body is in frame (plus a short count)
+//! after pressing «ОК» and advises calibrating the exercise the first time.
 
 use leptos::prelude::*;
 
@@ -12,7 +12,7 @@ pub fn StartModal(on_ok: Callback<()>, on_calibrate: Callback<()>, hint: String)
     // call inside `message=` is not parsed correctly by the outer macro.
     let message = view! {
         <>
-            <p>"Запись упражнения начнётся через 5 секунд после нажатия «ОК»."</p>
+            <p>"Запись начнётся, когда всё тело будет в кадре, и через 5 секунд после этого."</p>
             <p class="muted small" style="margin-top:8px">
                 "Совет: в первый раз выполните калибровку упражнения — она подберёт \
                  углы под вашу амплитуду движений."
