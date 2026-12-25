@@ -10,6 +10,10 @@ use crate::filters::Ema;
 /// detection rate).
 const APPROACH_WINDOW: usize = 25;
 
+/// Smoothing alpha of the body-scale EMA in [`ApproachGuard`] — how much of the
+/// newest scale sample moves the smoothed value.
+const APPROACH_EMA_ALPHA: f32 = 0.3;
+
 /// Relative trend of the smoothed bone length over the window that counts as
 /// "walking toward/away from the camera". The metric is the difference of the
 /// window halves' means: random keypoint jitter cancels in both means (~1% on
@@ -47,7 +51,7 @@ impl Default for ApproachGuard {
 impl ApproachGuard {
     pub fn new() -> Self {
         Self {
-            ema: Ema::new(0.3),
+            ema: Ema::new(APPROACH_EMA_ALPHA),
             window: VecDeque::new(),
             streak: 0,
         }

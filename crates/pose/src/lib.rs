@@ -20,6 +20,10 @@ const MODEL_BYTES: &[u8] = include_bytes!("../models/movenet.onnx");
 /// the fallback / A-B option.
 const MODEL_THUNDER_BYTES: &[u8] = include_bytes!("../models/movenet_thunder_int8.onnx");
 
+/// Neutral gray padding value for letterboxing (mid-point of the 0..255 range),
+/// converted to the tensor's element type.
+const PAD_GRAY_U8: u8 = 127;
+
 /// One detected keypoint. `x`/`y` are normalized to the source frame ([0..1]).
 #[derive(Serialize, Clone, Copy, Debug)]
 pub struct KeyPoint {
@@ -211,14 +215,15 @@ impl PoseDetector {
         }
         let buf = match ty {
             TensorElementType::Uint8 => {
-                InputBuf::U8(ndarray::Array4::from_elem((1, size, size, 3), 127u8))
+                InputBuf::U8(ndarray::Array4::from_elem((1, size, size, 3), PAD_GRAY_U8))
             }
             TensorElementType::Int32 => {
                 InputBuf::I32(ndarray::Array4::from_elem((1, size, size, 3), 0))
             }
-            TensorElementType::Float32 => {
-                InputBuf::F32(ndarray::Array4::from_elem((1, size, size, 3), 127.0f32))
-            }
+            TensorElementType::Float32 => InputBuf::F32(ndarray::Array4::from_elem(
+                (1, size, size, 3),
+                PAD_GRAY_U8 as f32,
+            )),
             other => {
                 return Err(PoseError::Model(format!(
                     "unsupported model input dtype: {other:?}"
@@ -326,7 +331,7 @@ fn letterbox_into<T: From<u8> + Copy>(
     );
 
     let buf = tensor.as_slice_mut().expect("input tensor is contiguous");
-    buf.fill(T::from(127u8));
+    buf.fill(T::from(PAD_GRAY_U8));
     let pad_h = (size - new_h) / 2;
     let pad_w = (size - new_w) / 2;
 
