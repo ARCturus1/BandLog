@@ -27,7 +27,7 @@ use super::camera::{
     KeyPoint, PoseFrameArgs, capture_jpeg_b64, ctx2d, draw_skeleton, js_now, next_frame,
     open_camera, wait_video_ready,
 };
-use super::catalog::{body_scale, exercise_def, torso_openness};
+use super::catalog::{all_keypoints_visible, body_scale, exercise_def, torso_openness};
 use super::enums::Status;
 use crate::ipc;
 
@@ -40,7 +40,9 @@ use reset::{CalibMirrors, reset_calibration_session};
 use support::{
     AUTO_SAVE_MS, CalibSession, DiagLog, MIN_INFER_INTERVAL_MS, approach_guard_enabled, timing_ema,
 };
-pub use support::{CALIB_REPS_NEEDED, calibration_min_amplitude};
+pub use support::{
+    CALIB_MAX_CLOSE_FRAC, CALIB_MAX_TRUNC_FRAC, CALIB_REPS_NEEDED, calibration_min_amplitude,
+};
 
 pub use signals::LoopSignals;
 
@@ -126,6 +128,8 @@ pub async fn run_detection_loop(
         dbg_pair,
         log_lines,
         calib_countdown,
+        pose_ready,
+        countdown_active,
         down_thr,
         up_thr,
         calib_margin,
@@ -330,6 +334,9 @@ pub async fn run_detection_loop(
         {
             Ok(kps) => {
                 err_count = 0;
+                // Readiness gate for the pre-session countdown: all 17 keypoints
+                // visible means the user is far enough back for the whole body.
+                pose_ready.set(all_keypoints_visible(&kps));
                 // Invariant body scale for the approach guard (see `body_scale`);
                 // also surfaced as `gs` in the state line to verify stability.
                 let guard_scale_now = body_scale(&kps);
@@ -495,8 +502,11 @@ pub async fn run_detection_loop(
                                 }
                             }
                         }
-                    } else if calib_countdown.get_untracked() > 0 {
-                        // Countdown before calibration: the user is getting ready, no counting.
+                    } else if calib_countdown.get_untracked() > 0
+                        || countdown_active.get_untracked()
+                    {
+                        // Readiness/countdown active: the user is getting ready,
+                        // the session has not started — no counting.
                     } else {
                         count_frame(&mut CountFrameCtx {
                             def,
@@ -555,7 +565,10 @@ pub async fn run_detection_loop(
 
         // Set auto-save: 5 seconds without new reps →
         // a draft set in the DB and a new set starts (the count resets).
-        if !calibrating.get_untracked() && calib_countdown.get_untracked() == 0 {
+        if !calibrating.get_untracked()
+            && calib_countdown.get_untracked() == 0
+            && !countdown_active.get_untracked()
+        {
             let cur = detector.reps();
             let t = js_now();
             if cur > last_rep_count {

@@ -29,6 +29,9 @@ pub fn CalibIndicator(active: RwSignal<bool>) -> impl IntoView {
     }
 }
 
+/// How long the rep flash stays visible (ms) — matches the CSS fade animation.
+const REP_FLASH_MS: u32 = 750;
+
 /// Large translucent green check shown over the camera each time a rep is
 /// counted: the CSS animation fades it in and out over ~0.7 s, after which the
 /// node is removed. A new pulse re-shows it (the generation guard keeps a
@@ -43,7 +46,7 @@ pub fn RepFlash(pulse: RwSignal<u32>) -> impl IntoView {
         }
         visible.set(true);
         spawn_local(async move {
-            sleep_ms(750).await;
+            sleep_ms(REP_FLASH_MS).await;
             // Hide only if no newer pulse arrived while the animation ran.
             if pulse.get() == p {
                 visible.set(false);

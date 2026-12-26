@@ -14,13 +14,18 @@ use super::super::catalog::exercise_def;
 /// How many repetitions we ask for during guided calibration.
 pub const CALIB_REPS_NEEDED: u32 = 3;
 
+/// Smoothing weight of the newest sample in [`timing_ema`]; the previous value
+/// keeps `1 - alpha`. Matches the core `Ema` convention `alpha*sample + (1-alpha)*prev`.
+const TIMING_EMA_ALPHA: f64 = 0.2;
+
 /// EMA for pipeline timings: the first sample passes through so the log shows
-/// a real value immediately; later ones blend 80/20 to stay stable.
+/// a real value immediately; later ones blend [`TIMING_EMA_ALPHA`] of the new
+/// sample in to stay stable.
 pub fn timing_ema(prev: f64, sample: f64) -> f64 {
     if prev <= 0.0 {
         sample
     } else {
-        0.8 * prev + 0.2 * sample
+        TIMING_EMA_ALPHA * sample + (1.0 - TIMING_EMA_ALPHA) * prev
     }
 }
 
@@ -52,6 +57,17 @@ pub const CALIB_MIN_AMP_RATIO: f32 = 0.7;
 /// Floor for the minimum calibration amplitude, in degrees — exercises with a
 /// narrow default band still require at least this much observed movement.
 pub const CALIB_MIN_AMP_FLOOR: f32 = 15.0;
+
+/// Maximum share of calibration frames (0..1) with the working limb truncated
+/// at the frame edge. Above this the observed range is compressed and the
+/// calibrated thresholds would strand the counter, so the calibration is
+/// rejected. Shared by the auto-finish (detection/commit.rs) and the manual
+/// «Готово» path (trainer/mod.rs) so both gates stay identical.
+pub const CALIB_MAX_TRUNC_FRAC: f32 = 0.25;
+/// Maximum share of calibration frames (0..1) with the person too close to the
+/// camera — the limb fills the frame and perspective distorts the angles. Above
+/// this the calibration is rejected. Shared by both finish paths.
+pub const CALIB_MAX_CLOSE_FRAC: f32 = 0.25;
 
 /// The approach guard needs a scale that is invariant to the exercise itself.
 /// Whole-body knee movements also move/foreshorten the torso, so their projected

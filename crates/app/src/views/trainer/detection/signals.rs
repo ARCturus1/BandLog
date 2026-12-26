@@ -47,6 +47,13 @@ pub struct LoopSignals {
     /// reviewed/photographed after the fact; also written to the backend file.
     pub log_lines: RwSignal<Vec<String>>,
     pub calib_countdown: RwSignal<u8>,
+    /// True while all pose keypoints are visible — the pre-session readiness
+    /// gate the countdown waits for (the user steps back until the whole body
+    /// is in frame). Set by the loop every frame.
+    pub pose_ready: RwSignal<bool>,
+    /// True while the readiness countdown runs. The loop pauses rep counting and
+    /// auto-save for its whole duration — the session has not officially started.
+    pub countdown_active: RwSignal<bool>,
     pub down_thr: RwSignal<f32>,
     pub up_thr: RwSignal<f32>,
     /// Per-exercise calibration margin (degrees), persisted in pose_config.

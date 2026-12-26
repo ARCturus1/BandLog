@@ -11,7 +11,10 @@ use bandlog_core::rep_counter::{
     CycleCounter, RepDetector, Side, calibrate_thresholds, clamp_calib_margin, robust_amplitude,
 };
 
-use super::support::{CalibSession, DiagLog, calibration_min_amplitude, side_label};
+use super::support::{
+    CALIB_MAX_CLOSE_FRAC, CALIB_MAX_TRUNC_FRAC, CalibSession, DiagLog, calibration_min_amplitude,
+    side_label,
+};
 use crate::views::trainer::camera::js_now;
 use crate::views::trainer::catalog::ExerciseDef;
 
@@ -90,7 +93,7 @@ pub async fn commit_calibration(c: &mut CalibrationCommit<'_>) {
     let observed_amp = robust_amplitude(c.calib.samples()).unwrap_or(cmax - cmin);
     let min_amp = calibration_min_amplitude(c.def);
     let amplitude_ok = observed_amp >= min_amp;
-    if amplitude_ok && trunc_frac <= 0.25 && close_frac <= 0.25 {
+    if amplitude_ok && trunc_frac <= CALIB_MAX_TRUNC_FRAC && close_frac <= CALIB_MAX_CLOSE_FRAC {
         c.calib_finishing.set(true);
         c.cycle.reset();
         c.detector.restart();
@@ -134,7 +137,7 @@ pub async fn commit_calibration(c: &mut CalibrationCommit<'_>) {
                 "Калибровка не сохранена: амплитуда {:.0}° меньше требуемой {:.0}° — выполняйте повторения с полной амплитудой, до верхнего и нижнего конца.",
                 observed_amp, min_amp
             ));
-        } else if close_frac > 0.25 {
+        } else if close_frac > CALIB_MAX_CLOSE_FRAC {
             c.info.set(format!(
                 "Калибровка не сохранена: вы слишком близко к камере ({:.0}% кадров) — рука заполняет кадр, углы искажены перспективой. Отойдите на 2–3 метра, чтобы тело целиком помещалось в кадр.",
                 close_frac * 100.0

@@ -13,6 +13,7 @@ pub fn CalibrationPanel(
     calibrating: RwSignal<bool>,
     calib_reps: RwSignal<u32>,
     calib_countdown: RwSignal<u8>,
+    countdown_active: RwSignal<bool>,
     down_thr: RwSignal<f32>,
     up_thr: RwSignal<f32>,
     calib_margin: RwSignal<f32>,
@@ -30,7 +31,7 @@ pub fn CalibrationPanel(
                     {move || format!("{}° / {}°", down_thr.get() as i32, up_thr.get() as i32)}
                 </span>
             </div>
-            <Show when=move || !calibrating.get() && calib_countdown.get() == 0>
+            <Show when=move || !calibrating.get() && calib_countdown.get() == 0 && !countdown_active.get()>
                 <button
                     class="btn"
                     style="margin-top:8px;width:100%"

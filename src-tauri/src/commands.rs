@@ -18,6 +18,11 @@ use tauri::State;
 
 use crate::AppState;
 
+/// Default history page size when the caller omits `limit`.
+const DEFAULT_HISTORY_LIMIT: u32 = 100;
+/// Default dashboard range (days) when the caller omits `range_days`.
+const DEFAULT_DASHBOARD_DAYS: i64 = 30;
+
 /// Every command returns the serializable IPC error type: domain errors
 /// (a missing band) stay typed, everything else surfaces as invalid data.
 type R<T> = Result<T, bandlog_core::error::IpcError>;
@@ -187,13 +192,19 @@ pub async fn exercise_history(
     limit: Option<u32>,
 ) -> R<Vec<HistoryPoint>> {
     let db = lock(&state).map_err(map_err)?;
-    repo::analytics::exercise_history(db.conn(), &exercise_id, limit.unwrap_or(100)).map_err(db_err)
+    repo::analytics::exercise_history(
+        db.conn(),
+        &exercise_id,
+        limit.unwrap_or(DEFAULT_HISTORY_LIMIT),
+    )
+    .map_err(db_err)
 }
 
 #[tauri::command]
 pub async fn dashboard(state: State<'_, AppState>, range_days: Option<i64>) -> R<DashboardView> {
     let db = lock(&state).map_err(map_err)?;
-    repo::analytics::dashboard(db.conn(), range_days.unwrap_or(30)).map_err(db_err)
+    repo::analytics::dashboard(db.conn(), range_days.unwrap_or(DEFAULT_DASHBOARD_DAYS))
+        .map_err(db_err)
 }
 
 // ------------------------------------------------------------------- Pose
