@@ -5,7 +5,7 @@
 
 use leptos::prelude::*;
 
-use bandlog_core::rep_counter::CycleCounter;
+use bandlog_core::shape::CycleCounter;
 
 use super::support::CalibSession;
 

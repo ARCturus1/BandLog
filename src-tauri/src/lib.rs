@@ -96,6 +96,7 @@ pub fn run() {
             commands::add_calibration,
             // Exercises
             commands::list_exercises,
+            commands::list_trainer_exercises,
             commands::save_exercise,
             commands::delete_exercise,
             // Session

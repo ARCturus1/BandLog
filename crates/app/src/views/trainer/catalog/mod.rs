@@ -1,385 +1,12 @@
-//! Trainer exercise catalog: joint, paired-ness and default thresholds, plus
-//! computing angles from pose keypoints (single-sided and paired).
+//! Trainer catalog helpers: body-scale / torso-openness geometry shared by the
+//! guards and quality gates, working-side selection, and per-frame pose
+//! quality checks.
+//!
+//! The exercise catalog itself (shapes, thresholds, hints) lives in the DB —
+//! see `bandlog_core::shape` and the `list_trainer_exercises` IPC command.
 
 use super::camera::{KEYPOINT_COUNT, KeyPoint, MIN_SCORE};
-use super::enums::Joint;
-use bandlog_core::rep_counter::{
-    CountAt, GateAnchor, GateConfig, Side, angle_deg, keypoint_in_frame,
-};
-
-mod exercise;
-pub use exercise::ExerciseDef;
-
-// Knee angle (hip/knee/ankle).
-const L_HIP: usize = 11;
-const L_KNEE: usize = 13;
-const L_ANKLE: usize = 15;
-const R_HIP: usize = 12;
-const R_KNEE: usize = 14;
-const R_ANKLE: usize = 16;
-// Elbow angle (shoulder/elbow/wrist).
-const L_SHOULDER: usize = 5;
-const L_ELBOW: usize = 7;
-const L_WRIST: usize = 9;
-const R_SHOULDER: usize = 6;
-const R_ELBOW: usize = 8;
-const R_WRIST: usize = 10;
-
-pub const EXERCISES: &[ExerciseDef] = &[
-    // Legs (knee angle)
-    ExerciseDef {
-        id: "ex-squat",
-        name: "Присед",
-        hint: "Станьте целиком в кадр, лучше боком к камере; камера на уровне бёдер, стопы на ширине плеч.",
-        joint: Joint::Knee,
-        pair: false,
-        count_at: CountAt::Up,
-        gate: None,
-        default_down: 100.0,
-        default_up: 160.0,
-    },
-    ExerciseDef {
-        id: "ex-lunge",
-        name: "Выпады",
-        hint: "Боком к камере; отойдите на 2–3 метра, чтобы бедро, колено и голень рабочей ноги были в кадре.",
-        joint: Joint::Knee,
-        pair: false,
-        count_at: CountAt::Up,
-        gate: None,
-        default_down: 100.0,
-        default_up: 160.0,
-    },
-    ExerciseDef {
-        id: "ex-band-squat",
-        name: "Присед с резиной",
-        hint: "Целиком в кадр, боком; резинка под стопами, отойдите так, чтобы колени не выходили за нижний край.",
-        joint: Joint::Knee,
-        pair: false,
-        count_at: CountAt::Up,
-        gate: None,
-        default_down: 100.0,
-        default_up: 160.0,
-    },
-    ExerciseDef {
-        id: "ex-rdl",
-        name: "Румынская тяга",
-        hint: "Боком к камере, спину держите прямо; отойдите, чтобы таз и колени были полностью в кадре.",
-        joint: Joint::Knee,
-        pair: false,
-        count_at: CountAt::Up,
-        gate: None,
-        default_down: 100.0,
-        default_up: 160.0,
-    },
-    // Arms (elbow angle)
-    ExerciseDef {
-        id: "ex-pushup",
-        name: "Отжимания",
-        hint: "Боком к камере, тело целиком в кадре; не подходите слишком близко — плечо, локоть и запястье должны быть видны.",
-        joint: Joint::Elbow,
-        pair: false,
-        count_at: CountAt::Up,
-        gate: None,
-        default_down: 95.0,
-        default_up: 160.0,
-    },
-    ExerciseDef {
-        id: "ex-bench",
-        name: "Жим лёжа",
-        hint: "Камера сбоку; лежите так, чтобы локоть, плечо и запястье были в кадре.",
-        joint: Joint::Elbow,
-        pair: false,
-        count_at: CountAt::Up,
-        gate: None,
-        default_down: 95.0,
-        default_up: 160.0,
-    },
-    ExerciseDef {
-        id: "ex-ohp",
-        name: "Жим стоя",
-        hint: "Целиком в кадр, фронтально или боком; отойдите на 2–3 метра, чтобы руки полностью разгибались в кадре.",
-        joint: Joint::Elbow,
-        pair: false,
-        count_at: CountAt::Up,
-        gate: None,
-        default_down: 95.0,
-        default_up: 160.0,
-    },
-    ExerciseDef {
-        id: "ex-row",
-        name: "Тяга штанги в наклоне",
-        hint: "Боком к камере в наклоне; таз, плечо и локоть должны быть в кадре.",
-        joint: Joint::Elbow,
-        pair: false,
-        count_at: CountAt::Down,
-        gate: Some(GateConfig::new(GateAnchor::Hip)),
-        default_down: 90.0,
-        default_up: 160.0,
-    },
-    ExerciseDef {
-        id: "ex-band-row",
-        name: "Тяга резинки к поясу",
-        hint: "Боком или фронтально, резинка закреплена спереди; локоть и плечо тянущей руки — в кадре, корпус (таз) целиком.",
-        joint: Joint::Elbow,
-        pair: false,
-        count_at: CountAt::Down,
-        gate: Some(GateConfig::new(GateAnchor::Hip)),
-        default_down: 90.0,
-        default_up: 160.0,
-    },
-    ExerciseDef {
-        id: "ex-row-chest",
-        name: "Горизонтальная тяга к груди",
-        hint: "Боком или фронтально, резинка закреплена спереди на уровне груди; тяните руки к корпусу — локоть и плечо рабочей руки в кадре, корпус (таз) целиком.",
-        joint: Joint::Elbow,
-        pair: false,
-        count_at: CountAt::Down,
-        gate: Some(GateConfig::new(GateAnchor::Hip)),
-        default_down: 90.0,
-        default_up: 160.0,
-    },
-    ExerciseDef {
-        id: "ex-row-chest-one",
-        name: "Горизонтальная тяга к груди одной рукой",
-        hint: "Боком или фронтально, резинка закреплена спереди на уровне груди; работайте одной рукой — локоть и плечо рабочей руки в кадре, корпус (таз) целиком.",
-        joint: Joint::Elbow,
-        pair: true,
-        count_at: CountAt::Down,
-        gate: Some(GateConfig::new(GateAnchor::Hip)),
-        default_down: 90.0,
-        default_up: 160.0,
-    },
-    ExerciseDef {
-        id: "ex-band-facepull",
-        name: "Тяга резинки к лицу",
-        hint: "Фронтально к камере, локти на уровне плеч; отойдите, чтобы локти не выходили за края кадра, плечо и запястье рабочей руки — в кадре.",
-        joint: Joint::Elbow,
-        pair: false,
-        count_at: CountAt::Down,
-        gate: None,
-        default_down: 90.0,
-        default_up: 160.0,
-    },
-    ExerciseDef {
-        id: "ex-band-bench",
-        name: "Жим лёжа с резиной",
-        hint: "Камера сбоку; лежите так, чтобы локоть, плечо и запястье были видны.",
-        joint: Joint::Elbow,
-        pair: false,
-        count_at: CountAt::Up,
-        gate: None,
-        default_down: 95.0,
-        default_up: 160.0,
-    },
-    // Arms, two-handed (elbow angle)
-    ExerciseDef {
-        id: "ex-curl-both",
-        name: "Подъём на бицепс",
-        hint: "Фронтально, корпус неподвижно; отойдите на 2–3 метра, чтобы локти не выходили за кадр.",
-        joint: Joint::Elbow,
-        pair: false,
-        count_at: CountAt::Down,
-        gate: Some(GateConfig::new(GateAnchor::Shoulder)),
-        default_down: 60.0,
-        default_up: 150.0,
-    },
-    // Paired (one-sided, elbow angle)
-    ExerciseDef {
-        id: "ex-curl",
-        name: "Подъём на бицепс одной рукой",
-        hint: "Фронтально; корпус неподвижен, работайте одной рукой — она должна быть целиком в кадре.",
-        joint: Joint::Elbow,
-        pair: true,
-        count_at: CountAt::Down,
-        gate: Some(GateConfig::new(GateAnchor::Shoulder)),
-        default_down: 60.0,
-        default_up: 150.0,
-    },
-    ExerciseDef {
-        id: "ex-press",
-        name: "Жим одной рукой",
-        hint: "Фронтально или боком; отойдите так, чтобы поднятая рука не выходила за верхний край кадра.",
-        joint: Joint::Elbow,
-        pair: true,
-        count_at: CountAt::Up,
-        gate: None,
-        default_down: 95.0,
-        default_up: 160.0,
-    },
-    ExerciseDef {
-        id: "ex-ohp-one",
-        name: "Жим стоя одной рукой",
-        hint: "Фронтально; отойдите на 2–3 метра — поднятая рука должна полностью помещаться в кадр.",
-        joint: Joint::Elbow,
-        pair: true,
-        count_at: CountAt::Up,
-        gate: None,
-        default_down: 95.0,
-        default_up: 160.0,
-    },
-    ExerciseDef {
-        id: "ex-kb-row",
-        name: "Тяга гири одной рукой",
-        hint: "Боком к камере, наклонитесь; плечо, локоть и запястье рабочей руки — в кадре, корпус (таз) целиком.",
-        joint: Joint::Elbow,
-        pair: true,
-        count_at: CountAt::Down,
-        gate: Some(GateConfig::new(GateAnchor::Hip)),
-        default_down: 90.0,
-        default_up: 160.0,
-    },
-];
-
-/// Minimum change of the smoothed angle (°) for a side to be picked as the
-/// working side (initial pick) or to take over from the locked side (a switch
-/// requires this floor PLUS dominance — see `active_side_locked`). It does NOT
-/// gate feeding the detector: the locked side is fed every frame, including
-/// the still frames at the movement extremes where the confirmation filters
-/// complete.
-///
-/// Applied to the EMA-smoothed per-frame delta, which is roughly HALF the raw
-/// change (EMA alpha = 0.5): a typical paired rep moves 1–3°/frame smoothed,
-/// so the threshold must stay well below that — at 3° slow paired reps never
-/// registered (the active side came back None for most of the movement).
-pub const MIN_MOTION: f32 = 1.0;
-
-pub fn exercise_def(id: &str) -> &'static ExerciseDef {
-    EXERCISES
-        .iter()
-        .find(|e| e.id == id)
-        .unwrap_or(&EXERCISES[0])
-}
-
-/// One side reading: (sum of confidences, angle in degrees, body scale).
-///
-/// Body scale is the distance between the joint's first two keypoints
-/// (shoulder–elbow, hip–knee) in normalized frame units — a bone length, so it
-/// is invariant to the joint angle (a repetition does not change it) and
-/// changes only with the camera distance. The approach guard watches it to
-/// suppress counting while the person walks toward/away from the phone.
-type SideReading = Option<(f32, f32, f32)>;
-/// A pair of readings (left side, right side).
-type SidePair = (SideReading, SideReading);
-
-/// One side's usable reading: (angle in degrees, body scale).
-type JointReading = Option<(f32, f32)>;
-/// A pair of joint readings (left side, right side).
-type JointReadingPair = (JointReading, JointReading);
-
-/// Angles and confidence of both sides of a joint: (left, right).
-fn side_angles(
-    kps: &[KeyPoint],
-    a: usize,
-    b: usize,
-    c: usize,
-    a2: usize,
-    b2: usize,
-    c2: usize,
-) -> SidePair {
-    let side = |p: usize, q: usize, r: usize| -> SideReading {
-        let (x, y, z) = (kps.get(p)?, kps.get(q)?, kps.get(r)?);
-        // Confidence AND in-frame: a truncated limb (keypoint outside the
-        // frame) gets extrapolated coordinates — the angle from them is
-        // garbage. A raised arm leaving the frame, for example, calibrated
-        // the press range ~35° below the real one and stranded the counter.
-        if !x.score.is_finite()
-            || !y.score.is_finite()
-            || !z.score.is_finite()
-            || x.score < MIN_SCORE
-            || y.score < MIN_SCORE
-            || z.score < MIN_SCORE
-            || !keypoint_in_frame(x.x, x.y)
-            || !keypoint_in_frame(y.x, y.y)
-            || !keypoint_in_frame(z.x, z.y)
-        {
-            return None;
-        }
-        let angle = angle_deg((x.x, x.y), (y.x, y.y), (z.x, z.y));
-        let scale = (x.x - y.x).hypot(x.y - y.y);
-        if !angle.is_finite() || !scale.is_finite() || scale <= 1e-6 {
-            return None;
-        }
-        Some((x.score + y.score + z.score, angle, scale))
-    };
-    (side(a, b, c), side(a2, b2, c2))
-}
-
-/// True when any EXISTING keypoint of the side's joint sits outside the frame
-/// (the limb is truncated at the frame edge).
-///
-/// Used to tell a garbage calibration apart from a genuine one: when the
-/// working limb repeatedly leaves the frame (person too close to the camera),
-/// the out-of-frame frames are dropped from the samples, so the observed range
-/// is compressed below the real movement range and the calibrated thresholds
-/// would strand the counter (the bottom never reaches `down`). A calibration
-/// whose out-of-frame share is high is rejected instead of saved — that is a
-/// reliable truncation signal, unlike comparing the band against the exercise
-/// defaults (which false-rejects a genuine shallow/deep form).
-pub fn side_out_of_frame(def: &ExerciseDef, kps: &[KeyPoint], side: Side) -> bool {
-    let idx = match (def.joint, side) {
-        (Joint::Elbow, Side::Left) => [L_SHOULDER, L_ELBOW, L_WRIST],
-        (Joint::Elbow, Side::Right) => [R_SHOULDER, R_ELBOW, R_WRIST],
-        (Joint::Knee, Side::Left) => [L_HIP, L_KNEE, L_ANKLE],
-        (Joint::Knee, Side::Right) => [R_HIP, R_KNEE, R_ANKLE],
-    };
-    idx.iter()
-        .any(|&i| kps.get(i).is_some_and(|k| !keypoint_in_frame(k.x, k.y)))
-}
-
-/// True when the body scale (shoulder–elbow for the elbow joint, hip–knee for
-/// the knee, in normalized frame units) is large enough that the person is too
-/// close to the camera: the limb fills the frame and the keypoints become
-/// perspective garbage — joint angles collapse far below the real movement
-/// range (e.g. a press calibrated to a 42° "bottom"), and the out-of-frame
-/// truncation check does NOT catch it because the keypoints are still inside
-/// the frame.
-///
-/// The limits are generous: they catch extreme proximity (the limb spanning a
-/// large share of the frame, as when the phone is held at arm's length) without
-/// false-flagging a 2–3 m setup, where the upper arm is ~0.1 and the thigh
-/// ~0.15 of the frame.
-pub fn too_close(def: &ExerciseDef, scale: f32) -> bool {
-    let limit = match def.joint {
-        Joint::Elbow => 0.20, // upper arm
-        Joint::Knee => 0.30,  // thigh is longer
-    };
-    scale > limit
-}
-
-/// How "open" the torso faces the camera: the shoulder-line width relative to
-/// the torso length (shoulder midpoint → hip midpoint), in normalized frame
-/// units.
-///
-/// Frontal → the shoulders read wide (high value); when the torso turns toward
-/// or away from the camera the shoulder line foreshortens in the 2D projection
-/// (low value). Used to tell a genuine movement apart from the 2D elbow-angle
-/// distortion a torso turn causes — the elbow angle is computed purely in the
-/// image plane (see `angle_deg`), so when the working arm tilts out of that
-/// plane its projected angle no longer reflects the true extension.
-///
-/// `None` when a shoulder or hip keypoint is missing or below [`MIN_SCORE`].
-pub fn torso_openness(kps: &[KeyPoint]) -> Option<f32> {
-    let kp = |i: usize| {
-        kps.get(i)
-            .filter(|k| k.score.is_finite() && k.score >= MIN_SCORE && keypoint_in_frame(k.x, k.y))
-    };
-    let ls = kp(L_SHOULDER)?;
-    let rs = kp(R_SHOULDER)?;
-    let lh = kp(L_HIP)?;
-    let rh = kp(R_HIP)?;
-    let shoulder_w = (rs.x - ls.x).hypot(rs.y - ls.y);
-    let torso_len = ((ls.x + rs.x) / 2.0 - (lh.x + rh.x) / 2.0)
-        .hypot((ls.y + rs.y) / 2.0 - (lh.y + rh.y) / 2.0);
-    if !torso_len.is_finite() || torso_len < 1e-6 {
-        return None;
-    }
-    let openness = shoulder_w / torso_len;
-    if !openness.is_finite() {
-        None
-    } else {
-        Some(openness)
-    }
-}
+use bandlog_core::shape::{ExerciseShape, Side, keypoint_in_frame, measure, source_indices};
 
 /// Movement-invariant body scale for the approach guard: the LARGER of the
 /// torso length and the shoulder-line width, in normalized frame units.
@@ -396,10 +23,10 @@ pub fn body_scale(kps: &[KeyPoint]) -> Option<f32> {
         kps.get(i)
             .filter(|k| k.score.is_finite() && k.score >= MIN_SCORE && keypoint_in_frame(k.x, k.y))
     };
-    let ls = kp(L_SHOULDER);
-    let rs = kp(R_SHOULDER);
-    let lh = kp(L_HIP);
-    let rh = kp(R_HIP);
+    let ls = kp(5);
+    let rs = kp(6);
+    let lh = kp(11);
+    let rh = kp(12);
     let mut best: Option<f32> = None;
     if let (Some(ls), Some(rs)) = (ls, rs) {
         best = Some((rs.x - ls.x).hypot(rs.y - ls.y));
@@ -415,6 +42,33 @@ pub fn body_scale(kps: &[KeyPoint]) -> Option<f32> {
     best.filter(|v| v.is_finite() && *v > 1e-6)
 }
 
+/// How "open" the torso faces the camera: the shoulder-line width relative to
+/// the torso length (shoulder midpoint → hip midpoint), in normalized frame
+/// units. Frontal → wide; turned toward/away → foreshortened. Used by the
+/// axis-view guard to detect the camera sitting on the body's long axis.
+pub fn torso_openness(kps: &[KeyPoint]) -> Option<f32> {
+    let kp = |i: usize| {
+        kps.get(i)
+            .filter(|k| k.score.is_finite() && k.score >= MIN_SCORE && keypoint_in_frame(k.x, k.y))
+    };
+    let ls = kp(5)?;
+    let rs = kp(6)?;
+    let lh = kp(11)?;
+    let rh = kp(12)?;
+    let shoulder_w = (rs.x - ls.x).hypot(rs.y - ls.y);
+    let torso_len = ((ls.x + rs.x) / 2.0 - (lh.x + rh.x) / 2.0)
+        .hypot((ls.y + rs.y) / 2.0 - (lh.y + rh.y) / 2.0);
+    if !torso_len.is_finite() || torso_len < 1e-6 {
+        return None;
+    }
+    let openness = shoulder_w / torso_len;
+    if !openness.is_finite() {
+        None
+    } else {
+        Some(openness)
+    }
+}
+
 /// Whether all 17 MoveNet keypoints are visible: confidence ≥ [`MIN_SCORE`]
 /// and inside the frame. This is the pre-session readiness gate — the user
 /// must step back until the whole body is in frame before the countdown
@@ -427,101 +81,154 @@ pub fn all_keypoints_visible(kps: &[KeyPoint]) -> bool {
         })
 }
 
-/// Auxiliary-gate measurement for one side: (wrist-anchor distance, body
-/// scale). The anchor is the exercise's [`GateAnchor`]: the hip for rowing
-/// pulls, the shoulder for curls / face pulls. Body scale normalizes the
-/// travel threshold to the person's size (torso for the hip anchor, upper
-/// arm for the shoulder anchor), making it invariant to camera distance.
-///
-/// `None` when the exercise has no gate or a required keypoint is missing or
-/// below [`MIN_SCORE`] — the loop then feeds nothing and the hard gate
-/// suppresses the rep (person out of frame / walking toward the phone).
-pub fn gate_measurement(def: &ExerciseDef, kps: &[KeyPoint], side: Side) -> Option<(f32, f32)> {
-    let anchor = def.gate?.anchor;
-    let (sh_i, el_i, wr_i, hip_i, hip_alt) = match side {
-        Side::Left => (L_SHOULDER, L_ELBOW, L_WRIST, 11, 12),
-        Side::Right => (R_SHOULDER, R_ELBOW, R_WRIST, 12, 11),
+/// Sum of the side's keypoint confidences (arm + leg points) — a rough
+/// "how well is this side seen" score for side selection.
+fn side_score(kps: &[KeyPoint], side: Side) -> f32 {
+    let (ls, le, lw, lh, lk, la) = match side {
+        Side::Left => (5, 7, 9, 11, 13, 15),
+        Side::Right => (6, 8, 10, 12, 14, 16),
     };
-    let kp = |i: usize| {
-        kps.get(i)
-            .filter(|k| k.score.is_finite() && k.score >= MIN_SCORE && keypoint_in_frame(k.x, k.y))
-    };
-    let wr = kp(wr_i)?;
-    let sh = kp(sh_i)?;
-    let (dist, scale) = match anchor {
-        GateAnchor::Hip => {
-            let hip = kp(hip_i).or_else(|| kp(hip_alt))?;
-            (
-                (wr.x - hip.x).hypot(wr.y - hip.y),
-                (sh.x - hip.x).hypot(sh.y - hip.y),
-            )
-        }
-        GateAnchor::Shoulder => {
-            let el = kp(el_i)?;
-            (
-                (wr.x - sh.x).hypot(wr.y - sh.y),
-                (sh.x - el.x).hypot(sh.y - el.y),
-            )
-        }
-    };
-    if !dist.is_finite() || !scale.is_finite() || dist < 0.0 || scale <= 1e-6 {
-        return None;
-    }
-    Some((dist, scale))
+    [ls, le, lw, lh, lk, la]
+        .iter()
+        .filter_map(|&i| kps.get(i))
+        .filter(|k| k.score.is_finite() && k.score >= MIN_SCORE && keypoint_in_frame(k.x, k.y))
+        .map(|k| k.score)
+        .sum()
 }
 
-/// Target joint angles and body scale for the exercise: (left side, right side).
-fn joint_side_angles(def: &ExerciseDef, kps: &[KeyPoint]) -> SidePair {
-    match def.joint {
-        Joint::Knee => side_angles(kps, L_HIP, L_KNEE, L_ANKLE, R_HIP, R_KNEE, R_ANKLE),
-        Joint::Elbow => side_angles(
-            kps, L_SHOULDER, L_ELBOW, L_WRIST, R_SHOULDER, R_ELBOW, R_WRIST,
-        ),
-    }
-}
-
-/// Target joint reading for the exercise on the locked side:
-/// (angle in degrees, body scale).
+/// Working side for a NON-paired exercise: the locked side is kept while its
+/// tracked geometry resolves; otherwise the better-seen side wins.
 ///
-/// Side-locked for non-paired exercises: once a side is chosen, keep it while
-/// its keypoints stay visible. Picking the higher-confidence side per frame
-/// lets the angle jump between the two sides whenever the confidence flips —
-/// the EMA sees a jump as movement and the counter can double-count one rep
-/// or swallow it entirely. Returns (reading, side).
-pub fn joint_angle_locked(
-    def: &ExerciseDef,
-    kps: &[KeyPoint],
-    prev: Option<Side>,
-) -> (JointReading, Option<Side>) {
-    let (left, right) = joint_side_angles(def, kps);
-    // Stay on the locked side while it is still visible.
+/// Picking the higher-confidence side per frame lets the measurement jump
+/// between the two sides whenever the confidence flips — the smoother reads a
+/// jump as movement and the counter can double-count one rep or swallow it.
+pub fn select_side(shape: &ExerciseShape, kps: &[KeyPoint], prev: Option<Side>) -> Option<Side> {
+    let resolves = |side: Side| measure(shape, kps, Some(side), None, None).stroke.is_some();
+    let l_ok = resolves(Side::Left);
+    let r_ok = resolves(Side::Right);
     match prev {
-        Some(Side::Left) if left.is_some() => {
-            return (left.map(|(_, a, s)| (a, s)), Some(Side::Left));
-        }
-        Some(Side::Right) if right.is_some() => {
-            return (right.map(|(_, a, s)| (a, s)), Some(Side::Right));
-        }
+        Some(Side::Left) if l_ok => return Some(Side::Left),
+        Some(Side::Right) if r_ok => return Some(Side::Right),
         _ => {}
     }
-    // No lock (or the locked side disappeared): pick the more confident one.
-    match (left, right) {
-        (Some((sl, al, scl)), Some((sr, ar, scr))) => {
-            if sl >= sr {
-                (Some((al, scl)), Some(Side::Left))
+    match (l_ok, r_ok) {
+        (true, true) => {
+            if side_score(kps, Side::Left) >= side_score(kps, Side::Right) {
+                Some(Side::Left)
             } else {
-                (Some((ar, scr)), Some(Side::Right))
+                Some(Side::Right)
             }
         }
-        (Some((_, al, scl)), None) => (Some((al, scl)), Some(Side::Left)),
-        (None, Some((_, ar, scr))) => (Some((ar, scr)), Some(Side::Right)),
-        (None, None) => (None, None),
+        (true, false) => Some(Side::Left),
+        (false, true) => Some(Side::Right),
+        (false, false) => None,
     }
 }
 
-/// Target joint readings for both sides: (left, right), each
-/// (angle in degrees, body scale).
-pub fn joint_angles_both(def: &ExerciseDef, kps: &[KeyPoint]) -> JointReadingPair {
-    let (left, right) = joint_side_angles(def, kps);
-    (left.map(|(_, a, s)| (a, s)), right.map(|(_, a, s)| (a, s)))
+/// Per-frame pose quality for the calibration gates:
+/// `(working limb truncated at the frame edge, body too close to the camera)`.
+///
+/// Truncation: an existing keypoint of the tracked/reference/static geometry
+/// sits outside the frame — the model extrapolates it and the measurement is
+/// garbage. Too close: the shape's scale segment fills the frame (the limb
+/// spans a large share of it), so the projection is perspective garbage even
+/// though every keypoint is still inside.
+pub fn frame_quality(shape: &ExerciseShape, kps: &[KeyPoint], side: Option<Side>) -> (bool, bool) {
+    let outside = |i: usize| {
+        kps.get(i).is_some_and(|k| {
+            k.score.is_finite() && k.score >= MIN_SCORE && !keypoint_in_frame(k.x, k.y)
+        })
+    };
+    // Truncation: any keypoint the shape's geometry reads from sits outside.
+    // Generic points resolve via the working side (source_indices).
+    let mut oof = false;
+    for bp in [shape.tracked.point, shape.tracked.reference] {
+        for i in source_indices(bp, side) {
+            oof |= outside(i);
+        }
+    }
+    for a in &shape.statics {
+        for i in source_indices(a.point, side) {
+            oof |= outside(i);
+        }
+        let zone_bp = match a.zone {
+            bandlog_core::shape::AnchorZone::Level { level, .. }
+            | bandlog_core::shape::AnchorZone::Near { target: level, .. } => level,
+        };
+        for i in source_indices(zone_bp, side) {
+            oof |= outside(i);
+        }
+    }
+    // Too close: the scale segment is large relative to the frame.
+    let limit = match shape.tracked.scale {
+        bandlog_core::shape::ScaleBasis::UpperArm => 0.20,
+        bandlog_core::shape::ScaleBasis::Thigh => 0.30,
+        bandlog_core::shape::ScaleBasis::Torso | bandlog_core::shape::ScaleBasis::ShoulderWidth => {
+            0.35
+        }
+    };
+    let close =
+        bandlog_core::shape::scale_of(shape.tracked.scale, kps, side).is_some_and(|s| s > limit);
+    (oof, close)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bandlog_core::shape::seeded_shapes;
+
+    fn pt(x: f32, y: f32, score: f32) -> KeyPoint {
+        KeyPoint { x, y, score }
+    }
+
+    fn squat() -> ExerciseShape {
+        seeded_shapes()
+            .into_iter()
+            .find(|s| s.id == "ex-squat")
+            .unwrap()
+            .shape
+    }
+
+    #[test]
+    fn select_side_keeps_the_locked_side_and_falls_back_by_score() {
+        let mut kps = vec![pt(0.5, 0.5, 0.9); KEYPOINT_COUNT];
+        // Left leg fully visible, right leg truncated (outside the frame).
+        kps[11] = pt(0.5, 0.5, 0.9);
+        kps[13] = pt(0.5, 0.8, 0.9);
+        kps[12] = pt(1.5, 0.5, 0.9);
+        kps[14] = pt(1.5, 0.8, 0.9);
+        let shape = squat();
+        // No lock: the visible side wins.
+        assert_eq!(select_side(&shape, &kps, None), Some(Side::Left));
+        // Locked Left stays even though both "resolve" checks... (right is
+        // truncated, so it could not anyway).
+        assert_eq!(
+            select_side(&shape, &kps, Some(Side::Left)),
+            Some(Side::Left)
+        );
+        // Locked Right (truncated) falls back to the visible Left.
+        assert_eq!(
+            select_side(&shape, &kps, Some(Side::Right)),
+            Some(Side::Left)
+        );
+    }
+
+    #[test]
+    fn frame_quality_flags_truncation_and_proximity() {
+        let mut kps = vec![pt(0.5, 0.5, 0.9); KEYPOINT_COUNT];
+        kps[11] = pt(0.5, 0.5, 0.9);
+        kps[13] = pt(0.5, 0.8, 0.9);
+        kps[9] = pt(0.5, 0.2, 0.9);
+        kps[10] = pt(0.52, 0.2, 0.9);
+        kps[5] = pt(0.48, 0.15, 0.9);
+        kps[6] = pt(0.52, 0.15, 0.9);
+        let shape = squat();
+        let (oof, close) = frame_quality(&shape, &kps, Some(Side::Left));
+        assert!(!oof);
+        assert!(!close);
+        // Truncate the tracked knee (generic → left side): flagged.
+        kps[13] = pt(1.5, 0.8, 0.9);
+        let (oof, _) = frame_quality(&shape, &kps, Some(Side::Left));
+        assert!(oof);
+    }
 }

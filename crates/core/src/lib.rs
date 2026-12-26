@@ -5,7 +5,7 @@ pub mod domain;
 pub mod error;
 pub mod filters;
 pub mod model;
-pub mod rep_counter;
+pub mod shape;
 pub mod stats;
 
 pub use domain::band::{BandSpec, CalibPoint};

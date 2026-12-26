@@ -7,13 +7,13 @@
 //!
 //! Where each filter sits in the pipeline:
 //!
-//! 1. [`Ema`] smooths the raw joint angle every frame (detection loop);
-//! 2. [`ConfirmFilter`] requires the angle to stay past a threshold for several
-//!    frames in a row before the phase or a rep changes ([`crate::rep_counter`]);
+//! 1. [`Ema`] smooths the raw stroke every frame (detection loop);
+//! 2. [`ConfirmFilter`] requires the stroke to stay past a threshold for several
+//!    frames in a row before the phase or a rep changes
+//!    ([`crate::shape::StrokeCounter`]);
 //! 3. the hysteresis band between the two thresholds absorbs what is left;
-//! 4. confidence (`MIN_SCORE`) and per-side motion (`MIN_MOTION`) drop samples
-//!    the model is unsure about — those live in the app crate, next to the
-//!    keypoints they guard.
+//! 4. keypoint confidence (`MIN_SCORE`) drops samples the model is unsure
+//!    about — it lives next to the keypoints it guards.
 
 /// Weight of the newest sample in the moving average (0..1).
 ///
