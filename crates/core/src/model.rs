@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use crate::domain::band::{BandSpec, CalibPoint};
 use crate::domain::intensity::{Intensity, IntensitySource};
 use crate::domain::load::{BandSel, LoadResult};
+use crate::shape::ExerciseShape;
 
 // ---------------------------------------------------------------- Inventory
 
@@ -124,6 +125,17 @@ impl CalibrationArgs {
 
 // -------------------------------------------------------------- Exercises
 
+/// A trainer exercise as the camera trainer sees it: catalog row plus its
+/// shape description (stored in `exercise.shape_json`).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TrainerExerciseView {
+    pub id: String,
+    pub name: String,
+    /// The shape description: tracked motion, static anchors, defaults.
+    pub shape: ExerciseShape,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Equipment {
@@ -175,18 +187,29 @@ pub struct ExerciseView {
 
 // ------------------------------------------------- Trainer pose calibration
 
-/// Saved angle thresholds for rep counting of an exercise (camera trainer).
+/// Saved calibration for rep counting of an exercise (camera trainer).
+///
+/// Thresholds are in stroke units (fractions of the body scale), not degrees:
+/// the counter's signal is the shape-measured stroke coordinate.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PoseConfigView {
     pub exercise_id: String,
-    /// Angle below which the phase is "down", degrees
+    /// Stroke below which the phase is "down" (scale units)
     pub down_threshold: f32,
-    /// Angle above which a rep counts (hysteresis), degrees
+    /// Stroke above which a rep counts (hysteresis), scale units
     pub up_threshold: f32,
-    /// Guided-calibration margin, degrees: how far inside the observed
-    /// angle range the thresholds land (down = min + margin, up = max - margin).
+    /// Guided-calibration margin, scale units: how far inside the observed
+    /// stroke range the thresholds land (down = min + margin, up = max - margin).
     pub calib_margin: f32,
+    /// Calibrated motion vector (unit direction of the tracked point's travel,
+    /// image coordinates) for `MotionAxis::Calibrated` shapes; None until the
+    /// first calibration or for fixed-axis exercises.
+    pub motion_x: Option<f32>,
+    pub motion_y: Option<f32>,
+    /// Calibrated static-zone band (scale units) replacing the spec band of
+    /// the static anchors; None until the first calibration.
+    pub static_band: Option<f32>,
     pub calibrated_at: Option<String>,
 }
 
@@ -196,9 +219,14 @@ pub struct PoseConfigArgs {
     pub exercise_id: String,
     pub down_threshold: f32,
     pub up_threshold: f32,
-    /// Calibration margin in degrees. Clamped by bandlog-core into the
+    /// Calibration margin in stroke units. Clamped by bandlog-core into the
     /// slider range before the thresholds are computed.
     pub calib_margin: f32,
+    /// Calibrated motion vector (unit direction); None keeps the previous one.
+    pub motion_x: Option<f32>,
+    pub motion_y: Option<f32>,
+    /// Calibrated static-zone band; None keeps the previous one.
+    pub static_band: Option<f32>,
 }
 
 /// Arguments of the `set_setting` command — an application key-value setting.

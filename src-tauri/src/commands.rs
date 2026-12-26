@@ -10,8 +10,8 @@
 use bandlog_core::model::{
     BandDraft, BandView, CalibrationArgs, DashboardView, ExerciseDraft, ExerciseView,
     FinishWorkoutArgs, HistoryPoint, PoseConfigArgs, PoseConfigView, SaveSetDraftArgs, SetDraft,
-    SetDraftView, SetIntensityArgs, SetView, SettingArgs, StartWorkoutArgs, WorkoutFilter,
-    WorkoutSummary, WorkoutView,
+    SetDraftView, SetIntensityArgs, SetView, SettingArgs, StartWorkoutArgs, TrainerExerciseView,
+    WorkoutFilter, WorkoutSummary, WorkoutView,
 };
 use bandlog_db::repo;
 use tauri::State;
@@ -93,6 +93,14 @@ pub async fn list_exercises(
 ) -> R<Vec<ExerciseView>> {
     let db = lock(&state).map_err(map_err)?;
     repo::exercises::list_exercises(db.conn(), include_archived.unwrap_or(false)).map_err(db_err)
+}
+
+/// Trainer exercises: catalog rows carrying a shape description, in catalog
+/// order. The camera trainer reads its exercise list from here.
+#[tauri::command]
+pub async fn list_trainer_exercises(state: State<'_, AppState>) -> R<Vec<TrainerExerciseView>> {
+    let db = lock(&state).map_err(map_err)?;
+    repo::shapes::list_trainer_exercises(db.conn()).map_err(db_err)
 }
 
 #[tauri::command]
@@ -324,7 +332,7 @@ pub async fn trainer_log(app: tauri::AppHandle, text: String) -> R<()> {
     Ok(())
 }
 
-/// Saved trainer angle calibration for the exercise (None — none).
+/// Saved trainer stroke calibration for the exercise (None — none).
 #[tauri::command]
 pub async fn get_pose_config(
     state: State<'_, AppState>,
@@ -334,7 +342,7 @@ pub async fn get_pose_config(
     repo::pose::get_pose_config(db.conn(), &exercise_id).map_err(db_err)
 }
 
-/// Save (upsert) the angle thresholds for rep counting of an exercise.
+/// Save (upsert) the stroke thresholds / motion vector for rep counting.
 #[tauri::command]
 pub async fn save_pose_config(
     state: State<'_, AppState>,

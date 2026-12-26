@@ -2,7 +2,7 @@
 //! canvas, DOM/JS helpers, camera state and its shutdown.
 
 use leptos::prelude::*;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::JsFuture;
 use web_sys::{
@@ -13,12 +13,18 @@ use web_sys::{
 use super::enums::Status;
 
 /// One pose keypoint: normalized coordinates (0..1) + confidence.
-#[derive(Deserialize, Clone, Copy)]
-pub struct KeyPoint {
-    pub x: f32,
-    pub y: f32,
-    pub score: f32,
-}
+///
+/// Re-exported from core: the shape measurement (pure Rust) and this view
+/// share the exact type, and the pose IPC deserializes into it (the backend
+/// serializes `{x, y, score}`).
+pub type KeyPoint = bandlog_core::shape::PosePoint;
+
+/// Number of MoveNet body keypoints (COCO order). The pre-session readiness
+/// gate requires all of them to be visible before the countdown starts.
+pub use bandlog_core::shape::KEYPOINT_COUNT;
+/// Minimum point confidence to draw it / use it in the count (shared with the
+/// shape measurement).
+pub use bandlog_core::shape::MIN_SCORE;
 
 /// Argument of the `pose_frame` command: a JPEG frame in base64 (no data-URI prefix).
 #[derive(Serialize)]
@@ -46,11 +52,6 @@ const CONNECTIONS: &[(usize, usize)] = &[
     (14, 16), // right leg
 ];
 
-/// Minimum point confidence to draw it / use it in the count.
-pub const MIN_SCORE: f32 = 0.3;
-/// Number of MoveNet body keypoints (COCO order). The pre-session readiness
-/// gate requires all of them to be visible before the countdown starts.
-pub const KEYPOINT_COUNT: usize = 17;
 /// Skeleton stroke width (canvas px).
 const SKELETON_LINE_WIDTH: f64 = 3.0;
 /// Joint dot radius (canvas px).

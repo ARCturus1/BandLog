@@ -831,6 +831,28 @@ optgroup {
   border-radius: var(--radius-sm);
 }
 
+/* Form hint over the camera (bottom): a static condition of the exercise is
+   violated (e.g. hands below neck level) — repetitions do not count until it
+   holds again. Amber plaque, same family as .view-warning but anchored inside
+   the camera view so the user sees it while looking at the frame. */
+.cam-hint {
+  position: absolute;
+  left: var(--space-3);
+  right: var(--space-3);
+  bottom: var(--space-3);
+  padding: var(--space-2) var(--space-3);
+  font-size: 12px;
+  line-height: 1.35;
+  text-align: center;
+  color: rgba(255, 255, 255, 0.95);
+  background: rgba(120, 53, 15, 0.6);
+  border: 1px solid rgba(251, 191, 36, 0.55);
+  border-radius: var(--radius-sm);
+  text-shadow: 0 1px 3px rgba(0, 0, 0, 0.7);
+  pointer-events: none;
+  z-index: 3;
+}
+
 .error-text {
   color: var(--danger);
   font-size: 14px;

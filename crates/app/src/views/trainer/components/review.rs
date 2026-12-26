@@ -4,13 +4,13 @@
 use leptos::prelude::*;
 
 use crate::components::set_fields::{RepStepper, SetFields};
-use crate::views::trainer::catalog::exercise_def;
 use crate::views::trainer::review::SetEdit;
 
 /// "Exercise summary" card: sets + the "Done" button.
 #[component]
 pub fn ReviewScreen(
-    exercise: RwSignal<String>,
+    /// Display name of the selected exercise (from the loaded catalog).
+    exercise_name: RwSignal<String>,
     edits: RwSignal<Vec<SetEdit>>,
     saving: RwSignal<bool>,
     on_done: Callback<()>,
@@ -21,7 +21,7 @@ pub fn ReviewScreen(
                 <div>
                     <div class="muted">"Итог упражнения"</div>
                     <div class="muted small">
-                        {move || exercise_def(&exercise.get()).name.to_string()}
+                        {move || exercise_name.get()}
                     </div>
                 </div>
                 <span class="badge">

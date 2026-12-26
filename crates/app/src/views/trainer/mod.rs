@@ -2,9 +2,12 @@
 //!
 //! Pipeline: getUserMedia → <video> → frame capture to JPEG (base64)
 //! → IPC pose_frame → native MoveNet (ONNX Runtime, Rust) → 17 keypoints
-//! → canvas skeleton overlay → RepDetector (bandlog-core) counts
-//! reps. Orchestration (signals, callbacks, markup) lives here; camera/rendering,
-//! the exercise catalog, the detection loop and the summary screen are sub-modules.
+//! → canvas skeleton overlay → shape measurement (bandlog-core) counts
+//! reps by the exercise's shape description (tracked motion + static
+//! conditions). The exercise catalog lives in the DB (`list_trainer_exercises`).
+//! Orchestration (signals, callbacks, markup) lives here; camera/rendering,
+//! the catalog helpers, the detection loop and the summary screen are
+//! sub-modules.
 
 mod camera;
 mod catalog;
@@ -19,18 +22,18 @@ use leptos::task::spawn_local;
 use wasm_bindgen::prelude::*;
 use web_sys::{HtmlCanvasElement, HtmlVideoElement};
 
-use bandlog_core::model::{PoseConfigArgs, PoseConfigView, SetDraftView, SettingArgs};
-use bandlog_core::rep_counter::{
-    CALIB_DEFAULT_MARGIN, CALIB_SANITY_DEG, Phase, calibrate_thresholds, clamp_calib_margin,
+use bandlog_core::model::{
+    PoseConfigArgs, PoseConfigView, SetDraftView, SettingArgs, TrainerExerciseView,
+};
+use bandlog_core::shape::{
+    CALIB_DEFAULT_MARGIN, CALIB_SANITY, Phase, calibrate_thresholds, clamp_calib_margin,
     robust_amplitude,
 };
 
 use camera::{ctx2d, el_by_id, run_countdown, scroll_camera_into_view, sleep_ms, stop_camera};
-use catalog::{EXERCISES, ExerciseDef, exercise_def};
 use components::{CalibrationPanel, CameraPanel, ReviewScreen, StartModal};
 use detection::{
-    CALIB_MAX_CLOSE_FRAC, CALIB_MAX_TRUNC_FRAC, CALIB_REPS_NEEDED, LoopSignals,
-    calibration_min_amplitude, run_detection_loop,
+    CALIB_MAX_CLOSE_FRAC, CALIB_MAX_TRUNC_FRAC, CALIB_REPS_NEEDED, LoopSignals, run_detection_loop,
 };
 use enums::Status;
 use review::{SetEdit, load_drafts};
@@ -45,6 +48,15 @@ const DRAIN_MAX_ITERS: u32 = 100;
 /// Poll interval of the drain wait, ms.
 const DRAIN_POLL_MS: u32 = 50;
 
+/// Fallback thresholds before the shape defaults are known (stroke units).
+const FALLBACK_DOWN: f32 = 0.1;
+const FALLBACK_UP: f32 = 0.5;
+
+/// Find an exercise's shape by id in the loaded catalog list.
+fn shape_of(list: &[TrainerExerciseView], id: &str) -> Option<bandlog_core::shape::ExerciseShape> {
+    list.iter().find(|e| e.id == id).map(|e| e.shape.clone())
+}
+
 #[component]
 pub fn TrainerView() -> impl IntoView {
     let status = RwSignal::new(Status::Idle);
@@ -54,83 +66,59 @@ pub fn TrainerView() -> impl IntoView {
     let reps = RwSignal::new(0u32);
     let fps = RwSignal::new(0u32);
     let phase = RwSignal::new(Phase::Top);
-    // Smoothed angle of the side the detector watches — live readout over the camera.
-    let live_angle = RwSignal::new(Option::<f32>::None);
+    // Smoothed stroke of the side the detector watches — live readout.
+    let live_stroke = RwSignal::new(Option::<f32>::None);
     let running = RwSignal::new(false);
     let sets_saved = RwSignal::new(0u32);
-    // The selected exercise and its angle thresholds (loaded from the DB).
+    // The trainer catalog (exercises WITH a shape description), loaded from
+    // the DB on mount; the selected exercise and its name.
+    let exercises = RwSignal::new(Vec::<TrainerExerciseView>::new());
     let exercise = RwSignal::new("ex-squat".to_string());
-    let down_thr = RwSignal::new(100.0f32);
-    let up_thr = RwSignal::new(160.0f32);
-    // Calibration margin: how far inside the observed angle range the
-    // thresholds land after guided calibration (per exercise, stored in the DB).
+    let exercise_name = RwSignal::new(String::new());
+    // Stroke thresholds (from the DB, or the shape defaults).
+    let down_thr = RwSignal::new(FALLBACK_DOWN);
+    let up_thr = RwSignal::new(FALLBACK_UP);
+    // Calibration margin: how far inside the observed stroke range the
+    // thresholds land after guided calibration (per exercise, in the DB).
     let calib_margin = RwSignal::new(CALIB_DEFAULT_MARGIN);
-    // Manual runtime stroke offset (fraction of the calibrated band): shifts the
-    // effective down threshold toward up so short-amplitude reps still count.
-    // Applied on top of the saved thresholds; persisted per exercise.
+    // Manual runtime stroke offset (fraction of the calibrated band).
     let stroke_offset = RwSignal::new(0.0f32);
+    // Calibrated motion vector + static-zone band (from pose_config).
+    let motion_axis = RwSignal::new(Option::<[f32; 2]>::None);
+    let static_band = RwSignal::new(Option::<f32>::None);
+    // Overlay hint while a static condition is violated (None = all hold).
+    let form_hint = RwSignal::new(Option::<String>::None);
     // Calibration.
     let calibrating = RwSignal::new(false);
     let calib_finishing = RwSignal::new(false);
     let calib_reps = RwSignal::new(0u32);
     let calib_range = RwSignal::new(Option::<(f32, f32)>::None);
-    // Raw smoothed angle samples of the calibration session (written by the
-    // detection loop) — the manual "Готово" computes the thresholds from them
-    // with the same percentiles + reachability guard as the auto-finish.
+    // Raw smoothed stroke samples of the calibration session (written by the
+    // detection loop) — the manual "Готово" computes the thresholds from them.
     let calib_samples: RwSignal<Vec<f32>> = RwSignal::new(Vec::new());
-    // Share of calibration frames with the working limb truncated at the frame
-    // edge (written by the detection loop) — the manual "Готово" rejects a
-    // garbage calibration the same way the auto-finish does.
     let calib_trunc_frac: RwSignal<f32> = RwSignal::new(0.0);
-    // Share of calibration frames with the person too close to the camera
-    // (written by the detection loop) — the manual "Готово" rejects it too.
     let calib_close_frac: RwSignal<f32> = RwSignal::new(0.0);
-    // Debug readout for paired exercises (both arms' signals + the picked side),
-    // written by the detection loop and shown over the camera.
+    // Debug readout for paired exercises.
     let dbg_pair: RwSignal<String> = RwSignal::new(String::new());
-    // Rolling diagnostic log (written by the detection loop) — shown in a panel
-    // so a session can be reviewed/photographed after the fact.
+    // Rolling diagnostic log.
     let log_lines: RwSignal<Vec<String>> = RwSignal::new(Vec::new());
-    // Readiness countdown before calibration/start: waits until the whole body
-    // is in frame (all keypoints visible), then holds a short count; counting is
-    // paused while it ticks. `pose_ready` is set by the detection loop each frame.
+    // Readiness countdown before calibration/start.
     let calib_countdown = RwSignal::new(0u8);
     let pose_ready = RwSignal::new(false);
-    // True while the readiness countdown runs — blocks re-entering calibration/
-    // start while it ticks (the overlay number alone can't, since phase 1 shows
-    // no number).
     let countdown_active = RwSignal::new(false);
-    // Confirmation modal before the session: recording starts once the readiness
-    // countdown completes.
+    // Confirmation modal before the session.
     let confirm_start = RwSignal::new(false);
-    // The running task (camera+loop) and the stream.
     let task_alive = RwSignal::new(false);
     let stream_sig: RwSignal<Option<JsValue>> = RwSignal::new(None);
-    // Rep counter reset (incremented when a set is saved).
     let reset_seq = RwSignal::new(0u32);
-    // Incremented on every counted rep — drives the green-check camera overlay.
     let rep_pulse = RwSignal::new(0u32);
-    // Set by the modal's «Калибровать»: calibration starts right after the
-    // readiness countdown instead of plain recording.
     let start_with_calib = RwSignal::new(false);
     let saving_set = RwSignal::new(false);
-    // Camera mode: true — front, false — rear (persisted in the DB).
     let facing_front = RwSignal::new(false);
     let flip_seq = RwSignal::new(0u32);
-    // Camera-on-body-axis warning (head/feet-on view): the joint angle is
-    // measured parallel to the limb's swing there and stops reflecting the
-    // movement, so counting is unreliable. Mirrored from the detection loop's
-    // AxisViewGuard; rendered as a non-blocking warning banner.
     let view_warning = RwSignal::new(false);
-    // NNAPI (NPU/GPU) inference toggle, persisted in the DB. Off by default:
-    // some device NNAPI drivers crash natively during graph compilation, so
-    // the accelerated path is opt-in per device.
     let nnapi_on = RwSignal::new(false);
-    // Inference thread pool: 0 = ORT default (all cores), 2/4 = small pool;
-    // on big.LITTLE phones a small pool is often steadier than all cores.
     let pose_threads = RwSignal::new(0u8);
-    // Model choice: false = 192×192 Lightning (INT32), true = 256×256 Thunder
-    // (INT8). Persisted; the pose slot rebuilds on change.
     let pose_thunder = RwSignal::new(false);
 
     // "Exercise summary" screen: the editable list of draft sets.
@@ -143,11 +131,49 @@ pub fn TrainerView() -> impl IntoView {
         .map(|ua| webview_version_from(&ua))
         .unwrap_or_else(|| "WebView: неизвестен".to_string());
 
-    // Load the exercise thresholds (from the DB, or defaults) when the selection changes.
+    // Load the trainer catalog from the DB on mount. If the saved selection
+    // is not in the catalog (e.g. it was merged/archived), fall back to the
+    // first exercise.
+    Effect::new(move |_| {
+        spawn_local(async move {
+            match ipc::call::<_, Vec<TrainerExerciseView>>(
+                "list_trainer_exercises",
+                &serde_json::json!({}),
+            )
+            .await
+            {
+                Ok(list) => {
+                    if list.is_empty() {
+                        error_msg.set(
+                            "Каталог тренера пуст — нет упражнений с описанием формы".to_string(),
+                        );
+                        return;
+                    }
+                    let current = exercise.get_untracked();
+                    if !list.iter().any(|e| e.id == current) {
+                        exercise.set(list[0].id.clone());
+                    }
+                    exercises.set(list);
+                }
+                Err(e) => error_msg.set(format!("каталог упражнений: {e}")),
+            }
+        });
+    });
+
+    // Load the exercise thresholds, motion vector and static band (from the
+    // DB, or the shape defaults) when the selection changes.
     Effect::new(move |_| {
         let ex = exercise.get();
+        let name = exercises
+            .get()
+            .iter()
+            .find(|e| e.id == ex)
+            .map(|e| e.name.clone())
+            .unwrap_or_default();
+        exercise_name.set(name);
+        let shape = shape_of(&exercises.get(), &ex);
         spawn_local(async move {
-            // Manual stroke offset (per-exercise setting); format! borrows ex.
+            // Manual stroke offset (per-exercise setting).
             match ipc::call::<_, Option<String>>(
                 "get_setting",
                 &serde_json::json!({ "key": format!("stroke_offset_{ex}") }),
@@ -161,7 +187,11 @@ pub fn TrainerView() -> impl IntoView {
                 }
                 _ => stroke_offset.set(0.0),
             }
-            let def = exercise_def(&ex);
+            let def_down = shape
+                .as_ref()
+                .map(|s| s.defaults.down)
+                .unwrap_or(FALLBACK_DOWN);
+            let def_up = shape.as_ref().map(|s| s.defaults.up).unwrap_or(FALLBACK_UP);
             match ipc::call::<_, Option<PoseConfigView>>(
                 "get_pose_config",
                 &serde_json::json!({ "exerciseId": ex }),
@@ -169,26 +199,32 @@ pub fn TrainerView() -> impl IntoView {
             .await
             {
                 Ok(Some(cfg)) => {
-                    // Stranding-only guard (see detection.rs): replace stored
-                    // thresholds only when they would strand the counter —
-                    // `down` below the typical bottom (the Down phase never
-                    // triggers) or `up` above the typical top. A legitimate
-                    // shallow/deep calibration (up below the default) is kept.
-                    if cfg.down_threshold < def.default_down - CALIB_SANITY_DEG
-                        || cfg.up_threshold > def.default_up + CALIB_SANITY_DEG
+                    // Stranding-only guard: replace stored thresholds only
+                    // when they would strand the counter — `down` below the
+                    // typical bottom or `up` above the typical top. A
+                    // legitimate shallow/deep calibration is kept.
+                    if cfg.down_threshold < def_down - CALIB_SANITY
+                        || cfg.up_threshold > def_up + CALIB_SANITY
                     {
-                        down_thr.set(def.default_down);
-                        up_thr.set(def.default_up);
+                        down_thr.set(def_down);
+                        up_thr.set(def_up);
                     } else {
                         down_thr.set(cfg.down_threshold);
                         up_thr.set(cfg.up_threshold);
                     }
                     calib_margin.set(cfg.calib_margin);
+                    motion_axis.set(match (cfg.motion_x, cfg.motion_y) {
+                        (Some(x), Some(y)) => Some([x, y]),
+                        _ => None,
+                    });
+                    static_band.set(cfg.static_band);
                 }
                 _ => {
-                    down_thr.set(def.default_down);
-                    up_thr.set(def.default_up);
+                    down_thr.set(def_down);
+                    up_thr.set(def_up);
                     calib_margin.set(CALIB_DEFAULT_MARGIN);
+                    motion_axis.set(None);
+                    static_band.set(None);
                 }
             }
         });
@@ -205,9 +241,6 @@ pub fn TrainerView() -> impl IntoView {
             {
                 facing_front.set(v == "front");
             }
-            // Show the EFFECTIVE NNAPI state (backend decision), not the raw
-            // persisted toggle: a stale "on" must not claim NPU while the
-            // crash guard or missing consent keeps inference on CPU.
             if let Ok(on) = ipc::call::<_, bool>("nnapi_state", &serde_json::json!({})).await {
                 nnapi_on.set(on);
             }
@@ -237,7 +270,8 @@ pub fn TrainerView() -> impl IntoView {
         });
     });
 
-    // Save the current thresholds to the DB (called when the slider is released).
+    // Save the current thresholds to the DB (called when the slider is
+    // released). The motion vector and static band are kept (None = preserve).
     let persist_thresholds = Callback::new(move |_: ()| {
         let ex = exercise.get_untracked();
         let down = down_thr.get_untracked();
@@ -252,6 +286,9 @@ pub fn TrainerView() -> impl IntoView {
                         down_threshold: down,
                         up_threshold: up,
                         calib_margin: margin,
+                        motion_x: None,
+                        motion_y: None,
+                        static_band: None,
                     }
                 }),
             )
@@ -284,10 +321,10 @@ pub fn TrainerView() -> impl IntoView {
         });
     });
 
-    // Finish guided calibration: thresholds from the observed range → DB.
-    // Uses the SAME percentile + reachability path as the auto-finish after
-    // CALIB_REPS_NEEDED reps, so a manual early finish does not fall back to
-    // raw min/max (a single transient keypoint dip would strand the band).
+    // Finish guided calibration manually: thresholds from the observed range →
+    // DB. Uses the SAME percentile + reachability path as the auto-finish.
+    // The motion vector / static band are updated only by the auto-finish
+    // (None here keeps the stored values).
     let finish_calibration = Callback::new(move |_: ()| {
         if !calibrating.get_untracked() || calib_finishing.get_untracked() {
             return;
@@ -299,32 +336,29 @@ pub fn TrainerView() -> impl IntoView {
             return;
         };
         let ex = exercise.get_untracked();
-        // Same robust-amplitude gate as the auto-finish (see detection.rs):
-        // judge the sustained (p5/p95) range, not the raw min/max that
-        // transient keypoint strays inflate — otherwise a session that never
-        // held its full range saves a band stranded in the hover zone.
-        let def = exercise_def(&ex);
-        let min_amp = calibration_min_amplitude(def);
+        let shape = shape_of(&exercises.get_untracked(), &ex);
+        // Robust-amplitude gate: judge the sustained (p5/p95) range, not the
+        // raw min/max that transient strays inflate.
+        let min_amp = shape
+            .as_ref()
+            .map(|s| s.defaults.min_amplitude)
+            .unwrap_or(0.3);
         let amp = robust_amplitude(&samples).unwrap_or(max - min);
         if samples.len() < 10 || amp < min_amp {
             info.set(format!(
-                "Амплитуда слишком мала ({:.0}° < {:.0}°) — калибровка не сохранена; выполняйте повторения с достаточной амплитудой.",
-                amp, min_amp
+                "Амплитуда слишком мала ({amp:.2} < {min_amp:.2}) — калибровка не сохранена; выполняйте повторения с достаточной амплитудой."
             ));
             calibrating.set(false);
             return;
         }
         let margin = clamp_calib_margin(calib_margin.get_untracked());
         let (down, up) = calibrate_thresholds(&samples, margin);
-        // Truncation gate (same as the auto-finish, see detection.rs): if the
-        // working limb was outside the frame in a significant share of frames,
-        // the observed range is compressed and the thresholds would strand the
-        // counter — reject. A reliable garbage signal, unlike comparing against
-        // the exercise defaults (which false-rejects a genuine shallow/deep form).
+        // Truncation gate: the working limb outside the frame in a significant
+        // share of frames compresses the observed range — reject.
         let trunc_frac = calib_trunc_frac.get_untracked();
         if trunc_frac > CALIB_MAX_TRUNC_FRAC {
             info.set(format!(
-                "Калибровка не сохранена: рабочая рука выходит за кадр в {:.0}% кадров — амплитуда обрезана. Отойдите на 2–3 метра от камеры, чтобы вся амплитуда движения помещалась в кадр с запасом.",
+                "Калибровка не сохранена: рабочая конечность выходит за кадр в {:.0}% кадров — амплитуда обрезана. Отойдите на 2–3 метра от камеры, чтобы вся амплитуда движения помещалась в кадр с запасом.",
                 trunc_frac * 100.0
             ));
             calibrating.set(false);
@@ -333,7 +367,7 @@ pub fn TrainerView() -> impl IntoView {
         let close_frac = calib_close_frac.get_untracked();
         if close_frac > CALIB_MAX_CLOSE_FRAC {
             info.set(format!(
-                "Калибровка не сохранена: вы слишком близко к камере ({:.0}% кадров) — рука заполняет кадр, углы искажены перспективой. Отойдите на 2–3 метра, чтобы тело целиком помещалось в кадр.",
+                "Калибровка не сохранена: вы слишком близко к камере ({:.0}% кадров) — тело заполняет кадр, измерение искажено перспективой. Отойдите на 2–3 метра, чтобы тело целиком помещалось в кадр.",
                 close_frac * 100.0
             ));
             calibrating.set(false);
@@ -349,6 +383,9 @@ pub fn TrainerView() -> impl IntoView {
                         down_threshold: down,
                         up_threshold: up,
                         calib_margin: margin,
+                        motion_x: None,
+                        motion_y: None,
+                        static_band: None,
                     }
                 }),
             )
@@ -370,9 +407,8 @@ pub fn TrainerView() -> impl IntoView {
         });
     });
 
-    // Start guided calibration: a readiness countdown first (wait for the whole
-    // body in frame, then the hold count), then range collection by reps. The
-    // camera must be running.
+    // Start guided calibration: a readiness countdown first, then range
+    // collection by reps. The camera must be running.
     let start_calibration = Callback::new(move |_: ()| {
         if running.get()
             && !calibrating.get()
@@ -381,11 +417,9 @@ pub fn TrainerView() -> impl IntoView {
         {
             calib_reps.set(0);
             calib_range.set(None);
-            // Bring the camera back on screen: the calibration card sits below it.
             scroll_camera_into_view();
             countdown_active.set(true);
             spawn_local(async move {
-                // Once the countdown ends, switch on the calibration collection.
                 let done = run_countdown(running, status, calib_countdown, pose_ready, info).await;
                 countdown_active.set(false);
                 if done && running.get() {
@@ -406,8 +440,7 @@ pub fn TrainerView() -> impl IntoView {
         let ex = exercise.get_untracked();
         spawn_local(async move {
             // Wait for the detection loop to finish: its tail persists the set
-            // that was still in progress (reps since the last auto-save), so
-            // the draft list must be read only after that.
+            // that was still in progress.
             for _ in 0..DRAIN_MAX_ITERS {
                 if !task_alive.get() {
                     break;
@@ -462,22 +495,17 @@ pub fn TrainerView() -> impl IntoView {
             .await
             .is_err()
             {
-                // The camera already switched; only the persistence failed.
                 error_msg.set("Камера: направление не сохранено".to_string());
             }
         });
     });
 
-    // Toggle NNAPI (NPU/GPU) inference and persist the choice. The pose slot
-    // rebuilds the detector when the flag changes, so it applies from the next
-    // session without an app restart.
+    // Toggle NNAPI (NPU/GPU) inference and persist the choice.
     let toggle_nnapi = Callback::new(move |_: ()| {
         nnapi_on.update(|v| *v = !*v);
         let value = if nnapi_on.get() { "1" } else { "0" };
         spawn_local(async move {
             let mut failed = false;
-            // Re-enabling: clear the crash-guard marker so the device gets a
-            // fresh NNAPI attempt instead of being forced back to CPU.
             if value == "1"
                 && ipc::call::<_, ()>("clear_nnapi_crash_guard", &serde_json::json!({}))
                     .await
@@ -500,16 +528,13 @@ pub fn TrainerView() -> impl IntoView {
                 failed = true;
             }
             if failed {
-                // The toggle did not persist: put the UI back where it was so
-                // it never claims NPU while the detector runs on CPU.
                 nnapi_on.update(|v| *v = !*v);
                 error_msg.set("NNAPI: настройка не сохранена".to_string());
             }
         });
     });
 
-    // Cycle the inference thread pool (auto → 2 → 4) and persist the choice;
-    // the pose slot rebuilds when it changes, so it applies live.
+    // Cycle the inference thread pool (auto → 2 → 4) and persist.
     let cycle_threads = Callback::new(move |_: ()| {
         let prev = pose_threads.get();
         pose_threads.update(|v| {
@@ -517,7 +542,7 @@ pub fn TrainerView() -> impl IntoView {
                 0 => 2,
                 2 => 4,
                 _ => 0,
-            }
+            };
         });
         let value = pose_threads.get().to_string();
         spawn_local(async move {
@@ -533,20 +558,16 @@ pub fn TrainerView() -> impl IntoView {
             .await
             .is_err()
             {
-                // Not persisted: keep the UI on the previous pool size.
                 pose_threads.set(prev);
                 error_msg.set("Пулы потоков: настройка не сохранена".to_string());
             }
         });
     });
 
-    // Toggle the pose model (Lightning 192 ↔ Thunder 256 INT8) and persist the
-    // choice; the pose slot rebuilds when it changes, so it applies live.
+    // Toggle the pose model (Lightning 192 ↔ Thunder 256 INT8) and persist.
     let cycle_model = Callback::new(move |_: ()| {
         let prev = pose_thunder.get();
         pose_thunder.update(|v| *v = !*v);
-        // The new model has a different keypoint geometry: invalidate the
-        // detector, EMA and calibration samples on the next detection frame.
         reset_seq.update(|s| *s += 1);
         let value = if pose_thunder.get() {
             "thunder"
@@ -566,8 +587,6 @@ pub fn TrainerView() -> impl IntoView {
             .await
             .is_err()
             {
-                // Not persisted: revert the model choice (the reset_seq bump
-                // rebuilds the detector with the restored value).
                 pose_thunder.set(prev);
                 reset_seq.update(|s| *s += 1);
                 error_msg.set("Модель позы: настройка не сохранена".to_string());
@@ -575,9 +594,7 @@ pub fn TrainerView() -> impl IntoView {
         });
     });
 
-    // "Поделиться логом": hand the diagnostic log out of the WebView
-    // (share sheet → clipboard → legacy copy); the fallback chain itself
-    // lives in `share.rs`.
+    // "Поделиться логом": hand the diagnostic log out of the WebView.
     let share_log = Callback::new(move |_: ()| {
         let text = log_lines.get_untracked().join("\n");
         if text.is_empty() {
@@ -586,21 +603,19 @@ pub fn TrainerView() -> impl IntoView {
         }
         spawn_local(async move {
             match share_log_text(&text).await {
-                // The share sheet already showed the text to the user.
                 Some(ShareChannel::Shared) => {}
                 Some(ShareChannel::Copied) => {
                     info.set("Лог скопирован в буфер обмена — вставь его в мессенджер".into());
                 }
                 None => error_msg.set(
                     "Не удалось скопировать лог: меню «поделиться» и буфер обмена недоступны"
-                        .into(),
+                        .to_string(),
                 ),
             }
         });
     });
 
-    // "Начать": show the confirmation modal instead of starting immediately —
-    // the recording begins once the readiness countdown after the «ОК» ends.
+    // "Начать": show the confirmation modal instead of starting immediately.
     let start = move |_| {
         if running.get() {
             calib_countdown.set(0);
@@ -613,19 +628,15 @@ pub fn TrainerView() -> impl IntoView {
         confirm_start.set(true);
     };
 
-    // Start the session: camera + detection loop, plus the readiness countdown —
-    // rep counting is paused while the countdown ticks, so the recording of the
-    // exercise begins only after it ends.
+    // Start the session: camera + detection loop, plus the readiness countdown.
     let begin_session = Callback::new(move |_: ()| {
         task_alive.set(true);
         status.set(Status::Loading);
         error_msg.set(String::new());
         info.set(String::new());
         sets_saved.set(0);
-        // A fresh exercise session — drop the draft sets from previous measurements.
-        // Best-effort: if this fails the stale drafts simply reappear on the
-        // review screen, where they can be removed; erroring out at session
-        // start would be more confusing than the stale list.
+        // A fresh exercise session — drop the draft sets from previous
+        // measurements (best-effort).
         {
             let ex_clear = exercise.get();
             spawn_local(async move {
@@ -643,7 +654,7 @@ pub fn TrainerView() -> impl IntoView {
 
         let Some(video) = el_by_id::<HtmlVideoElement>("trainer-video") else {
             status.set(Status::Error);
-            error_msg.set("video-элемент не найден".into());
+            error_msg.set("video-элемент не найден".to_string());
             task_alive.set(false);
             return;
         };
@@ -653,7 +664,7 @@ pub fn TrainerView() -> impl IntoView {
         };
         let Some(capture) = el_by_id::<HtmlCanvasElement>("trainer-capture") else {
             status.set(Status::Error);
-            error_msg.set("capture-элемент не найден".into());
+            error_msg.set("capture-элемент не найден".to_string());
             task_alive.set(false);
             return;
         };
@@ -661,7 +672,19 @@ pub fn TrainerView() -> impl IntoView {
             ctx.clear_rect(0.0, 0.0, canvas.width() as f64, canvas.height() as f64);
         }
 
-        let exercise_id = exercise.get();
+        // The selected exercise WITH its shape description (the detection loop
+        // measures against it).
+        let Some(exercise_view) = exercises
+            .get()
+            .iter()
+            .find(|e| e.id == exercise.get())
+            .cloned()
+        else {
+            status.set(Status::Error);
+            error_msg.set("Упражнение не найдено в каталоге тренера".to_string());
+            task_alive.set(false);
+            return;
+        };
         let sig = LoopSignals {
             running,
             stream_sig,
@@ -669,7 +692,7 @@ pub fn TrainerView() -> impl IntoView {
             error_msg,
             reps,
             phase,
-            live_angle,
+            live_stroke,
             fps,
             calibrating,
             calib_finishing,
@@ -687,6 +710,9 @@ pub fn TrainerView() -> impl IntoView {
             up_thr,
             calib_margin,
             stroke_offset,
+            motion_axis,
+            static_band,
+            form_hint,
             reset_seq,
             sets_saved,
             rep_pulse,
@@ -696,7 +722,7 @@ pub fn TrainerView() -> impl IntoView {
             view_warning,
         };
         spawn_local(async move {
-            run_detection_loop(sig, video, canvas, capture, exercise_id, task_alive).await;
+            run_detection_loop(sig, video, canvas, capture, exercise_view, task_alive).await;
         });
         // Readiness countdown over the camera: recording starts when it ends;
         // if the modal's «Калибровать» was pressed, calibration starts instead.
@@ -727,8 +753,7 @@ pub fn TrainerView() -> impl IntoView {
         begin_session.run(());
     });
 
-    // Modal «Калибровать»: same start, but calibration begins right after the
-    // readiness countdown.
+    // Modal «Калибровать»: same start, but calibration begins right after.
     let confirm_calibrate_cb = Callback::new(move |_: ()| {
         confirm_start.set(false);
         start_with_calib.set(true);
@@ -744,13 +769,14 @@ pub fn TrainerView() -> impl IntoView {
                         <div class="muted">"Тренер по камере"</div>
                         <div class="muted small">
                             {move || {
-                                let d = exercise_def(&exercise.get());
-                                format!(
-                                    "{}: угол {}{}",
-                                    d.name,
-                                    d.joint_label(),
-                                    if d.pair { " · по руке" } else { "" }
-                                )
+                                let ex = exercise.get();
+                                let list = exercises.get();
+                                let name = list.iter().find(|e| e.id == ex)
+                                    .map(|e| e.name.as_str())
+                                    .unwrap_or("…");
+                                let pair = list.iter().find(|e| e.id == ex)
+                                    .is_some_and(|e| e.shape.pair);
+                                format!("{}{}", name, if pair { " · по руке" } else { "" })
                             }}
                         </div>
                         <div class="muted small">{webview_info.clone()}</div>
@@ -777,11 +803,11 @@ pub fn TrainerView() -> impl IntoView {
                             }
                         >
                             <For
-                                each=move || EXERCISES.to_vec()
-                                key=|e: &ExerciseDef| e.id.to_string()
+                                each=move || exercises.get()
+                                key=|e: &TrainerExerciseView| e.id.clone()
                                 let:ex
                             >
-                                <option value=ex.id>{ex.name}</option>
+                                <option value=ex.id>{ex.name.clone()}</option>
                             </For>
                         </select>
                     </label>
@@ -814,11 +840,12 @@ pub fn TrainerView() -> impl IntoView {
                 reps=reps
                 phase=phase
                 sets_saved=sets_saved
-                live_angle=live_angle
+                live_stroke=live_stroke
                 fps=fps
                 calib_countdown=calib_countdown
                 calibrating=calibrating
                 rep_pulse=rep_pulse
+                form_hint=form_hint
                 flip_camera=flip_camera
                 toggle_nnapi=toggle_nnapi
                 cycle_threads=cycle_threads
@@ -828,7 +855,7 @@ pub fn TrainerView() -> impl IntoView {
             <Show when=move || running.get()>
                 <Show when=move || view_warning.get()>
                     <div class="view-warning">
-                        "⚠ Камера стоит на оси тела — угол сгибания искажён, счёт ненадёжен. Разверните камеру сбоку (перпендикулярно телу), отойдите на 2–3 метра и откалибруйте упражнение заново."
+                        "⚠ Камера стоит на оси тела — измерение искажено, счёт ненадёжен. Разверните камеру сбоку (перпендикулярно телу), отойдите на 2–3 метра и откалибруйте упражнение заново."
                     </div>
                 </Show>
                 <button
@@ -841,10 +868,8 @@ pub fn TrainerView() -> impl IntoView {
                 <Show when=move || !info.get().is_empty()>
                     <div class="muted small" style="margin-top:8px">{move || info.get()}</div>
                 </Show>
-                // Debug readout for paired exercises: both arms' raw→smoothed
-                // angle and body scale, the side being followed, and (during
-                // calibration) the per-side cumulative motion + truncation share.
-                <Show when=move || exercise_def(&exercise.get()).pair>
+                // Debug readout for paired exercises.
+                <Show when=move || exercises.get().iter().any(|e| e.id == exercise.get() && e.shape.pair)>
                     <div
                         class="muted small"
                         style="margin-top:6px;font-family:monospace;font-size:11px;word-break:break-word"
@@ -852,9 +877,7 @@ pub fn TrainerView() -> impl IntoView {
                         {move || dbg_pair.get()}
                     </div>
                 </Show>
-                // Diagnostic log panel: the detection loop's per-frame signals and
-                // events. Reviewable/photographable after the session (the file is
-                // also written to app_data_dir/trainer_log.txt).
+                // Diagnostic log panel.
                 <Show when=move || !log_lines.get().is_empty()>
                     <div class="card" style="margin-top:8px">
                         <div class="muted small">Лог детекции</div>
@@ -889,7 +912,7 @@ pub fn TrainerView() -> impl IntoView {
                 persist_stroke_offset=persist_stroke_offset
             />
 
-            <Show when=move || exercise_def(&exercise.get()).pair>
+            <Show when=move || exercises.get().iter().any(|e| e.id == exercise.get() && e.shape.pair)>
                 <div class="muted small" style="margin-top:8px">
                     "Парное: работайте поочерёдно каждой рукой — в подход запишется сумма повторений."
                 </div>
@@ -898,7 +921,7 @@ pub fn TrainerView() -> impl IntoView {
 
             <Show when=move || reviewing.get()>
                 <ReviewScreen
-                    exercise=exercise
+                    exercise_name=exercise_name
                     edits=edits_sig
                     saving=saving_set
                     on_done=finish_review
@@ -911,7 +934,9 @@ pub fn TrainerView() -> impl IntoView {
                 <StartModal
                     on_ok=confirm_start_cb
                     on_calibrate=confirm_calibrate_cb
-                    hint=exercise_def(&exercise.get()).hint.to_string()
+                    hint=shape_of(&exercises.get(), &exercise.get())
+                        .map(|s| s.hint)
+                        .unwrap_or_default()
                 />
             </Show>
         </div>
@@ -920,15 +945,14 @@ pub fn TrainerView() -> impl IntoView {
 
 /// WebView version string for diagnostics, parsed from the user agent.
 fn webview_version_from(ua: &str) -> String {
-    match ua.find("Chrome/") {
-        Some(i) => {
-            let digits: String = ua[i + 7..]
-                .chars()
-                .take_while(|c| c.is_ascii_digit())
-                .collect();
-            format!("WebView: Chrome {digits}")
-        }
-        None => "WebView: неизвестен".to_string(),
+    if let Some(i) = ua.find("Chrome/") {
+        let digits: String = ua[i + 7..]
+            .chars()
+            .take_while(|c| c.is_ascii_digit())
+            .collect();
+        format!("WebView: Chrome {digits}")
+    } else {
+        "WebView: неизвестен".to_string()
     }
 }
 

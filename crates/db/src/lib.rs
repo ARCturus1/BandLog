@@ -76,6 +76,9 @@ pub fn migrate(conn: &mut Connection) -> Result<()> {
     migrations::runner()
         .run(conn)
         .map_err(|e| DbError::Migration(e.to_string()))?;
+    // Seed the built-in trainer shapes (idempotent: a user-edited shape is
+    // never overwritten).
+    repo::shapes::seed_trainer_shapes(conn)?;
     Ok(())
 }
 

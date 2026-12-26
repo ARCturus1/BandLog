@@ -1,12 +1,25 @@
 //! The calibration card: guided-calibration control plus the persisted
 //! threshold / margin / stroke-offset sliders. Extracted from `TrainerView`;
 //! all state arrives as signals/callbacks so the view markup stays readable.
+//!
+//! Thresholds and margins are in stroke units (fractions of the body scale),
+//! not degrees: the counter's signal is the shape-measured stroke coordinate.
 
 use leptos::prelude::*;
 
-use bandlog_core::rep_counter::{CALIB_MARGIN_MAX, CALIB_MARGIN_MIN};
+use bandlog_core::shape::{CALIB_MARGIN_MAX, CALIB_MARGIN_MIN};
 
-/// "Калибровка углов" card: calibration control + threshold sliders.
+/// Stroke threshold slider bounds (scale units) — generous around any
+/// calibrated band.
+const THR_SLIDER_MIN: f32 = -2.5;
+const THR_SLIDER_MAX: f32 = 2.5;
+const THR_SLIDER_STEP: f32 = 0.05;
+/// Margin slider step, stroke units.
+const MARGIN_SLIDER_STEP: f32 = 0.01;
+/// Minimum gap the ordered band keeps between the two thresholds.
+const THR_MIN_GAP: f32 = 0.05;
+
+/// "Калибровка движения" card: calibration control + threshold sliders.
 #[component]
 pub fn CalibrationPanel(
     running: RwSignal<bool>,
@@ -26,9 +39,9 @@ pub fn CalibrationPanel(
     view! {
         <div class="card">
             <div class="row spread">
-                <div class="muted">"Калибровка углов"</div>
+                <div class="muted">"Калибровка движения"</div>
                 <span class="muted small">
-                    {move || format!("{}° / {}°", down_thr.get() as i32, up_thr.get() as i32)}
+                    {move || format!("{:.2} / {:.2}", down_thr.get(), up_thr.get())}
                 </span>
             </div>
             <Show when=move || !calibrating.get() && calib_countdown.get() == 0 && !countdown_active.get()>
@@ -55,13 +68,13 @@ pub fn CalibrationPanel(
             </Show>
             <div style="margin-top:12px">
                 <div class="muted small">
-                    "Низ: угол < " {move || down_thr.get() as i32} "°"
+                    "Низ: движение < " {move || format!("{:.2}", down_thr.get())}
                 </div>
                 <input
                     type="range"
-                    min="60"
-                    max="175"
-                    step="1"
+                    min={THR_SLIDER_MIN.to_string()}
+                    max={THR_SLIDER_MAX.to_string()}
+                    step={THR_SLIDER_STEP.to_string()}
                     style="width:100%"
                     prop:value=move || down_thr.get()
                     on:input=move |ev| {
@@ -71,20 +84,20 @@ pub fn CalibrationPanel(
                             // hysteresis would make the counter flap —
                             // push the up threshold away instead.
                             if v >= up_thr.get_untracked() {
-                                up_thr.set(v + 1.0);
+                                up_thr.set(v + THR_MIN_GAP);
                             }
                         }
                     }
                     on:change=move |_| persist_thresholds.run(())
                 />
                 <div class="muted small">
-                    "Верх: угол > " {move || up_thr.get() as i32} "°"
+                    "Верх: движение > " {move || format!("{:.2}", up_thr.get())}
                 </div>
                 <input
                     type="range"
-                    min="60"
-                    max="180"
-                    step="1"
+                    min={THR_SLIDER_MIN.to_string()}
+                    max={THR_SLIDER_MAX.to_string()}
+                    step={THR_SLIDER_STEP.to_string()}
                     style="width:100%"
                     prop:value=move || up_thr.get()
                     on:input=move |ev| {
@@ -92,24 +105,24 @@ pub fn CalibrationPanel(
                             up_thr.set(v);
                             // Keep the band ordered (down < up).
                             if v <= down_thr.get_untracked() {
-                                down_thr.set(v - 1.0);
+                                down_thr.set(v - THR_MIN_GAP);
                             }
                         }
                     }
                     on:change=move |_| persist_thresholds.run(())
                 />
                 // Calibration margin: it decides how far inside the observed
-                // range the next guided calibration puts the two thresholds.
-                // Larger = stricter counting, smaller = closer to the raw
-                // extremes. Persisted per exercise, so it survives restarts.
+                // stroke range the next guided calibration puts the two
+                // thresholds. Larger = stricter counting, smaller = closer to
+                // the raw extremes. Persisted per exercise.
                 <div class="muted small">
-                    "Отступ калибровки: " {move || calib_margin.get() as i32} "°"
+                    "Отступ калибровки: " {move || format!("{:.2}", calib_margin.get())}
                 </div>
                 <input
                     type="range"
                     min={CALIB_MARGIN_MIN.to_string()}
                     max={CALIB_MARGIN_MAX.to_string()}
-                    step="1"
+                    step={MARGIN_SLIDER_STEP.to_string()}
                     style="width:100%"
                     prop:value=move || calib_margin.get()
                     on:input=move |ev| {
