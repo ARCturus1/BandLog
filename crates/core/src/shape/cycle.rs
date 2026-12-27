@@ -231,4 +231,33 @@ mod tests {
         }
         assert_eq!(c.reps(), 0);
     }
+
+    /// A configured (shape) minimum amplitude, not the 0.25 default: a
+    /// shallow 0.75…1.00 turn must not finish calibration, but a deep
+    /// 0.4…1.00 turn must.
+    #[test]
+    fn cycle_counter_respects_configured_min_amplitude() {
+        let mut c = CycleCounter::with_config(CycleConfig {
+            min_amplitude: 0.35,
+            ..CycleConfig::default()
+        });
+        for s in sweep(0.75, 1.0, 22).into_iter().rev() {
+            assert!(!c.update(s));
+        }
+        for s in sweep(0.75, 1.0, 22) {
+            assert!(!c.update(s));
+        }
+        assert_eq!(c.reps(), 0, "shallow turn (amp 0.25) must not count");
+        for s in sweep(0.4, 1.0, 22).into_iter().rev() {
+            c.update(s);
+        }
+        let mut completed = 0;
+        for s in sweep(0.4, 1.0, 22) {
+            if c.update(s) {
+                completed += 1;
+            }
+        }
+        assert_eq!(completed, 1);
+        assert_eq!(c.reps(), 1);
+    }
 }

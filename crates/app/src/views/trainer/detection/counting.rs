@@ -293,15 +293,18 @@ fn count_paired(c: &mut CountFrameCtx<'_>, state: &mut CountState) {
             c.ipc_ms_ema,
         ));
     }
-    // Pose loss: BOTH sides missing → break confirmation now, drop stale state
-    // after a short grace. One side missing only breaks that side's streak.
+    // Pose loss: BOTH sides missing → break confirmation now, drop the
+    // smoothing state after a grace. The per-side PHASE is kept across the
+    // loss: it is bound to that leg only, so a rep that dipped before the
+    // pose was lost (hand switch, moving closer to the camera) still counts
+    // when the leg reappears above `up`. A stale phase is cleared by the
+    // auto-save restart after 5 s without reps, not by the grace.
+    // One side missing only breaks that side's streak.
     if l_sm.is_none() && r_sm.is_none() {
         left.break_confirmation();
         right.break_confirmation();
         *c.miss_streak += 1;
         if *c.miss_streak >= NO_POSE_GRACE_FRAMES {
-            left.reset();
-            right.reset();
             c.left_ema.reset();
             c.right_ema.reset();
             if c.calibrating.get_untracked() {

@@ -58,10 +58,13 @@ pub async fn commit_calibration(c: &mut CalibrationCommit<'_>) {
     let p5 = sorted[(cn - 1) * 5 / 100];
     let p95 = sorted[(cn - 1) * 95 / 100];
     let (cmin, cmax) = c.calib.range();
+    // Paired calibration picks its side by motion dominance
+    // (`CalibSession::side`), not by `locked_side` (unused for paired),
+    // so fall back to it only for non-paired exercises.
     c.diag_log.push(format!(
         "t={:.1} CALIB side {} n={} range [{:.2}…{:.2}] p5/p95 [{:.2}/{:.2}] amp {:.2} → thr {:.2}/{:.2} margin {:.2}\n",
         js_now() / 1000.0,
-        side_label(c.locked_side),
+        side_label(c.calib.side().or(c.locked_side)),
         cn,
         cmin,
         cmax,
@@ -146,6 +149,18 @@ pub async fn commit_calibration(c: &mut CalibrationCommit<'_>) {
             }
         }
     } else {
+        // The UI `info` message alone is invisible in the diagnostic log,
+        // so a rejected calibration looked like a silently ignored one.
+        c.diag_log.push(format!(
+            "t={:.1} CALIB rejected: amp {:.2} < {:.2} (min) | trunc {:.0}% > {:.0}% | close {:.0}% > {:.0}%\n",
+            js_now() / 1000.0,
+            observed_amp,
+            min_amp,
+            trunc_frac * 100.0,
+            CALIB_MAX_TRUNC_FRAC * 100.0,
+            close_frac * 100.0,
+            CALIB_MAX_CLOSE_FRAC * 100.0,
+        ));
         if !amplitude_ok {
             c.info.set(format!(
                 "Калибровка не сохранена: амплитуда {:.2} меньше требуемой {:.2} — выполняйте повторения с полной амплитудой, до верхнего и нижнего конца.",

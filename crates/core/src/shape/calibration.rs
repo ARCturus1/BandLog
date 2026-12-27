@@ -65,14 +65,21 @@ const CALIB_REACH_MIN_FRAC: f32 = 0.10;
 
 /// Stricter share required specifically for the `up` threshold: the rep
 /// completes when the stroke climbs back above `up`, so `up` must sit at the
-/// SUSTAINED top of the movement, not at a brief peak.
-const CALIB_UP_REACH_FRAC: f32 = 0.30;
+/// SUSTAINED top of the movement, not at a brief peak. 40% (not 30%) pulls
+/// `up` off the calibration peak toward the typical top, so a set performed
+/// slightly below the calibration peak still completes its reps instead of
+/// parking in `Down`.
+const CALIB_UP_REACH_FRAC: f32 = 0.40;
 
 /// Robust calibration thresholds from the raw stroke samples of a session.
 ///
-/// Percentiles (p5/p95) discard single-frame keypoint dips and spikes; the
-/// `margin` insets both thresholds. A reachability guard then moves an
-/// unattainable threshold inward, bounded by [`CALIB_MIN_BAND`].
+/// Anchored at the observed extremes (`min`/`max` inset by `margin`), not
+/// at p5/p95: the bottom of a rep is held briefly, so p5 sits well above
+/// the real bottom and a p5-anchored `down` strands the counter above the
+/// dip it must cross. A reachability guard then moves an unattainable
+/// threshold inward (single-frame strays drag the anchor, but only
+/// sustained bands reach the required shares), bounded by
+/// [`CALIB_MIN_BAND`].
 pub fn calibrate_thresholds(samples: &[f32], margin: f32) -> (f32, f32) {
     let mut s: Vec<f32> = samples
         .iter()
@@ -85,8 +92,7 @@ pub fn calibrate_thresholds(samples: &[f32], margin: f32) -> (f32, f32) {
     s.sort_by(|a, b| a.total_cmp(b));
     let n = s.len();
     let lo = s[(n - 1) * 5 / 100];
-    let hi = s[(n - 1) * 95 / 100];
-    let (mut down, mut up) = thresholds_from_range(lo, hi, margin);
+    let (mut down, mut up) = thresholds_from_range(s[0], s[n - 1], margin);
     let need = ((n as f32) * CALIB_REACH_MIN_FRAC).ceil() as usize;
     let need_up = ((n as f32) * CALIB_UP_REACH_FRAC).ceil() as usize;
     while down + CALIB_MIN_BAND < up && s.iter().filter(|&&a| a < down).count() < need.max(1) {
@@ -224,6 +230,19 @@ mod tests {
         let (down, up) = calibrate_thresholds(&samples, 0.05);
         assert!(stroke_band_is_valid(down, up));
         assert!(up - down >= CALIB_MIN_BAND);
+    }
+
+    /// Brief bottom (3 of 23 samples at 0.55–0.65, rest standing at 0.95):
+    /// `down` must anchor near the bottom, not at p5+margin (~0.70), which
+    /// the smoothed dip barely crosses.
+    #[test]
+    fn calibrate_thresholds_anchor_down_at_brief_bottom() {
+        let mut samples = vec![0.95; 20];
+        samples.extend([0.55, 0.6, 0.65]);
+        let (down, up) = calibrate_thresholds(&samples, CALIB_DEFAULT_MARGIN);
+        assert!((0.55..0.7).contains(&down), "down={down}");
+        assert!((0.84..0.95).contains(&up), "up={up}");
+        assert!(stroke_band_is_valid(down, up));
     }
 
     #[test]

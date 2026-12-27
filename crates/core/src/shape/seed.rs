@@ -30,11 +30,14 @@ pub fn seeded_shapes() -> Vec<ShapeSeed> {
                 tracked: TrackedMotion {
                     point: BodyPoint::Knee,
                     reference: BodyPoint::Hip,
-                    // The travel direction is learned per user during
-                    // calibration; vertical until then.
-                    axis: MotionAxis::Calibrated {
-                        fallback: [0.0, 1.0],
-                    },
+                    // Fixed vertical axis: in the side view the depth
+                    // signal is the knee-over-hip height (1.0 standing,
+                    // ~0.5 at a 90° knee). A learned diagonal axis
+                    // collapsed that amplitude to ~0.25 (stroke 0.75…1.00
+                    // for deep squats) because its extremes were picked
+                    // from the stroke projection itself, so shallow or
+                    // dropped bottom frames poisoned the direction.
+                    axis: MotionAxis::Vertical,
                     scale: ScaleBasis::Thigh,
                 },
                 // No static hand gate: the wrist keypoint on a bar/band grip is
@@ -49,15 +52,19 @@ pub fn seeded_shapes() -> Vec<ShapeSeed> {
                 hint: "Станьте целиком в кадр, лучше боком к камере; камера на уровне бёдер, стопы на ширине плеч; держите руки со штангой или резиной на уровне шеи.".to_string(),
                 // The deep bottom of a squat is held only briefly, so the
                 // robust (p95−p5) amplitude of a genuine full-range set reads
-                // ~0.4 — far below the raw range that a single sustained hold
-                // would give. The old 0.5 floor rejected valid calibrations
-                // and stranded the counter on stale thresholds; 0.35 accepts a
-                // full-range set while still refusing shallow ones.
+                // ~0.35–0.4 — far below the raw range that a single sustained
+                // hold would give. The floor is deliberately low (0.20): the
+                // vertical projection shrinks with phone tilt / camera yaw,
+                // and partial squats are a legitimate choice — thresholds
+                // must fit the range the user actually performs, not an
+                // ideal 90°. Below 0.20 only noise/drift remains; cycle
+                // turn confirmation and the reachability guards still
+                // keep such sessions from producing thresholds.
                 defaults: ShapeDefaults {
                     down: 0.1,
                     up: 0.5,
                     margin: 0.1,
-                    min_amplitude: 0.35,
+                    min_amplitude: 0.20,
                 },
             },
         },
@@ -353,7 +360,12 @@ pub fn seeded_shapes() -> Vec<ShapeSeed> {
                     down: 0.4,
                     up: 1.5,
                     margin: 0.1,
-                    min_amplitude: 0.8,
+                    // Robust (p5/p95) amplitude of a genuine full-range press
+                    // reads ~0.7 because the top hold is brief and p95 trims it;
+                    // 0.5 accepts that set while still refusing shallow ones.
+                    // (The old 0.8 rejected real calibrations and left the
+                    // counter stuck on stale thresholds.)
+                    min_amplitude: 0.5,
                 },
             },
         },
@@ -412,6 +424,9 @@ mod tests {
         let squat = seeds.iter().find(|s| s.id == "ex-squat").unwrap();
         assert_eq!(squat.shape.tracked.point, BodyPoint::Knee);
         assert_eq!(squat.shape.tracked.reference, BodyPoint::Hip);
+        // Fixed vertical axis (see the seed comment): a learned diagonal
+        // axis collapsed the deep-squat amplitude.
+        assert_eq!(squat.shape.tracked.axis, MotionAxis::Vertical);
         // The hand gate was removed — no statics.
         assert!(squat.shape.statics.is_empty());
     }
