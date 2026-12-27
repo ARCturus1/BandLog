@@ -58,10 +58,13 @@ pub async fn commit_calibration(c: &mut CalibrationCommit<'_>) {
     let p5 = sorted[(cn - 1) * 5 / 100];
     let p95 = sorted[(cn - 1) * 95 / 100];
     let (cmin, cmax) = c.calib.range();
+    // Paired calibration picks its side by motion dominance
+    // (`CalibSession::side`), not by `locked_side` (unused for paired),
+    // so fall back to it only for non-paired exercises.
     c.diag_log.push(format!(
         "t={:.1} CALIB side {} n={} range [{:.2}…{:.2}] p5/p95 [{:.2}/{:.2}] amp {:.2} → thr {:.2}/{:.2} margin {:.2}\n",
         js_now() / 1000.0,
-        side_label(c.locked_side),
+        side_label(c.calib.side().or(c.locked_side)),
         cn,
         cmin,
         cmax,

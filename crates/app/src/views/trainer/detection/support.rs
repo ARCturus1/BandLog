@@ -53,9 +53,13 @@ pub const CALIB_MAX_CLOSE_FRAC: f32 = 0.25;
 pub const SIDE_MOTION_DECAY: f32 = 0.95;
 
 /// Consecutive frames without a usable stroke (person out of frame, keypoints
-/// below MIN_SCORE) before the counter state is dropped. ~10 frames at the
-/// throttled rate ≈ 350 ms — far shorter than any rest.
-pub const NO_POSE_GRACE_FRAMES: u32 = 10;
+/// below MIN_SCORE) before the counter state is dropped. ~30 frames at the
+/// throttled rate ≈ 1.1 s — long enough for a rep in progress to survive a
+/// hand switch / brief loss of the working limb (the phase stays `Down`, so
+/// the ascent still counts), still shorter than any real rest (auto-save
+/// fires at 5 s). Resetting after ~350 ms swallowed reps whose ascent
+/// happened while the person was momentarily out of frame.
+pub const NO_POSE_GRACE_FRAMES: u32 = 30;
 
 /// Calibration working-side selection: the challenger side's cumulative motion
 /// must exceed the leader's by this factor PLUS an absolute margin before the
