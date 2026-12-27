@@ -19,7 +19,7 @@ use web_sys::{HtmlCanvasElement, HtmlVideoElement, MediaStream};
 
 use bandlog_core::filters::{DEFAULT_CONFIRM_FRAMES, Ema};
 use bandlog_core::model::{SaveSetDraftArgs, SetDraftView, TrainerExerciseView};
-use bandlog_core::shape::{AxisViewGuard, CycleCounter, Side, StrokeConfig};
+use bandlog_core::shape::{AxisViewGuard, CycleConfig, CycleCounter, Side, StrokeConfig};
 
 use super::camera::{
     KeyPoint, PoseFrameArgs, capture_jpeg_b64, ctx2d, draw_skeleton, js_now, next_frame,
@@ -184,7 +184,14 @@ pub async fn run_detection_loop(
         },
         shape.pair,
     );
-    let mut cycle = CycleCounter::new();
+    // A cycle only counts once the observed amplitude reaches the shape's
+    // minimum: with the default 0.25, shallow/drift turns finished the
+    // calibration early and the commit then rejected it for amplitude <
+    // `min_amplitude`, leaving stale thresholds in place.
+    let mut cycle = CycleCounter::with_config(CycleConfig {
+        min_amplitude: shape.defaults.min_amplitude,
+        ..CycleConfig::default()
+    });
     // Guided-calibration session state (range, samples, extremes, deviations,
     // quality shares, working side) — lives in `CalibSession` (see support.rs).
     let mut calib = CalibSession::new(shape.statics.len());

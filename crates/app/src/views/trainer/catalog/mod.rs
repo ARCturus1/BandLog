@@ -96,21 +96,27 @@ fn side_score(kps: &[KeyPoint], side: Side) -> f32 {
         .sum()
 }
 
-/// Working side for a NON-paired exercise: the locked side is kept while its
-/// tracked geometry resolves; otherwise the better-seen side wins.
+/// Working side for a NON-paired exercise: a single leg is measured, so the
+/// first pick sticks for the whole session. `pair=false` means one counter
+/// (not two per-leg counters), but the generic `Knee`/`Hip` points still
+/// have to resolve to one concrete MoveNet leg — the side is that leg, not
+/// a second counter.
 ///
-/// Picking the higher-confidence side per frame lets the measurement jump
-/// between the two sides whenever the confidence flips — the smoother reads a
-/// jump as movement and the counter can double-count one rep or swallow it.
+/// The locked side is kept even when its keypoints drop out for a frame:
+/// the caller counts the miss and only releases the lock after the grace
+/// period. Switching legs mid-rep would apply thresholds calibrated on one
+/// leg to the other leg, whose stroke baseline differs (the near/far leg
+/// projects differently onto the calibrated axis), so the phase would stick
+/// in `Down` and the rep would be swallowed. Picking the higher-confidence
+/// side per frame would likewise let the smoother read a leg jump as
+/// movement and double-count or swallow a rep.
 pub fn select_side(shape: &ExerciseShape, kps: &[KeyPoint], prev: Option<Side>) -> Option<Side> {
+    if let Some(side) = prev {
+        return Some(side);
+    }
     let resolves = |side: Side| measure(shape, kps, Some(side), None, None).stroke.is_some();
     let l_ok = resolves(Side::Left);
     let r_ok = resolves(Side::Right);
-    match prev {
-        Some(Side::Left) if l_ok => return Some(Side::Left),
-        Some(Side::Right) if r_ok => return Some(Side::Right),
-        _ => {}
-    }
     match (l_ok, r_ok) {
         (true, true) => {
             if side_score(kps, Side::Left) >= side_score(kps, Side::Right) {
@@ -190,7 +196,7 @@ mod tests {
     }
 
     #[test]
-    fn select_side_keeps_the_locked_side_and_falls_back_by_score() {
+    fn select_side_picks_once_and_keeps_the_locked_side() {
         let mut kps = vec![pt(0.5, 0.5, 0.9); KEYPOINT_COUNT];
         // Left leg fully visible, right leg truncated (outside the frame).
         kps[11] = pt(0.5, 0.5, 0.9);
@@ -200,16 +206,17 @@ mod tests {
         let shape = squat();
         // No lock: the visible side wins.
         assert_eq!(select_side(&shape, &kps, None), Some(Side::Left));
-        // Locked Left stays even though both "resolve" checks... (right is
-        // truncated, so it could not anyway).
+        // Locked Left stays.
         assert_eq!(
             select_side(&shape, &kps, Some(Side::Left)),
             Some(Side::Left)
         );
-        // Locked Right (truncated) falls back to the visible Left.
+        // Locked Right stays even though it does not resolve this frame:
+        // a transient dropout must not switch the leg mid-rep (the caller
+        // releases the lock only after the grace period).
         assert_eq!(
             select_side(&shape, &kps, Some(Side::Right)),
-            Some(Side::Left)
+            Some(Side::Right)
         );
     }
 

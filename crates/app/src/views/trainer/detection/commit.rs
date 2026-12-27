@@ -146,6 +146,18 @@ pub async fn commit_calibration(c: &mut CalibrationCommit<'_>) {
             }
         }
     } else {
+        // The UI `info` message alone is invisible in the diagnostic log,
+        // so a rejected calibration looked like a silently ignored one.
+        c.diag_log.push(format!(
+            "t={:.1} CALIB rejected: amp {:.2} < {:.2} (min) | trunc {:.0}% > {:.0}% | close {:.0}% > {:.0}%\n",
+            js_now() / 1000.0,
+            observed_amp,
+            min_amp,
+            trunc_frac * 100.0,
+            CALIB_MAX_TRUNC_FRAC * 100.0,
+            close_frac * 100.0,
+            CALIB_MAX_CLOSE_FRAC * 100.0,
+        ));
         if !amplitude_ok {
             c.info.set(format!(
                 "Калибровка не сохранена: амплитуда {:.2} меньше требуемой {:.2} — выполняйте повторения с полной амплитудой, до верхнего и нижнего конца.",
