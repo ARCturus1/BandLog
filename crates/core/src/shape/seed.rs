@@ -20,6 +20,33 @@ pub struct ShapeSeed {
     pub shape: ExerciseShape,
 }
 
+/// Torso-relative arm shape: the wrist measured against the hip midpoint,
+/// normalized by the torso — the principle shared by press / ohp / bench /
+/// curl. The wrist's displacement from the torso, not its bend relative to
+/// the shoulder, so the stroke is distance-invariant when the person walks
+/// toward the camera and does not depend on the unstable shoulder keypoint
+/// at the bottom. Configure one arm exercise here and the rest follow.
+fn torso_arm_shape(
+    pair: bool,
+    count_at: CountAt,
+    defaults: ShapeDefaults,
+    hint: String,
+) -> ExerciseShape {
+    ExerciseShape {
+        tracked: TrackedMotion {
+            point: BodyPoint::Wrist,
+            reference: BodyPoint::HipMid,
+            axis: MotionAxis::Radial,
+            scale: ScaleBasis::Torso,
+        },
+        statics: vec![],
+        pair,
+        count_at,
+        hint,
+        defaults,
+    }
+}
+
 /// The built-in trainer catalog, in display order.
 pub fn seeded_shapes() -> Vec<ShapeSeed> {
     vec![
@@ -164,53 +191,31 @@ pub fn seeded_shapes() -> Vec<ShapeSeed> {
         },
         ShapeSeed {
             id: "ex-bench",
-            shape: ExerciseShape {
-                tracked: TrackedMotion {
-                    // Radial: the wrist-to-shoulder distance is orientation
-                    // independent (the camera side does not matter lying down).
-                    // The reference is the WORKING side's shoulder, not the
-                    // shoulder midpoint: at the chest the wrist sits close to
-                    // the shoulder joint, while the midpoint is offset by half
-                    // the shoulder width — the distance to it never drops
-                    // below a usable "down" threshold.
-                    point: BodyPoint::Wrist,
-                    reference: BodyPoint::Shoulder,
-                    axis: MotionAxis::Radial,
-                    scale: ScaleBasis::UpperArm,
-                },
-                statics: vec![],
-                pair: false,
-                count_at: CountAt::Up,
-                hint: "Камера сбоку; лежите так, чтобы локоть, плечо и запястье были в кадре.".to_string(),
-                defaults: ShapeDefaults {
-                    down: 0.4,
-                    up: 1.5,
+            shape: torso_arm_shape(
+                false,
+                CountAt::Up,
+                ShapeDefaults {
+                    down: 1.05,
+                    up: 1.45,
                     margin: 0.1,
-                    min_amplitude: 0.8,
+                    min_amplitude: 0.5,
                 },
-            },
+                "Камера сбоку; лежите так, чтобы локоть, плечо и запястье были в кадре.".to_string(),
+            ),
         },
         ShapeSeed {
             id: "ex-ohp",
-            shape: ExerciseShape {
-                tracked: TrackedMotion {
-                    // Reference: the working side's shoulder (see ex-bench).
-                    point: BodyPoint::Wrist,
-                    reference: BodyPoint::Shoulder,
-                    axis: MotionAxis::Radial,
-                    scale: ScaleBasis::UpperArm,
-                },
-                statics: vec![],
-                pair: false,
-                count_at: CountAt::Up,
-                hint: "Целиком в кадр, фронтально или боком; отойдите на 2–3 метра, чтобы руки полностью разгибались в кадре.".to_string(),
-                defaults: ShapeDefaults {
-                    down: 0.4,
-                    up: 1.5,
+            shape: torso_arm_shape(
+                false,
+                CountAt::Up,
+                ShapeDefaults {
+                    down: 1.05,
+                    up: 1.45,
                     margin: 0.1,
-                    min_amplitude: 0.8,
+                    min_amplitude: 0.5,
                 },
-            },
+                "Целиком в кадр, фронтально или боком; отойдите на 2–3 метра, чтобы руки полностью разгибались в кадре.".to_string(),
+            ),
         },
         ShapeSeed {
             id: "ex-row",
@@ -300,65 +305,44 @@ pub fn seeded_shapes() -> Vec<ShapeSeed> {
         },
         ShapeSeed {
             id: "ex-curl-both",
-            shape: ExerciseShape {
-                tracked: TrackedMotion {
-                    point: BodyPoint::Wrist,
-                    reference: BodyPoint::Shoulder,
-                    axis: MotionAxis::Radial,
-                    scale: ScaleBasis::UpperArm,
+            // Wrist-to-hip distance GROWS on a curl (hanging wrist near the
+            // hip, curled wrist near the shoulder), so the rep completes on
+            // the ascent — CountAt::Up, not Down as with the shoulder ref.
+            shape: torso_arm_shape(
+                false,
+                CountAt::Up,
+                ShapeDefaults {
+                    down: 0.55,
+                    up: 0.8,
+                    margin: 0.1,
+                    min_amplitude: 0.35,
                 },
-                statics: vec![],
-                pair: false,
-                count_at: CountAt::Down,
-                hint: "Фронтально, корпус неподвижно; отойдите на 2–3 метра, чтобы локти не выходили за кадр.".to_string(),
-                defaults: ShapeDefaults {
-                    down: 0.6,
-                    up: 1.5,
-                    margin: 0.15,
-                    min_amplitude: 0.7,
-                },
-            },
+                "Фронтально, корпус неподвижно; отойдите на 2–3 метра, чтобы локти не выходили за кадр.".to_string(),
+            ),
         },
         ShapeSeed {
             id: "ex-curl",
-            shape: ExerciseShape {
-                tracked: TrackedMotion {
-                    point: BodyPoint::Wrist,
-                    reference: BodyPoint::Shoulder,
-                    axis: MotionAxis::Radial,
-                    scale: ScaleBasis::UpperArm,
+            // See ex-curl-both: wrist-to-hip distance grows on a curl.
+            shape: torso_arm_shape(
+                true,
+                CountAt::Up,
+                ShapeDefaults {
+                    down: 0.55,
+                    up: 0.8,
+                    margin: 0.1,
+                    min_amplitude: 0.35,
                 },
-                statics: vec![],
-                pair: true,
-                count_at: CountAt::Down,
-                hint: "Фронтально; корпус неподвижен, работайте одной рукой — она должна быть целиком в кадре.".to_string(),
-                defaults: ShapeDefaults {
-                    down: 0.6,
-                    up: 1.5,
-                    margin: 0.15,
-                    min_amplitude: 0.7,
-                },
-            },
+                "Фронтально; корпус неподвижен, работайте одной рукой — она должна быть целиком в кадре.".to_string(),
+            ),
         },
         ShapeSeed {
             id: "ex-press",
-            shape: ExerciseShape {
-                tracked: TrackedMotion {
-                    // Reference: the working side's shoulder (see ex-bench) —
-                    // at the bottom the wrist sits close to the shoulder joint,
-                    // so the stroke reliably drops below the "down" threshold.
-                    point: BodyPoint::Wrist,
-                    reference: BodyPoint::Shoulder,
-                    axis: MotionAxis::Radial,
-                    scale: ScaleBasis::UpperArm,
-                },
-                statics: vec![],
-                pair: true,
-                count_at: CountAt::Up,
-                hint: "Фронтально или боком; отойдите так, чтобы поднятая рука не выходила за верхний край кадра.".to_string(),
-                defaults: ShapeDefaults {
-                    down: 0.4,
-                    up: 1.5,
+            shape: torso_arm_shape(
+                true,
+                CountAt::Up,
+                ShapeDefaults {
+                    down: 1.05,
+                    up: 1.45,
                     margin: 0.1,
                     // Robust (p5/p95) amplitude of a genuine full-range press
                     // reads ~0.7 because the top hold is brief and p95 trims it;
@@ -367,7 +351,8 @@ pub fn seeded_shapes() -> Vec<ShapeSeed> {
                     // counter stuck on stale thresholds.)
                     min_amplitude: 0.5,
                 },
-            },
+                "Фронтально или боком; отойдите так, чтобы поднятая рука не выходила за верхний край кадра.".to_string(),
+            ),
         },
         ShapeSeed {
             id: "ex-kb-row",
@@ -416,6 +401,19 @@ mod tests {
         assert_eq!(ids.len(), before, "duplicate seed ids");
         assert!(ids.contains(&"ex-squat"));
         assert!(ids.contains(&"ex-deadlift"));
+    }
+
+    /// Arm exercises share the torso-relative template: wrist against the
+    /// hip midpoint, normalized by the torso — not the shoulder bend.
+    #[test]
+    fn arm_shapes_are_torso_relative() {
+        for id in ["ex-press", "ex-ohp", "ex-bench", "ex-curl", "ex-curl-both"] {
+            let seed = seeded_shapes().into_iter().find(|s| s.id == id).unwrap();
+            assert_eq!(seed.shape.tracked.point, BodyPoint::Wrist, "{id}");
+            assert_eq!(seed.shape.tracked.reference, BodyPoint::HipMid, "{id}");
+            assert_eq!(seed.shape.tracked.axis, MotionAxis::Radial, "{id}");
+            assert_eq!(seed.shape.tracked.scale, ScaleBasis::Torso, "{id}");
+        }
     }
 
     #[test]

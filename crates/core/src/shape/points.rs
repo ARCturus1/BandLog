@@ -159,6 +159,16 @@ fn kp(kps: &[PosePoint], i: usize) -> Option<(f32, f32)> {
     usable(kps.get(i).copied())
 }
 
+/// Midpoint of two keypoints, degrading to the single visible one when the
+/// other side is occluded (side view). `None` when neither is usable.
+fn midpoint(a: Option<(f32, f32)>, b: Option<(f32, f32)>) -> Option<(f32, f32)> {
+    match (a, b) {
+        (Some((ax, ay)), Some((bx, by))) => Some(((ax + bx) / 2.0, (ay + by) / 2.0)),
+        (Some(p), None) | (None, Some(p)) => Some(p),
+        (None, None) => None,
+    }
+}
+
 /// All MoveNet keypoint indices a body point reads from: an explicit point
 /// returns its own index, a generic one resolves via `side`, a derived
 /// midpoint returns both sides' keypoints. Used by the quality gates to know
@@ -181,22 +191,16 @@ pub fn source_indices(bp: BodyPoint, side: Option<Side>) -> Vec<usize> {
 ///
 /// `None` when the point (or any keypoint it derives from) is missing, below
 /// [`MIN_SCORE`], or outside the frame. Generic points need a working `side`;
-/// derived midpoints need both sides' keypoints.
+/// derived midpoints prefer both sides' keypoints but degrade to the single
+/// visible one (side view: the far hip/shoulder is occluded, the near one
+/// still anchors the reference and the torso scale).
 pub fn resolve(bp: BodyPoint, kps: &[PosePoint], side: Option<Side>) -> Option<(f32, f32)> {
     if let Some(i) = bp.index() {
         return kp(kps, i);
     }
     match bp {
-        BodyPoint::Neck => {
-            let (lx, ly) = kp(kps, 5)?;
-            let (rx, ry) = kp(kps, 6)?;
-            Some(((lx + rx) / 2.0, (ly + ry) / 2.0))
-        }
-        BodyPoint::HipMid => {
-            let (lx, ly) = kp(kps, 11)?;
-            let (rx, ry) = kp(kps, 12)?;
-            Some(((lx + rx) / 2.0, (ly + ry) / 2.0))
-        }
+        BodyPoint::Neck => midpoint(kp(kps, 5), kp(kps, 6)),
+        BodyPoint::HipMid => midpoint(kp(kps, 11), kp(kps, 12)),
         _ => {
             let sided = bp.sided(side?)?;
             kp(kps, sided.index()?)
@@ -282,13 +286,23 @@ mod tests {
     }
 
     #[test]
-    fn derived_midpoints_need_both_sides() {
+    fn derived_midpoints_degrade_to_the_visible_side() {
         let mut kps = full_kps();
         kps[5] = pt(0.4, 0.2, 0.9); // left shoulder
         kps[6] = pt(0.6, 0.2, 0.9); // right shoulder
         let (x, y) = resolve(BodyPoint::Neck, &kps, None).unwrap();
         assert!((x - 0.5).abs() < 1e-6 && (y - 0.2).abs() < 1e-6);
+        // Side view: far shoulder occluded — fall back to the visible one.
         kps[6] = pt(0.6, 0.2, 0.1); // right shoulder lost
+        let (x, y) = resolve(BodyPoint::Neck, &kps, None).unwrap();
+        assert!((x - 0.4).abs() < 1e-6 && (y - 0.2).abs() < 1e-6);
+        // HipMid: same fallback to the single visible hip.
+        kps[11] = pt(0.45, 0.5, 0.9); // left hip
+        kps[12] = pt(0.55, 0.5, 0.1); // right hip lost
+        let (x, y) = resolve(BodyPoint::HipMid, &kps, None).unwrap();
+        assert!((x - 0.45).abs() < 1e-6 && (y - 0.5).abs() < 1e-6);
+        // Neither side usable → None.
+        kps[5] = pt(0.4, 0.2, 0.1);
         assert!(resolve(BodyPoint::Neck, &kps, None).is_none());
     }
 
