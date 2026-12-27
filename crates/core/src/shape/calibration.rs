@@ -65,8 +65,11 @@ const CALIB_REACH_MIN_FRAC: f32 = 0.10;
 
 /// Stricter share required specifically for the `up` threshold: the rep
 /// completes when the stroke climbs back above `up`, so `up` must sit at the
-/// SUSTAINED top of the movement, not at a brief peak.
-const CALIB_UP_REACH_FRAC: f32 = 0.30;
+/// SUSTAINED top of the movement, not at a brief peak. 40% (not 30%) pulls
+/// `up` off the calibration peak toward the typical top, so a set performed
+/// slightly below the calibration peak still completes its reps instead of
+/// parking in `Down`.
+const CALIB_UP_REACH_FRAC: f32 = 0.40;
 
 /// Robust calibration thresholds from the raw stroke samples of a session.
 ///
