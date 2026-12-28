@@ -84,7 +84,7 @@ fn run_reps(bottom_wrist: (f32, f32), top_wrist: (f32, f32), reps: u32, dur_ms: 
         down_threshold: shape.defaults.down,
         up_threshold: shape.defaults.up,
         bottom_timeout_ms: 3_000,
-        confirm_frames: bandlog_core::filters::DEFAULT_CONFIRM_FRAMES,
+        confirm_ms: bandlog_core::filters::DEFAULT_CONFIRM_MS,
         count_at: shape.count_at,
     });
     let mut ema = Ema::new_default();

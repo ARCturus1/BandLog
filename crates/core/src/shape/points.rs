@@ -74,6 +74,8 @@ pub enum BodyPoint {
     Neck,
     /// Midpoint of the hips.
     HipMid,
+    /// Midpoint of the ankles.
+    AnkleMid,
 }
 
 impl BodyPoint {
@@ -105,7 +107,8 @@ impl BodyPoint {
             | Self::Knee
             | Self::Ankle
             | Self::Neck
-            | Self::HipMid => return None,
+            | Self::HipMid
+            | Self::AnkleMid => return None,
         })
     }
 
@@ -180,6 +183,7 @@ pub fn source_indices(bp: BodyPoint, side: Option<Side>) -> Vec<usize> {
     match bp {
         BodyPoint::Neck => vec![5, 6],
         BodyPoint::HipMid => vec![11, 12],
+        BodyPoint::AnkleMid => vec![15, 16],
         _ => match side {
             Some(s) => bp.sided(s).and_then(|p| p.index()).into_iter().collect(),
             None => vec![],
@@ -201,6 +205,7 @@ pub fn resolve(bp: BodyPoint, kps: &[PosePoint], side: Option<Side>) -> Option<(
     match bp {
         BodyPoint::Neck => midpoint(kp(kps, 5), kp(kps, 6)),
         BodyPoint::HipMid => midpoint(kp(kps, 11), kp(kps, 12)),
+        BodyPoint::AnkleMid => midpoint(kp(kps, 15), kp(kps, 16)),
         _ => {
             let sided = bp.sided(side?)?;
             kp(kps, sided.index()?)

@@ -70,11 +70,15 @@ curled wrist near the shoulder), so curls complete on the ascent.
 - Rebuild APK; on-device: press both hands + walk toward the phone
   holding the arm — no garbage reps expected.
 
-### Later (not in this step)
+### Phase 2 (done)
 
-- Legs: `HipMid − AnkleMid` (new derived point) for squat / lunge.
-- `row-chest`, `pushup` → `VerticalUp` against `HipMid`.
-- `rdl`, `deadlift`: scale `Thigh → Torso`.
+- Legs: `HipMid − AnkleMid` (new derived point, single-side fallback)
+  for squat / lunge via `torso_leg_shape`; `sim_squat` regression.
+- `row-chest`, `row-chest-one`, `facepull` → `Wrist − HipMid`,
+  `VerticalUp`, `Torso`, `count_at` `Down → Up`.
+- `pushup` → `HipMid − Wrist`, `VerticalUp`, `Torso`.
+- `rdl`, `deadlift`: scale `Thigh → Torso` (point/reference unchanged).
+- Migration `V15` wipes `pose_config` for the eight changed exercises.
 
 ## Risks
 

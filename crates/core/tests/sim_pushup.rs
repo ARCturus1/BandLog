@@ -24,9 +24,9 @@ fn pushup_shape() -> ExerciseShape {
 }
 
 /// Side-view keypoints at a given neck height (image y grows downward):
-/// wrists planted on the floor at y=0.8, shoulders at `neck_y`, elbow one
-/// upper arm below the shoulder (rigid bone — the scale stays constant),
-/// everything else filler.
+/// wrists planted on the floor at y=0.8, shoulders at `neck_y`, hips 0.3
+/// below the shoulders (torso length stays constant as the plank lowers),
+/// elbow one upper arm below the shoulder, everything else filler.
 fn pushup_kps(neck_y: f32) -> Vec<PosePoint> {
     let mut kps = vec![
         PosePoint {
@@ -51,6 +51,16 @@ fn pushup_kps(neck_y: f32) -> Vec<PosePoint> {
         y: neck_y + 0.3,
         score: 0.9,
     }; // left elbow (upper arm 0.3)
+    kps[11] = PosePoint {
+        x: 0.48,
+        y: neck_y + 0.3,
+        score: 0.9,
+    }; // left hip
+    kps[12] = PosePoint {
+        x: 0.52,
+        y: neck_y + 0.3,
+        score: 0.9,
+    }; // right hip
     kps[9] = PosePoint {
         x: 0.5,
         y: 0.8,
@@ -68,7 +78,7 @@ fn run_reps(top_neck: f32, bottom_neck: f32, reps: u32, dur_ms: u64) -> u32 {
         down_threshold: shape.defaults.down,
         up_threshold: shape.defaults.up,
         bottom_timeout_ms: 3_000,
-        confirm_frames: bandlog_core::filters::DEFAULT_CONFIRM_FRAMES,
+        confirm_ms: bandlog_core::filters::DEFAULT_CONFIRM_MS,
         count_at: shape.count_at,
     });
     let mut ema = Ema::new_default();
@@ -125,16 +135,11 @@ fn shallow_pushup_does_not_count() {
     assert_eq!(counted, 0, "a shallow push-up must not count");
 }
 
-/// A standard (non chest-to-floor) depth is a PARTIAL rep: the stroke only
-/// reaches ~0.9, above the default `down` of 0.6, so nothing counts. That is
-/// the intended default behaviour — the full range of motion is the bar for a
-/// counted push-up, and a user whose personal depth is shallower adapts the
-/// thresholds through guided calibration rather than the default.
+/// A standard (non chest-to-floor) depth: with the torso scale the hip
+/// drop dominates, so a partial rep already crosses `down` and counts.
+/// The shallow bar (neck 0.38) still does not — see the shallow test.
 #[test]
-fn partial_pushup_is_not_counted_by_default() {
+fn partial_pushup_counts_with_torso_scale() {
     let counted = run_reps(0.2, 0.53, 5, 3_000);
-    assert_eq!(
-        counted, 0,
-        "a partial rep must not count against the default bar"
-    );
+    assert_eq!(counted, 5, "a partial push-up counts with the torso scale");
 }

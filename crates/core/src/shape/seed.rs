@@ -55,41 +55,31 @@ pub fn seeded_shapes() -> Vec<ShapeSeed> {
             id: "ex-squat",
             shape: ExerciseShape {
                 tracked: TrackedMotion {
+                    // Knee-over-hip height: catches leaning squats where the
+                    // hip barely drops but the knee bends forward. Torso
+                    // scale (not thigh): the hip/knee keypoints collapse
+                    // together at the bottom, so the thigh length used to
+                    // shrink to ~0.05 and the stroke spiked.
                     point: BodyPoint::Knee,
                     reference: BodyPoint::Hip,
-                    // Fixed vertical axis: in the side view the depth
-                    // signal is the knee-over-hip height (1.0 standing,
-                    // ~0.5 at a 90° knee). A learned diagonal axis
-                    // collapsed that amplitude to ~0.25 (stroke 0.75…1.00
-                    // for deep squats) because its extremes were picked
-                    // from the stroke projection itself, so shallow or
-                    // dropped bottom frames poisoned the direction.
                     axis: MotionAxis::Vertical,
-                    scale: ScaleBasis::Thigh,
+                    scale: ScaleBasis::Torso,
                 },
                 // No static hand gate: the wrist keypoint on a bar/band grip is
                 // unreliable (it jumps at the bottom of a leaned squat), so a
-                // "hands at neck level" zone false-blocked valid reps. The
-                // knee-vs-hip stroke is the signature; "holding the bar/band"
-                // is not detectable from pose keypoints anyway (no object
-                // detection in the pipeline).
+                // "hands at neck level" zone false-blocked valid reps; "holding
+                // the bar/band" is not detectable from pose keypoints anyway.
                 statics: vec![],
                 pair: false,
                 count_at: CountAt::Up,
                 hint: "Станьте целиком в кадр, лучше боком к камере; камера на уровне бёдер, стопы на ширине плеч; держите руки со штангой или резиной на уровне шеи.".to_string(),
-                // The deep bottom of a squat is held only briefly, so the
-                // robust (p95−p5) amplitude of a genuine full-range set reads
-                // ~0.35–0.4 — far below the raw range that a single sustained
-                // hold would give. The floor is deliberately low (0.20): the
-                // vertical projection shrinks with phone tilt / camera yaw,
-                // and partial squats are a legitimate choice — thresholds
-                // must fit the range the user actually performs, not an
-                // ideal 90°. Below 0.20 only noise/drift remains; cycle
-                // turn confirmation and the reachability guards still
-                // keep such sessions from producing thresholds.
+                // The deep bottom is held only briefly, so the robust
+                // (p95−p5) amplitude reads ~0.35–0.4; the floor is
+                // deliberately low (0.20) for phone tilt / partial
+                // squats — thresholds must fit the range performed.
                 defaults: ShapeDefaults {
-                    down: 0.1,
-                    up: 0.5,
+                    down: 0.5,
+                    up: 0.75,
                     margin: 0.1,
                     min_amplitude: 0.20,
                 },
@@ -99,22 +89,21 @@ pub fn seeded_shapes() -> Vec<ShapeSeed> {
             id: "ex-lunge",
             shape: ExerciseShape {
                 tracked: TrackedMotion {
+                    // Knee-over-hip height, torso scale (see ex-squat).
                     point: BodyPoint::Knee,
                     reference: BodyPoint::Hip,
-                    axis: MotionAxis::Calibrated {
-                        fallback: [0.0, 1.0],
-                    },
-                    scale: ScaleBasis::Thigh,
+                    axis: MotionAxis::Vertical,
+                    scale: ScaleBasis::Torso,
                 },
                 statics: vec![],
                 pair: false,
                 count_at: CountAt::Up,
                 hint: "Боком к камере; отойдите на 2–3 метра, чтобы бедро, колено и голень рабочей ноги были в кадре.".to_string(),
                 defaults: ShapeDefaults {
-                    down: 0.1,
-                    up: 0.5,
+                    down: 0.5,
+                    up: 0.75,
                     margin: 0.1,
-                    min_amplitude: 0.4,
+                    min_amplitude: 0.35,
                 },
             },
         },
@@ -124,20 +113,21 @@ pub fn seeded_shapes() -> Vec<ShapeSeed> {
                 tracked: TrackedMotion {
                     point: BodyPoint::Wrist,
                     // Bar height above the knee: the stroke grows as the bar
-                    // rises from the shins back to the hips.
+                    // rises from the shins back to the hips. Torso scale:
+                    // less dependent on the unstable knee keypoint.
                     reference: BodyPoint::Knee,
                     axis: MotionAxis::VerticalUp,
-                    scale: ScaleBasis::Thigh,
+                    scale: ScaleBasis::Torso,
                 },
                 statics: vec![],
                 pair: false,
                 count_at: CountAt::Up,
                 hint: "Боком к камере, спину держите прямо; отойдите, чтобы таз и колени были полностью в кадре.".to_string(),
                 defaults: ShapeDefaults {
-                    down: 0.0,
-                    up: 0.5,
+                    down: 0.25,
+                    up: 0.55,
                     margin: 0.1,
-                    min_amplitude: 0.6,
+                    min_amplitude: 0.3,
                 },
             },
         },
@@ -151,17 +141,19 @@ pub fn seeded_shapes() -> Vec<ShapeSeed> {
                     point: BodyPoint::HipMid,
                     reference: BodyPoint::Knee,
                     axis: MotionAxis::VerticalUp,
-                    scale: ScaleBasis::Thigh,
+                    // Torso scale: less dependent on the unstable knee
+                    // keypoint than the thigh length.
+                    scale: ScaleBasis::Torso,
                 },
                 statics: vec![],
                 pair: false,
                 count_at: CountAt::Up,
                 hint: "Боком к камере; стопы под грифом, спину держите прямо; таз и колени полностью в кадре.".to_string(),
                 defaults: ShapeDefaults {
-                    down: 0.35,
-                    up: 0.65,
+                    down: 0.4,
+                    up: 0.75,
                     margin: 0.1,
-                    min_amplitude: 0.4,
+                    min_amplitude: 0.35,
                 },
             },
         },
@@ -170,22 +162,22 @@ pub fn seeded_shapes() -> Vec<ShapeSeed> {
             id: "ex-pushup",
             shape: ExerciseShape {
                 tracked: TrackedMotion {
-                    // The neck (shoulder midpoint) rises from the chest level
-                    // back to full arm extension — the push-up phase.
-                    point: BodyPoint::Neck,
+                    // Hip height above the planted wrist: the hips drop
+                    // toward the floor on the descent, back up on the ascent.
+                    point: BodyPoint::HipMid,
                     reference: BodyPoint::Wrist,
                     axis: MotionAxis::VerticalUp,
-                    scale: ScaleBasis::UpperArm,
+                    scale: ScaleBasis::Torso,
                 },
                 statics: vec![],
                 pair: false,
                 count_at: CountAt::Up,
                 hint: "Боком к камере, тело целиком в кадре; не подходите слишком близко — плечо, локоть и запястье должны быть видны.".to_string(),
                 defaults: ShapeDefaults {
-                    down: 0.6,
-                    up: 1.2,
+                    down: 0.35,
+                    up: 0.9,
                     margin: 0.1,
-                    min_amplitude: 0.6,
+                    min_amplitude: 0.35,
                 },
             },
         },
@@ -244,20 +236,23 @@ pub fn seeded_shapes() -> Vec<ShapeSeed> {
             id: "ex-row-chest",
             shape: ExerciseShape {
                 tracked: TrackedMotion {
+                    // Wrist height above the hip: the pull raises the hand
+                    // from hip level to chest level — the rep completes on
+                    // the ascent (CountAt::Up), not on the descent.
                     point: BodyPoint::Wrist,
-                    reference: BodyPoint::Neck,
-                    axis: MotionAxis::Radial,
-                    scale: ScaleBasis::UpperArm,
+                    reference: BodyPoint::HipMid,
+                    axis: MotionAxis::VerticalUp,
+                    scale: ScaleBasis::Torso,
                 },
                 statics: vec![],
                 pair: false,
-                count_at: CountAt::Down,
+                count_at: CountAt::Up,
                 hint: "Боком или фронтально, резинка закреплена спереди на уровне груди; тяните руки к корпусу — локоть и плечо рабочей руки в кадре, корпус (таз) целиком.".to_string(),
                 defaults: ShapeDefaults {
-                    down: 0.6,
-                    up: 1.4,
-                    margin: 0.15,
-                    min_amplitude: 0.6,
+                    down: -0.3,
+                    up: 0.6,
+                    margin: 0.1,
+                    min_amplitude: 0.5,
                 },
             },
         },
@@ -266,19 +261,19 @@ pub fn seeded_shapes() -> Vec<ShapeSeed> {
             shape: ExerciseShape {
                 tracked: TrackedMotion {
                     point: BodyPoint::Wrist,
-                    reference: BodyPoint::Neck,
-                    axis: MotionAxis::Radial,
-                    scale: ScaleBasis::UpperArm,
+                    reference: BodyPoint::HipMid,
+                    axis: MotionAxis::VerticalUp,
+                    scale: ScaleBasis::Torso,
                 },
                 statics: vec![],
                 pair: true,
-                count_at: CountAt::Down,
+                count_at: CountAt::Up,
                 hint: "Боком или фронтально, резинка закреплена спереди на уровне груди; работайте одной рукой — локоть и плечо рабочей руки в кадре, корпус (таз) целиком.".to_string(),
                 defaults: ShapeDefaults {
-                    down: 0.6,
-                    up: 1.4,
-                    margin: 0.15,
-                    min_amplitude: 0.6,
+                    down: -0.3,
+                    up: 0.6,
+                    margin: 0.1,
+                    min_amplitude: 0.5,
                 },
             },
         },
@@ -286,20 +281,22 @@ pub fn seeded_shapes() -> Vec<ShapeSeed> {
             id: "ex-band-facepull",
             shape: ExerciseShape {
                 tracked: TrackedMotion {
+                    // Wrist height above the hip: the pull raises the hand
+                    // from chest level to face level.
                     point: BodyPoint::Wrist,
-                    reference: BodyPoint::Neck,
-                    axis: MotionAxis::Radial,
-                    scale: ScaleBasis::UpperArm,
+                    reference: BodyPoint::HipMid,
+                    axis: MotionAxis::VerticalUp,
+                    scale: ScaleBasis::Torso,
                 },
                 statics: vec![],
                 pair: false,
-                count_at: CountAt::Down,
+                count_at: CountAt::Up,
                 hint: "Фронтально к камере, локти на уровне плеч; отойдите, чтобы локти не выходили за края кадра, плечо и запястье рабочей руки — в кадре.".to_string(),
                 defaults: ShapeDefaults {
-                    down: 0.7,
-                    up: 1.4,
-                    margin: 0.15,
-                    min_amplitude: 0.6,
+                    down: 0.8,
+                    up: 1.05,
+                    margin: 0.1,
+                    min_amplitude: 0.3,
                 },
             },
         },
@@ -417,14 +414,14 @@ mod tests {
     }
 
     #[test]
-    fn squat_tracks_knee_vs_hip() {
+    fn squat_tracks_knee_over_hip() {
         let seeds = seeded_shapes();
         let squat = seeds.iter().find(|s| s.id == "ex-squat").unwrap();
+        // Knee-over-hip height, vertical, torso scale.
         assert_eq!(squat.shape.tracked.point, BodyPoint::Knee);
         assert_eq!(squat.shape.tracked.reference, BodyPoint::Hip);
-        // Fixed vertical axis (see the seed comment): a learned diagonal
-        // axis collapsed the deep-squat amplitude.
         assert_eq!(squat.shape.tracked.axis, MotionAxis::Vertical);
+        assert_eq!(squat.shape.tracked.scale, ScaleBasis::Torso);
         // The hand gate was removed — no statics.
         assert!(squat.shape.statics.is_empty());
     }

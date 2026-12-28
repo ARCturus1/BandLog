@@ -198,7 +198,12 @@ mod tests {
     #[test]
     fn select_side_picks_once_and_keeps_the_locked_side() {
         let mut kps = vec![pt(0.5, 0.5, 0.9); KEYPOINT_COUNT];
-        // Left leg fully visible, right leg truncated (outside the frame).
+        // Left leg fully visible (hip + knee in frame, shoulders at the
+        // top), right hip/knee truncated (outside the frame). The squat
+        // shape is Knee-Hip / Torso scale, so the torso segment
+        // (shoulder -> hip) must be non-degenerate for a stroke.
+        kps[5] = pt(0.48, 0.2, 0.9);
+        kps[6] = pt(0.52, 0.2, 0.9);
         kps[11] = pt(0.5, 0.5, 0.9);
         kps[13] = pt(0.5, 0.8, 0.9);
         kps[12] = pt(1.5, 0.5, 0.9);

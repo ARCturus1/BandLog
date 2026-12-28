@@ -15,7 +15,7 @@
 use leptos::prelude::*;
 use web_sys::HtmlCanvasElement;
 
-use bandlog_core::filters::{DEFAULT_CONFIRM_FRAMES, Ema};
+use bandlog_core::filters::{DEFAULT_CONFIRM_MS, Ema};
 use bandlog_core::shape::{
     CycleCounter, ExerciseShape, Phase, Side, StrokeConfig, StrokeCounter, measure,
     stroke_offset_band,
@@ -23,10 +23,10 @@ use bandlog_core::shape::{
 
 use super::reset::{CalibMirrors, reset_calibration_samples};
 use super::support::{
-    CalibSession, DiagLog, NO_POSE_GRACE_FRAMES, SIDE_MOTION_DECAY, arm_dbg, side_label,
+    CalibSession, DiagLog, NO_POSE_GRACE_MS, SIDE_MOTION_DECAY, arm_dbg, side_label,
 };
 use crate::views::trainer::camera::{KeyPoint, ctx2d, js_now};
-use crate::views::trainer::catalog::select_side;
+use crate::views::trainer::catalog::{frame_quality, select_side};
 
 /// The rep counters of one exercise. A non-paired shape counts with a single
 /// counter; a paired shape counts each side with its OWN counter, so a
@@ -109,11 +109,11 @@ pub struct CountFrameCtx<'a> {
     pub right_ema: &'a mut Ema,
     pub side_motion_l: &'a mut f32,
     pub side_motion_r: &'a mut f32,
-    pub miss_streak: &'a mut u32,
+    pub miss_streak: &'a mut Option<u64>,
     /// Consecutive frames with a violated static condition — the violation
-    /// blocks the count only once it reaches `DEFAULT_CONFIRM_FRAMES` (a
+    /// blocks the count only once it reaches `DEFAULT_CONFIRM_MS` (a
     /// single jittery keypoint frame must not eat a repetition).
-    pub statics_streak: &'a mut u32,
+    pub statics_streak: &'a mut Option<u64>,
     pub locked_side: &'a mut Option<Side>,
     pub last_reset: &'a mut u32,
     pub last_rep_count: &'a mut u32,
@@ -170,15 +170,15 @@ fn feed(
 ) {
     // Static gate WITH confirmation: a single jittery or dropped keypoint
     // frame must not eat a repetition — the violation blocks the count (and
-    // shows the overlay hint) only after `DEFAULT_CONFIRM_FRAMES` consecutive
-    // violated frames. An unconfirmed dip is treated as jitter and fed
-    // normally.
+    // shows the overlay hint) only after `DEFAULT_CONFIRM_MS` of continuous
+    // violation. An unconfirmed dip is treated as jitter and fed normally.
+    let now = js_now();
     if statics_ok {
-        *c.statics_streak = 0;
+        *c.statics_streak = None;
         c.form_hint.set(None);
     } else {
-        *c.statics_streak += 1;
-        if (*c.statics_streak as usize) < DEFAULT_CONFIRM_FRAMES {
+        let start = *c.statics_streak.get_or_insert(now as u64);
+        if (now as u64).saturating_sub(start) < DEFAULT_CONFIRM_MS {
             // Unconfirmed dip — jitter: keep feeding, no hint.
             c.form_hint.set(None);
         } else {
@@ -193,7 +193,6 @@ fn feed(
         c.stroke_offset.get_untracked(),
     );
     det.set_thresholds(down_eff, up_eff);
-    let now = js_now();
     let before = det.reps();
     det.update(stroke, now as u64);
     let after = det.reps();
@@ -303,8 +302,9 @@ fn count_paired(c: &mut CountFrameCtx<'_>, state: &mut CountState) {
     if l_sm.is_none() && r_sm.is_none() {
         left.break_confirmation();
         right.break_confirmation();
-        *c.miss_streak += 1;
-        if *c.miss_streak >= NO_POSE_GRACE_FRAMES {
+        let now = js_now() as u64;
+        let start = *c.miss_streak.get_or_insert(now);
+        if now.saturating_sub(start) >= NO_POSE_GRACE_MS {
             c.left_ema.reset();
             c.right_ema.reset();
             if c.calibrating.get_untracked() {
@@ -317,7 +317,7 @@ fn count_paired(c: &mut CountFrameCtx<'_>, state: &mut CountState) {
             }
         }
     } else {
-        *c.miss_streak = 0;
+        *c.miss_streak = None;
     }
     // Manual reset (new set).
     let rs = c.reset_seq.get_untracked();
@@ -329,13 +329,17 @@ fn count_paired(c: &mut CountFrameCtx<'_>, state: &mut CountState) {
         *c.last_rep_time = js_now();
     }
     // Feed each side that actually has a stroke; a dropout breaks only that
-    // side's confirmation, never the other side's count.
-    if let Some(sm) = l_sm {
+    // side's confirmation, never the other side's count. A side too close
+    // to the camera (scale fills the frame) is treated like a dropout:
+    // its stroke collapses and must not enter the counter.
+    let l_close = l_sm.is_some() && frame_quality(c.shape, c.kps, Some(Side::Left)).1;
+    let r_close = r_sm.is_some() && frame_quality(c.shape, c.kps, Some(Side::Right)).1;
+    if let Some(sm) = l_sm.filter(|_| !l_close) {
         feed(c, left, Side::Left, sm, lf.statics_ok, lf.violated_hint);
     } else {
         left.break_confirmation();
     }
-    if let Some(sm) = r_sm {
+    if let Some(sm) = r_sm.filter(|_| !r_close) {
         feed(c, right, Side::Right, sm, rf.statics_ok, rf.violated_hint);
     } else {
         right.break_confirmation();
@@ -361,15 +365,16 @@ fn count_locked(c: &mut CountFrameCtx<'_>, state: &mut CountState) {
         // across different limbs.
         det.break_confirmation();
         c.stroke_ema.reset();
-        *c.statics_streak = 0;
+        *c.statics_streak = None;
     }
     *c.locked_side = side;
     let Some(side) = side else {
         // Joint keypoints lost (person out of frame): break confirmation now
         // and drop stale state after grace.
         det.break_confirmation();
-        *c.miss_streak += 1;
-        if *c.miss_streak >= NO_POSE_GRACE_FRAMES {
+        let now = js_now() as u64;
+        let start = *c.miss_streak.get_or_insert(now);
+        if now.saturating_sub(start) >= NO_POSE_GRACE_MS {
             det.reset();
             c.stroke_ema.reset();
             if c.calibrating.get_untracked() {
@@ -383,12 +388,13 @@ fn count_locked(c: &mut CountFrameCtx<'_>, state: &mut CountState) {
         c.live_stroke.set(None);
         return;
     };
-    *c.miss_streak = 0;
+    *c.miss_streak = None;
     let frame = measure(c.shape, c.kps, Some(side), c.calibrated_axis, c.static_band);
     let Some(raw) = frame.stroke else {
         det.break_confirmation();
-        *c.miss_streak += 1;
-        if *c.miss_streak >= NO_POSE_GRACE_FRAMES {
+        let now = js_now() as u64;
+        let start = *c.miss_streak.get_or_insert(now);
+        if now.saturating_sub(start) >= NO_POSE_GRACE_MS {
             det.reset();
             c.stroke_ema.reset();
             if c.calibrating.get_untracked() {
@@ -399,6 +405,25 @@ fn count_locked(c: &mut CountFrameCtx<'_>, state: &mut CountState) {
         c.live_stroke.set(None);
         return;
     };
+    // Too close to the camera: the scale fills the frame, so the stroke
+    // collapses (hip/ankle keypoints distort) and a dip here is not a rep.
+    // Treat it like a missing pose — break confirmation, keep the phase
+    // until the grace expires, rather than feeding garbage into the counter.
+    if frame_quality(c.shape, c.kps, Some(side)).1 {
+        det.break_confirmation();
+        let now = js_now() as u64;
+        let start = *c.miss_streak.get_or_insert(now);
+        if now.saturating_sub(start) >= NO_POSE_GRACE_MS {
+            det.reset();
+            c.stroke_ema.reset();
+            if c.calibrating.get_untracked() {
+                reset_calibration_samples(c.cycle, c.calib, c.mirrors, c.miss_streak);
+            }
+            *c.locked_side = None;
+        }
+        c.live_stroke.set(None);
+        return;
+    }
     let smooth = c.stroke_ema.update(raw);
     // Throttled (~5 Hz) per-frame state line.
     let t_log = js_now();
