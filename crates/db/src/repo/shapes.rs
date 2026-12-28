@@ -121,6 +121,7 @@ mod tests {
             .find(|s| s.id == "ex-squat")
             .unwrap();
         let mut custom = seed.shape;
+        // Distinct from the seed's Knee, so the override is observable.
         custom.tracked.point = BodyPoint::HipMid;
         db.conn()
             .execute(
