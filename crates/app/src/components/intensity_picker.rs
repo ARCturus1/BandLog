@@ -12,14 +12,6 @@ pub fn intensity_label(i: Intensity) -> &'static str {
     }
 }
 
-pub fn intensity_short(i: Intensity) -> &'static str {
-    match i {
-        Intensity::Light => "L",
-        Intensity::Moderate => "M",
-        Intensity::Heavy => "H",
-    }
-}
-
 fn intensity_class(i: Intensity) -> &'static str {
     match i {
         Intensity::Light => "int-light",

@@ -43,14 +43,6 @@ pub fn parse_bands_json(json: &str) -> Vec<bandlog_core::domain::load::BandSel> 
     }
 }
 
-pub fn row_to_bool(v: i64) -> bool {
-    v != 0
-}
-
-pub fn row_opt_str(row: &Row, idx: usize) -> SqlResult<Option<String>> {
-    row.get::<_, Option<String>>(idx)
-}
-
 /// SetView from a set_entry row (with the joined exercise.name), cols:
 /// id, workout_id, exercise_id, exercise_name, idx, weight_kg,
 /// bands_json, stretch_at_bottom_pct, reps, rir, tempo_ecc, rest_sec,

@@ -4,7 +4,6 @@ use bandlog_core::model::{DashboardView, ExerciseBest, HistoryPoint, WeeklyBalan
 use rusqlite::Connection;
 
 use crate::Result;
-use crate::repo::workouts::intensity_to_str;
 use bandlog_core::domain::intensity::Intensity;
 
 /// Dashboard for the last `range_days` days.
@@ -147,16 +146,6 @@ pub fn exercise_history(
                 max_stretch_pct,
             })
         })?
-        .collect::<std::result::Result<Vec<_>, _>>()?;
-    Ok(rows)
-}
-
-/// Sessions with the given intensity — for the history filter.
-pub fn workouts_by_intensity(conn: &Connection, intensity: Intensity) -> Result<Vec<String>> {
-    let mut stmt =
-        conn.prepare("SELECT id FROM workout WHERE intensity = ?1 ORDER BY started_at DESC")?;
-    let rows = stmt
-        .query_map([intensity_to_str(intensity)], |row| row.get::<_, String>(0))?
         .collect::<std::result::Result<Vec<_>, _>>()?;
     Ok(rows)
 }
