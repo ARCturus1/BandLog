@@ -35,12 +35,12 @@ pub fn reset_calibration_samples(
     cycle: &mut CycleCounter,
     calib: &mut CalibSession,
     mirrors: &CalibMirrors,
-    miss_streak: &mut u32,
+    miss_streak: &mut Option<u64>,
 ) {
     cycle.reset();
     calib.reset_samples();
     mirrors.clear();
-    *miss_streak = 0;
+    *miss_streak = None;
 }
 
 /// Reset the whole session, including the working side (new exercise, reset
@@ -49,10 +49,10 @@ pub fn reset_calibration_session(
     cycle: &mut CycleCounter,
     calib: &mut CalibSession,
     mirrors: &CalibMirrors,
-    miss_streak: &mut u32,
+    miss_streak: &mut Option<u64>,
 ) {
     cycle.reset();
     calib.reset_session();
     mirrors.clear();
-    *miss_streak = 0;
+    *miss_streak = None;
 }

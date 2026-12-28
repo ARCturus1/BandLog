@@ -49,9 +49,22 @@ pub fn list_trainer_exercises(conn: &Connection) -> Result<Vec<TrainerExerciseVi
         .collect::<std::result::Result<Vec<_>, _>>()?;
     let mut out = Vec::with_capacity(rows.len());
     for (id, name, json) in rows {
-        match serde_json::from_str::<bandlog_core::shape::ExerciseShape>(&json) {
-            Ok(shape) => out.push(TrainerExerciseView { id, name, shape }),
-            Err(e) => eprintln!("db: повреждённый exercise.shape_json ({e}): {id}"),
+        // A DB override wins over the seeded shape, so a shape can be
+        // configured in the database without recompiling; an invalid
+        // override falls back to the seed shape instead of hiding the row.
+        let override_json: Option<String> = conn
+            .query_row(
+                "SELECT shape_json FROM shape_override WHERE exercise_id = ?1",
+                [&id],
+                |row| row.get(0),
+            )
+            .ok();
+        match override_json
+            .and_then(|j| serde_json::from_str::<bandlog_core::shape::ExerciseShape>(&j).ok())
+            .or_else(|| serde_json::from_str::<bandlog_core::shape::ExerciseShape>(&json).ok())
+        {
+            Some(shape) => out.push(TrainerExerciseView { id, name, shape }),
+            None => eprintln!("db: повреждённый exercise.shape_json ({id})"),
         }
     }
     Ok(out)
@@ -95,6 +108,54 @@ mod tests {
         // The seed shape replaced the stale one.
         assert_eq!(squat.shape.tracked.point, BodyPoint::Knee);
         assert_eq!(squat.shape.tracked.reference, BodyPoint::Hip);
+    }
+
+    /// A shape_override row wins over the seeded shape, so a shape can be
+    /// configured in the DB; an invalid override falls back to the seed.
+    #[test]
+    fn shape_override_wins_over_the_seed() {
+        let db = crate::Database::open_in_memory().unwrap();
+        seed_trainer_shapes(db.conn()).unwrap();
+        let seed = bandlog_core::shape::seeded_shapes()
+            .into_iter()
+            .find(|s| s.id == "ex-squat")
+            .unwrap();
+        let mut custom = seed.shape;
+        // Distinct from the seed's Knee, so the override is observable.
+        custom.tracked.point = BodyPoint::HipMid;
+        db.conn()
+            .execute(
+                "INSERT INTO shape_override (exercise_id, shape_json) VALUES (?1, ?2)",
+                (&"ex-squat", &serde_json::to_string(&custom).unwrap()),
+            )
+            .unwrap();
+        let list = list_trainer_exercises(db.conn()).unwrap();
+        assert_eq!(
+            list.iter()
+                .find(|e| e.id == "ex-squat")
+                .unwrap()
+                .shape
+                .tracked
+                .point,
+            BodyPoint::HipMid
+        );
+        // Invalid override → seed shape, row still listed.
+        db.conn()
+            .execute(
+                "UPDATE shape_override SET shape_json = 'not json' WHERE exercise_id = 'ex-squat'",
+                [],
+            )
+            .unwrap();
+        let list = list_trainer_exercises(db.conn()).unwrap();
+        assert_eq!(
+            list.iter()
+                .find(|e| e.id == "ex-squat")
+                .unwrap()
+                .shape
+                .tracked
+                .point,
+            BodyPoint::Knee
+        );
     }
 
     /// The merge result: duplicates are archived (hidden from the catalog and

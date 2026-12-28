@@ -13,9 +13,10 @@ pub struct CycleConfig {
     /// band, a large one must not require a huge climb to register.
     pub turn_min: f32,
     pub turn_max: f32,
-    /// Consecutive frames above the bottom extremum + band that confirm the
-    /// ascent turn (a rep). A single-frame spike up from the bottom is jitter.
-    pub confirm_samples: u8,
+    /// How long (ms) the stroke must stay above the bottom extremum + band
+    /// to confirm the ascent turn (a rep). A single-frame spike up from the
+    /// bottom is jitter. Time-based, not frame-based.
+    pub confirm_ms: u64,
 }
 
 impl Default for CycleConfig {
@@ -25,7 +26,7 @@ impl Default for CycleConfig {
             turn_ratio: 0.25,
             turn_min: 0.05,
             turn_max: 0.25,
-            confirm_samples: 2,
+            confirm_ms: 70,
         }
     }
 }
@@ -34,8 +35,8 @@ impl Default for CycleConfig {
 /// bottom→top turns of the smoothed stroke, without preset thresholds.
 ///
 /// Noise resistance: the turn band scales with the observed amplitude, the
-/// ascent turn must hold for `confirm_samples` consecutive frames, and nothing
-/// counts until the observed amplitude reaches `min_amplitude`.
+/// ascent turn must hold for `confirm_ms`, and nothing counts until the
+/// observed amplitude reaches `min_amplitude`.
 #[derive(Debug, Clone)]
 pub struct CycleCounter {
     cfg: CycleConfig,
@@ -49,8 +50,8 @@ pub struct CycleCounter {
     /// the amplitude that scales the turn band.
     high: f32,
     low: f32,
-    /// Consecutive frames above the bottom extremum + band (ascent confirmation).
-    above_streak: u8,
+    /// Start of the current ascent confirmation (monotonic ms), if any.
+    above_since: Option<u64>,
 }
 
 impl Default for CycleCounter {
@@ -63,7 +64,7 @@ impl Default for CycleCounter {
             direction: 0,
             high: f32::MIN,
             low: f32::MAX,
-            above_streak: 0,
+            above_since: None,
         }
     }
 }
@@ -89,7 +90,7 @@ impl CycleCounter {
     }
 
     /// Return true when one cycle is complete (a turn from the bottom confirmed).
-    pub fn update(&mut self, stroke: f32) -> bool {
+    pub fn update(&mut self, stroke: f32, now_ms: u64) -> bool {
         if !stroke.is_finite() {
             self.reset();
             return false;
@@ -117,23 +118,23 @@ impl CycleCounter {
             // The bottom goes lower — still descending.
             self.extremum = stroke;
             self.direction = -1;
-            self.above_streak = 0;
+            self.above_since = None;
             return false;
         }
         if self.direction == -1 {
-            // Possible ascent from the bottom: confirm it over consecutive
-            // frames; a single spike above the band is jitter.
+            // Possible ascent from the bottom: confirm it over time; a
+            // single spike above the band is jitter.
             if stroke > self.extremum + turn {
-                self.above_streak += 1;
-                if self.above_streak >= self.cfg.confirm_samples {
+                let start = *self.above_since.get_or_insert(now_ms);
+                if now_ms.saturating_sub(start) >= self.cfg.confirm_ms {
                     self.reps += 1;
                     self.direction = 1;
-                    self.above_streak = 0;
+                    self.above_since = None;
                     self.extremum = stroke;
                     return true;
                 }
             } else {
-                self.above_streak = 0;
+                self.above_since = None;
             }
             return false;
         }
@@ -160,15 +161,20 @@ mod tests {
     #[test]
     fn cycle_counter_counts_three_reps() {
         let mut c = CycleCounter::new();
+        let mut now = 0u64;
         let mut completed = 0;
         for _ in 0..3 {
             for s in sweep(-0.2, 0.9, 22).into_iter().rev() {
-                if c.update(s) {
+                let counted_now = c.update(s, now);
+                now += 50;
+                if counted_now {
                     completed += 1;
                 }
             }
             for s in sweep(-0.2, 0.9, 22) {
-                if c.update(s) {
+                let counted_now = c.update(s, now);
+                now += 50;
+                if counted_now {
                     completed += 1;
                 }
             }
@@ -180,10 +186,12 @@ mod tests {
     #[test]
     fn cycle_counter_ignores_noise() {
         let mut c = CycleCounter::new();
+        let mut now = 0u64;
         // small noise around 0.6 (amplitude 0.02 < min_amplitude) is not a rep
         for i in 0..40 {
             let s = 0.6 + ((i % 2) as f32) * 0.01;
-            assert!(!c.update(s));
+            assert!(!c.update(s, now));
+            now += 50;
         }
         assert_eq!(c.reps(), 0);
     }
@@ -191,12 +199,15 @@ mod tests {
     #[test]
     fn cycle_counter_counts_consecutive_reps() {
         let mut c = CycleCounter::new();
+        let mut now = 0u64;
         for _ in 0..2 {
             for s in sweep(-0.2, 0.9, 22).into_iter().rev() {
-                c.update(s);
+                c.update(s, now);
+                now += 50;
             }
             for s in sweep(-0.2, 0.9, 22) {
-                c.update(s);
+                c.update(s, now);
+                now += 50;
             }
         }
         assert_eq!(c.reps(), 2, "two full reps must count as two");
@@ -205,15 +216,21 @@ mod tests {
     #[test]
     fn cycle_counter_bottom_spike_does_not_count() {
         let mut c = CycleCounter::new();
+        let mut now = 0u64;
         for s in sweep(-0.2, 0.9, 22).into_iter().rev() {
-            c.update(s);
+            c.update(s, now);
+            now += 50;
         }
         // a single-frame spike up from the bottom, then back down: not a rep
-        assert!(!c.update(0.0)); // above bottom+band — streak 1
-        assert!(!c.update(-0.15)); // back into the band — streak reset
+        assert!(!c.update(0.0, now)); // above bottom+band — streak starts
+        now += 50;
+        assert!(!c.update(-0.15, now)); // back into the band — streak reset
+        now += 50;
         let mut completed = 0;
         for s in sweep(-0.1, 0.9, 20) {
-            if c.update(s) {
+            let counted_now = c.update(s, now);
+            now += 50;
+            if counted_now {
                 completed += 1;
             }
         }
@@ -224,10 +241,12 @@ mod tests {
     #[test]
     fn cycle_counter_ignores_small_amplitude() {
         let mut c = CycleCounter::new();
+        let mut now = 0u64;
         // 0.04 swings around 0.5 — amplitude below min_amplitude.
         for i in 0..40 {
             let s = 0.5 + ((i % 2) as f32) * 0.04;
-            assert!(!c.update(s));
+            assert!(!c.update(s, now));
+            now += 50;
         }
         assert_eq!(c.reps(), 0);
     }
@@ -241,19 +260,25 @@ mod tests {
             min_amplitude: 0.35,
             ..CycleConfig::default()
         });
+        let mut now = 0u64;
         for s in sweep(0.75, 1.0, 22).into_iter().rev() {
-            assert!(!c.update(s));
+            assert!(!c.update(s, now));
+            now += 50;
         }
         for s in sweep(0.75, 1.0, 22) {
-            assert!(!c.update(s));
+            assert!(!c.update(s, now));
+            now += 50;
         }
         assert_eq!(c.reps(), 0, "shallow turn (amp 0.25) must not count");
         for s in sweep(0.4, 1.0, 22).into_iter().rev() {
-            c.update(s);
+            c.update(s, now);
+            now += 50;
         }
         let mut completed = 0;
         for s in sweep(0.4, 1.0, 22) {
-            if c.update(s) {
+            let counted_now = c.update(s, now);
+            now += 50;
+            if counted_now {
                 completed += 1;
             }
         }

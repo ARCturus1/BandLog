@@ -17,7 +17,7 @@ use leptos::task::spawn_local;
 use wasm_bindgen::prelude::*;
 use web_sys::{HtmlCanvasElement, HtmlVideoElement, MediaStream};
 
-use bandlog_core::filters::{DEFAULT_CONFIRM_FRAMES, Ema};
+use bandlog_core::filters::{DEFAULT_CONFIRM_MS, Ema};
 use bandlog_core::model::{SaveSetDraftArgs, SetDraftView, TrainerExerciseView};
 use bandlog_core::shape::{AxisViewGuard, CycleConfig, CycleCounter, Side, StrokeConfig};
 
@@ -178,7 +178,7 @@ pub async fn run_detection_loop(
             up_threshold: up_thr.get_untracked(),
             bottom_timeout_ms: BOTTOM_TIMEOUT_MS,
             // Single-frame detector jitter must not flip the phase (see filters).
-            confirm_frames: DEFAULT_CONFIRM_FRAMES,
+            confirm_ms: DEFAULT_CONFIRM_MS,
             // Which stroke transition completes the rep — from the shape.
             count_at: shape.count_at,
         },
@@ -195,11 +195,11 @@ pub async fn run_detection_loop(
     // Guided-calibration session state (range, samples, extremes, deviations,
     // quality shares, working side) — lives in `CalibSession` (see support.rs).
     let mut calib = CalibSession::new(shape.statics.len());
-    // Consecutive frames without a usable stroke (see NO_POSE_GRACE_FRAMES).
-    let mut miss_streak = 0u32;
+    // Start of the current pose-loss streak (see NO_POSE_GRACE_MS).
+    let mut miss_streak: Option<u64> = None;
     // Consecutive frames with a violated static condition — blocks the count
     // only once confirmed (see the counting `feed`).
-    let mut statics_streak = 0u32;
+    let mut statics_streak: Option<u64> = None;
     let mirrors = CalibMirrors {
         samples: calib_samples,
         range: calib_range,
@@ -346,7 +346,7 @@ pub async fn run_detection_loop(
                     // Camera-on-body-axis warning: feed the geometric guard with
                     // the torso openness every frame and mirror its state to
                     // the UI.
-                    let warned = axis_view.update(torso_openness(&kps));
+                    let warned = axis_view.update(torso_openness(&kps), js_now() as u64);
                     if warned != view_warning.get_untracked() {
                         view_warning.set(warned);
                         if warned {
@@ -424,7 +424,7 @@ pub async fn run_detection_loop(
                             calib_close_frac,
                         });
                         if let Some(raw) = reading.stroke {
-                            miss_streak = 0;
+                            miss_streak = None;
                             // Bad calibration sessions are rejected by the
                             // truncation/too-close gates at commit time.
                             {
@@ -443,7 +443,7 @@ pub async fn run_detection_loop(
                                 // `CalibSession` (drained in chunks); the UI
                                 // mirror gets a snapshot.
                                 calib_samples.set(calib.strokes().to_vec());
-                                if cycle.update(stroke) {
+                                if cycle.update(stroke, js_now() as u64) {
                                     calib_reps.set(cycle.reps());
                                     if cycle.reps() >= CALIB_REPS_NEEDED {
                                         commit_calibration(&mut CalibrationCommit {

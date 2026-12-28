@@ -29,7 +29,7 @@ pub struct CalibReadCtx<'a> {
     pub locked_side: &'a mut Option<Side>,
     pub cycle: &'a mut bandlog_core::shape::CycleCounter,
     pub mirrors: &'a CalibMirrors,
-    pub miss_streak: &'a mut u32,
+    pub miss_streak: &'a mut Option<u64>,
     /// Calibrated motion vector (used for `MotionAxis::Calibrated` shapes).
     pub calibrated_axis: Option<[f32; 2]>,
     /// Calibrated static-zone band (replaces the spec band while set).

@@ -28,9 +28,9 @@ pub struct StrokeConfig {
     /// If the stroke stays below `down_threshold` longer than this (ms) — the
     /// attempt is reset (twitching / resting at the bottom).
     pub bottom_timeout_ms: u64,
-    /// Consecutive frames past a threshold before the phase changes or a rep
-    /// counts (see `filters::ConfirmFilter`).
-    pub confirm_frames: usize,
+    /// How long (ms) the stroke must stay past a threshold before the phase
+    /// changes or a rep counts (see `filters::ConfirmFilter`).
+    pub confirm_ms: u64,
     /// Which stroke transition completes a repetition.
     pub count_at: CountAt,
 }
@@ -41,7 +41,7 @@ impl Default for StrokeConfig {
             down_threshold: 0.1,
             up_threshold: 0.5,
             bottom_timeout_ms: 3_000,
-            confirm_frames: crate::filters::DEFAULT_CONFIRM_FRAMES,
+            confirm_ms: crate::filters::DEFAULT_CONFIRM_MS,
             count_at: CountAt::default(),
         }
     }
@@ -56,13 +56,13 @@ pub struct StrokeCounter {
     cfg: StrokeConfig,
     phase: Phase,
     reps: u32,
-    /// Stroke must stay below `down_threshold` for `confirm_frames` frames
+    /// Stroke must stay below `down_threshold` for `confirm_ms`
     /// before the phase goes Down.
     below: ConfirmFilter,
     /// When the stroke was last seen below `down_threshold` while the phase is
     /// Down (the continuous bottom-hold timer; `None` once it leaves).
     bottom_since: Option<u64>,
-    /// Stroke must stay above `up_threshold` for `confirm_frames` frames
+    /// Stroke must stay above `up_threshold` for `confirm_ms`
     /// before the phase re-arms (or a rep counts).
     above: ConfirmFilter,
 }
@@ -75,7 +75,7 @@ impl StrokeCounter {
             cfg.down_threshold = 0.1;
             cfg.up_threshold = 0.5;
         }
-        let confirm = cfg.confirm_frames;
+        let confirm = cfg.confirm_ms;
         Self {
             cfg,
             phase: Phase::Top,
@@ -122,7 +122,7 @@ impl StrokeCounter {
             Phase::Top => {
                 // Confirmed depth only: a single frame below the threshold is
                 // detector jitter, not the bottom of the movement.
-                if self.below.update(stroke < self.cfg.down_threshold) {
+                if self.below.update(stroke < self.cfg.down_threshold, now_ms) {
                     self.phase = Phase::Down;
                     self.bottom_since = Some(now_ms);
                     if self.cfg.count_at == CountAt::Down {
@@ -155,7 +155,7 @@ impl StrokeCounter {
                         }
                     }
                 }
-                if self.above.update(stroke > self.cfg.up_threshold) {
+                if self.above.update(stroke > self.cfg.up_threshold, now_ms) {
                     if self.cfg.count_at == CountAt::Up {
                         self.reps += 1;
                         self.reset();
@@ -208,7 +208,7 @@ mod tests {
             bottom_timeout_ms: 3_000,
             // Confirmation off: these tests drive the state machine frame by
             // frame and assert single-frame transitions.
-            confirm_frames: 1,
+            confirm_ms: 0,
             count_at: CountAt::Up,
         }
     }
@@ -223,7 +223,7 @@ mod tests {
 
     fn cfg_confirming() -> StrokeConfig {
         StrokeConfig {
-            confirm_frames: crate::filters::DEFAULT_CONFIRM_FRAMES,
+            confirm_ms: crate::filters::DEFAULT_CONFIRM_MS,
             ..cfg()
         }
     }
@@ -318,7 +318,7 @@ mod tests {
     #[test]
     fn non_finite_stroke_breaks_confirmation_without_counting() {
         let mut d = StrokeCounter::new(StrokeConfig {
-            confirm_frames: crate::filters::DEFAULT_CONFIRM_FRAMES,
+            confirm_ms: crate::filters::DEFAULT_CONFIRM_MS,
             ..cfg_counting_down()
         });
         assert!(!d.update(0.0, 0));
@@ -377,7 +377,7 @@ mod tests {
     #[test]
     fn count_at_down_single_frame_dip_does_not_count() {
         let mut d = StrokeCounter::new(StrokeConfig {
-            confirm_frames: crate::filters::DEFAULT_CONFIRM_FRAMES,
+            confirm_ms: crate::filters::DEFAULT_CONFIRM_MS,
             ..cfg_counting_down()
         });
         assert!(!d.update(0.05, 0)); // streak 1
@@ -391,7 +391,7 @@ mod tests {
     }
 
     /// A full rep with the confirmation filter on: the stroke has to stay past
-    /// each threshold for `DEFAULT_CONFIRM_FRAMES` frames on both ends.
+    /// each threshold for `DEFAULT_CONFIRM_MS` on both ends.
     #[test]
     fn confirming_config_counts_a_full_rep() {
         let mut d = StrokeCounter::new(cfg_confirming());

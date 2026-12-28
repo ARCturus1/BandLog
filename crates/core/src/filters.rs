@@ -17,16 +17,19 @@
 
 /// Weight of the newest sample in the moving average (0..1).
 ///
-/// 0.5 is a deliberate balance: it halves the per-frame jitter while keeping
-/// the lag at roughly one frame, so the counter still reacts within ~40 ms.
-pub const DEFAULT_EMA_ALPHA: f32 = 0.5;
+/// 0.65 trades a little jitter rejection for less lag: at 0.5 the smoothed
+/// top of a fast ascent stayed below `up` for the whole 3-frame
+/// confirmation window, so reps whose raw peak crossed `up` were lost.
+/// Single-frame jitter is still rejected by the confirmation filter.
+pub const DEFAULT_EMA_ALPHA: f32 = 0.65;
 
-/// How many consecutive frames must satisfy a condition before it is believed.
+/// How long (ms) a condition must hold before it is believed.
 ///
-/// At the throttled detection rate (~28 FPS) three frames are ~100 ms, while a
-/// repetition always lasts several hundred milliseconds — so the confirmation
-/// costs no missed reps but removes single-frame dips.
-pub const DEFAULT_CONFIRM_FRAMES: usize = 3;
+/// ~100 ms at any frame rate: a repetition always lasts several hundred
+/// milliseconds, so the confirmation costs no missed reps but removes
+/// single-frame dips. Time-based, not frame-based, so a weaker device
+/// at 8–10 FPS confirms in the same wall-clock time.
+pub const DEFAULT_CONFIRM_MS: u64 = 100;
 
 /// Exponential moving average over a noisy signal.
 ///
@@ -80,56 +83,56 @@ impl Ema {
     }
 }
 
-/// Consecutive-sample confirmation.
+/// Consecutive-sample confirmation, measured in time.
 ///
 /// A single frame is not evidence: a keypoint can miss for one frame and the
 /// computed angle drops below the threshold without any real movement. This
-/// filter reports `true` only after `required` samples in a row satisfy the
-/// condition; a single `false` resets the streak.
+/// filter reports `true` only after the condition has held continuously for
+/// `required_ms` (monotonic timestamps); a single `false` resets the streak.
 #[derive(Debug, Clone)]
 pub struct ConfirmFilter {
-    required: usize,
-    streak: usize,
+    required_ms: u64,
+    since: Option<u64>,
 }
 
 impl ConfirmFilter {
-    /// Create a filter; `required` is clamped to at least 1.
-    pub fn new(required: usize) -> Self {
+    /// Create a filter; `required_ms` may be 0 (confirms immediately).
+    pub fn new(required_ms: u64) -> Self {
         Self {
-            required: required.max(1),
-            streak: 0,
+            required_ms,
+            since: None,
         }
     }
 
-    /// Default depth (`DEFAULT_CONFIRM_FRAMES`).
+    /// Default depth (`DEFAULT_CONFIRM_MS`).
     pub fn new_default() -> Self {
-        Self::new(DEFAULT_CONFIRM_FRAMES)
+        Self::new(DEFAULT_CONFIRM_MS)
     }
 
-    /// Feed one sample. Returns `true` once the condition is confirmed, i.e.
-    /// after `required` consecutive `true` samples.
-    pub fn update(&mut self, sample: bool) -> bool {
-        self.streak = if sample {
-            self.streak.saturating_add(1)
-        } else {
-            0
-        };
-        self.streak >= self.required
+    /// Feed one sample at monotonic time `now_ms`. Returns `true` once the
+    /// condition has held continuously for `required_ms`.
+    pub fn update(&mut self, sample: bool, now_ms: u64) -> bool {
+        if !sample {
+            self.since = None;
+            return false;
+        }
+        let start = *self.since.get_or_insert(now_ms);
+        now_ms.saturating_sub(start) >= self.required_ms
     }
 
     /// Forget the streak.
     pub fn reset(&mut self) {
-        self.streak = 0;
+        self.since = None;
     }
 
-    /// Length of the current streak — useful for diagnostics in the UI.
-    pub fn streak(&self) -> usize {
-        self.streak
+    /// How long (ms) the current streak has lasted — useful for diagnostics.
+    pub fn streak_ms(&self, now_ms: u64) -> Option<u64> {
+        self.since.map(|start| now_ms.saturating_sub(start))
     }
 
-    /// Number of consecutive samples required.
-    pub fn required(&self) -> usize {
-        self.required
+    /// Duration the condition must hold before it is believed.
+    pub fn required_ms(&self) -> u64 {
+        self.required_ms
     }
 }
 
@@ -144,12 +147,12 @@ mod tests {
     }
 
     #[test]
-    fn ema_halves_jitter() {
+    fn ema_damps_jitter() {
         let mut e = Ema::new_default();
         assert!((e.update(100.0) - 100.0).abs() < 1e-6);
-        // a one-frame spike of 20° moves the smoothed value by only 10°
-        assert!((e.update(120.0) - 110.0).abs() < 1e-6);
-        assert!((e.update(100.0) - 105.0).abs() < 1e-6);
+        // a one-frame spike of 20° moves the smoothed value by 65% of it
+        assert!((e.update(120.0) - 113.0).abs() < 1e-6);
+        assert!((e.update(100.0) - 104.55).abs() < 1e-6);
     }
 
     #[test]
@@ -183,55 +186,55 @@ mod tests {
     }
 
     #[test]
-    fn confirm_needs_consecutive_samples() {
-        let mut f = ConfirmFilter::new(3);
-        assert!(!f.update(true)); // 1
-        assert!(!f.update(true)); // 2
-        assert!(f.update(true)); // 3 — confirmed
-        assert!(f.update(true)); // stays confirmed
+    fn confirm_needs_consecutive_time() {
+        let mut f = ConfirmFilter::new(100);
+        assert!(!f.update(true, 0)); // starts the streak
+        assert!(!f.update(true, 50)); // 50 ms < 100 ms
+        assert!(f.update(true, 100)); // 100 ms — confirmed
+        assert!(f.update(true, 150)); // stays confirmed
     }
 
     #[test]
     fn single_frame_dip_never_confirms() {
         // The case the detector used to get wrong: one frame past the
         // threshold must not confirm anything on its own.
-        let mut f = ConfirmFilter::new(3);
-        assert!(!f.update(true)); // streak 1
-        assert!(!f.update(true)); // streak 2
-        assert!(f.update(true)); // streak 3 — confirmed
+        let mut f = ConfirmFilter::new(100);
+        assert!(!f.update(true, 0));
+        assert!(!f.update(true, 50));
+        assert!(f.update(true, 100)); // confirmed
 
         // A single frame back inside the threshold wipes the streak, so the
         // next sample alone confirms nothing again.
-        assert!(!f.update(false)); // streak 0
-        assert!(!f.update(true)); // streak 1
-        assert!(!f.update(true)); // streak 2
-        assert!(f.update(true)); // streak 3 — confirmed again
+        assert!(!f.update(false, 150));
+        assert!(!f.update(true, 200));
+        assert!(!f.update(true, 250));
+        assert!(f.update(true, 300)); // confirmed again
     }
 
     #[test]
     fn isolated_frame_does_not_confirm() {
-        // Interleaved single frames never reach the required streak.
-        let mut f = ConfirmFilter::new(3);
-        for _ in 0..20 {
-            assert!(!f.update(true));
-            assert!(!f.update(false));
+        // Interleaved single frames never reach the required duration.
+        let mut f = ConfirmFilter::new(100);
+        for i in 0..20 {
+            assert!(!f.update(true, i * 100));
+            assert!(!f.update(false, i * 100 + 50));
         }
     }
 
     #[test]
-    fn required_below_one_is_clamped() {
+    fn zero_requirement_confirms_immediately() {
         let mut f = ConfirmFilter::new(0);
-        assert_eq!(f.required(), 1);
-        assert!(f.update(true)); // confirms immediately
+        assert_eq!(f.required_ms(), 0);
+        assert!(f.update(true, 0)); // confirms immediately
     }
 
     #[test]
     fn reset_clears_the_streak() {
-        let mut f = ConfirmFilter::new(2);
-        f.update(true);
-        assert_eq!(f.streak(), 1);
+        let mut f = ConfirmFilter::new(100);
+        assert!(!f.update(true, 0));
+        assert_eq!(f.streak_ms(50), Some(50));
         f.reset();
-        assert_eq!(f.streak(), 0);
-        assert!(!f.update(true));
+        assert_eq!(f.streak_ms(50), None);
+        assert!(!f.update(true, 50));
     }
 }
